@@ -13,7 +13,13 @@ import {
 export class AgentDaemon {
   private state: AgentState = 'STARTING';
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private telemetrySampleTimer: NodeJS.Timeout | null = null;
+  private telemetryFlushTimer: NodeJS.Timeout | null = null;
   private isProcessingHeartbeat = false;
+  private isSamplingTelemetry = false;
+  private isFlushingTelemetry = false;
+  private telemetrySeq = 0;
+  private telemetryBuffer: Array<Record<string, any>> = [];
   private lastPingAt: Date | null = null;
   private startedAt: Date = new Date();
   private routerOnline = false;
@@ -102,6 +108,22 @@ export class AgentDaemon {
     if (this.heartbeatTimer.unref) {
       this.heartbeatTimer.unref();
     }
+
+    // Dedicated 1000ms local CPU telemetry sampler (decoupled from 25s heartbeat)
+    this.telemetrySampleTimer = setInterval(() => {
+      void this.sampleTelemetryTick();
+    }, 1000);
+    if (this.telemetrySampleTimer.unref) {
+      this.telemetrySampleTimer.unref();
+    }
+
+    // Batched telemetry flusher every 2000ms
+    this.telemetryFlushTimer = setInterval(() => {
+      void this.flushTelemetryTick(creds);
+    }, 2000);
+    if (this.telemetryFlushTimer.unref) {
+      this.telemetryFlushTimer.unref();
+    }
   }
 
   /**
@@ -169,12 +191,81 @@ export class AgentDaemon {
   }
 
   /**
+   * Samples local router CPU & resource telemetry every 1000ms without overlapping.
+   */
+  async sampleTelemetryTick(): Promise<void> {
+    if (this.isSamplingTelemetry || this.state === 'STOPPED' || this.state === 'REVOKED') {
+      return;
+    }
+    this.isSamplingTelemetry = true;
+    try {
+      const health = await this.routerWorker.getHealth();
+      if (health && typeof health.cpuLoad === 'number') {
+        const h = health as any;
+        this.routerOnline = true;
+        this.telemetrySeq += 1;
+        this.telemetryBuffer.push({
+          seq: this.telemetrySeq,
+          cpuLoad: health.cpuLoad,
+          sampledAtMs: Date.now(),
+          uptime: h.uptime,
+          freeMemory: h.freeMemory,
+          totalMemory: h.totalMemory,
+          freeHdd: h.freeHdd,
+          totalHdd: h.totalHdd,
+          boardName: h.boardName,
+          version: h.version,
+        });
+        if (this.telemetryBuffer.length > 30) {
+          this.telemetryBuffer.shift();
+        }
+      }
+    } catch {
+      // Non-fatal: router may be temporarily unreachable
+    } finally {
+      this.isSamplingTelemetry = false;
+    }
+  }
+
+  /**
+   * Flushes buffered telemetry samples in small batches to the backend.
+   */
+  async flushTelemetryTick(creds: StoredCredentials): Promise<void> {
+    if (
+      this.isFlushingTelemetry ||
+      this.telemetryBuffer.length === 0 ||
+      this.state === 'STOPPED' ||
+      this.state === 'REVOKED'
+    ) {
+      return;
+    }
+    this.isFlushingTelemetry = true;
+    const batch = this.telemetryBuffer.splice(0, this.telemetryBuffer.length);
+    try {
+      await this.apiClient.sendTelemetry(creds.token, batch);
+    } catch {
+      // Re-queue up to 30 most recent samples on transient network failure
+      this.telemetryBuffer = [...batch, ...this.telemetryBuffer].slice(-30);
+    } finally {
+      this.isFlushingTelemetry = false;
+    }
+  }
+
+  /**
    * Stops the agent daemon and disconnects router socket.
    */
   async stop(): Promise<void> {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+    if (this.telemetrySampleTimer) {
+      clearInterval(this.telemetrySampleTimer);
+      this.telemetrySampleTimer = null;
+    }
+    if (this.telemetryFlushTimer) {
+      clearInterval(this.telemetryFlushTimer);
+      this.telemetryFlushTimer = null;
     }
     if (this.state !== 'REVOKED') {
       this.state = 'STOPPED';

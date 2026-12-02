@@ -88,6 +88,24 @@ export class ApiClient {
   }
 
   /**
+   * Sends a batch of locally sampled CPU/resource telemetry to the backend.
+   */
+  async sendTelemetry(token: string, samples: any[]): Promise<void> {
+    if (!samples.length) return;
+    const url = `${this.baseUrl}/agent/telemetry`;
+    await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ samples }),
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+  }
+
+  /**
    * Pairs the agent with the backend using the 6-digit one-time code.
    */
   async pair(

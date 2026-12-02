@@ -1,3 +1,4 @@
+import { AgentTelemetryStore } from '../agent/agent-telemetry.store';
 import {
   Injectable,
   NotFoundException,
@@ -1391,6 +1392,46 @@ export class DevicesService {
       where: { tenantId, deviceId: id },
     });
     const isPrivateLan = this.isPrivateHost(device.host);
+
+    if (AgentTelemetryStore.hasActiveAgent(device.id)) {
+      const latest = AgentTelemetryStore.getLatest(device.id);
+      if (latest) {
+        const freeMemoryMb = latest.freeMemory != null ? Math.round(latest.freeMemory / (1024 * 1024)) : null;
+        const totalMemoryMb = latest.totalMemory != null ? Math.round(latest.totalMemory / (1024 * 1024)) : null;
+        const diskFreeMb = latest.freeHdd != null ? Math.round(latest.freeHdd / (1024 * 1024)) : null;
+        const diskTotalMb = latest.totalHdd != null ? Math.round(latest.totalHdd / (1024 * 1024)) : null;
+        const memoryUsagePercent =
+          latest.totalMemory && latest.freeMemory != null
+            ? Math.round(((latest.totalMemory - latest.freeMemory) / latest.totalMemory) * 100)
+            : null;
+        const diskUsagePercent =
+          latest.totalHdd && latest.freeHdd != null
+            ? Math.round(((latest.totalHdd - latest.freeHdd) / latest.totalHdd) * 100)
+            : null;
+
+        return {
+          isLive: true,
+          connectivityState: 'ONLINE',
+          cpuLoad: latest.cpuLoad,
+          freeMemoryMb,
+          totalMemoryMb,
+          diskFreeMb,
+          diskTotalMb,
+          memoryUsagePercent,
+          diskUsagePercent,
+          memoryFree: latest.freeMemory ?? null,
+          memoryTotal: latest.totalMemory ?? null,
+          diskFree: latest.freeHdd ?? null,
+          diskTotal: latest.totalHdd ?? null,
+          uptime: latest.uptime ?? device.uptime ?? null,
+          activeHotspotSessions: activeSessions,
+          boardName: latest.boardName ?? device.modelName ?? null,
+          version: latest.version ?? device.rosVersion ?? null,
+          lastError: null,
+          isPrivateLan,
+        };
+      }
+    }
 
     try {
       const client = await this.mikrotikClientFactory.getClient({

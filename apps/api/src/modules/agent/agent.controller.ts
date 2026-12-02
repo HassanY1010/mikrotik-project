@@ -237,6 +237,20 @@ export class AgentController {
   }
 
   @Public()
+  @Post('agent/telemetry')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Ingest batched CPU/resource telemetry samples from an authenticated LAN agent',
+  })
+  async ingestTelemetry(
+    @Body() body: { samples?: any[] },
+    @Req() req: Request,
+  ) {
+    const rawToken = this.extractAgentToken(req, (req.body as any)?.token);
+    return this.agentService.ingestTelemetry(rawToken, body?.samples ?? []);
+  }
+
+  @Public()
   @Post('agent/commands/:id/result')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({

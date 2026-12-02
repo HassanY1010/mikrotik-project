@@ -1,3 +1,4 @@
+import { AgentTelemetryStore, AgentTelemetrySample } from './agent-telemetry.store';
 import {
   Injectable,
   Logger,
@@ -564,6 +565,7 @@ export class AgentService implements OnModuleInit, OnModuleDestroy {
   ): Promise<HeartbeatResponseDto> {
     const auth = await this.validateAgentToken(rawToken);
     const now = new Date();
+    AgentTelemetryStore.markAgentActive(auth.agent.deviceId, auth.agent.tenantId, auth.agent.id, now.getTime());
 
     // 1. Update agent presence and status to ONLINE
     await this.prisma.deviceAgent.update({
@@ -971,5 +973,42 @@ export class AgentService implements OnModuleInit, OnModuleDestroy {
     } catch (err) {
       this.logger.warn(`Failed to reset persistent client lockout: ${err}`);
     }
+  }
+
+  /**
+   * Ingests a batch of high-frequency CPU/resource telemetry samples from an authenticated LAN agent.
+   */
+  async ingestTelemetry(
+    rawToken: string,
+    samples: AgentTelemetrySample[],
+  ): Promise<{ accepted: number; latestSeq: number | null }> {
+    const auth = await this.validateAgentToken(rawToken);
+    const latest = AgentTelemetryStore.ingestBatch(
+      auth.agent.deviceId,
+      auth.agent.tenantId,
+      auth.agent.id,
+      samples,
+    );
+
+    if (latest) {
+      await this.prisma.mikroTikDevice.update({
+        where: { id: auth.agent.deviceId },
+        data: {
+          isOnline: true,
+          status: 'ONLINE' as any,
+          cpuLoad: latest.cpuLoad,
+          uptime: latest.uptime ?? undefined,
+          lastSyncAt: new Date(),
+          lastError: null,
+        },
+      }).catch((err) => {
+        this.logger.warn(`Failed to persist agent telemetry for device ${auth.agent.deviceId}: ${err}`);
+      });
+    }
+
+    return {
+      accepted: Array.isArray(samples) ? samples.length : 0,
+      latestSeq: latest?.seq ?? null,
+    };
   }
 }
