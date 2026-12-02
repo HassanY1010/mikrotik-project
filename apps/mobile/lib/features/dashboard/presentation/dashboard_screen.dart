@@ -110,8 +110,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> with WidgetsB
     // Immediate initial polls on start
     Future.microtask(() => _executeDashboardPollingTick());
     Future.microtask(() => _executeHeavyDashboardRefresh());
-    // Fast CPU & resource polling every 1.5 seconds (strictly serialized, never blocked by heavy queries)
-    _livePollingTimer = Timer.periodic(const Duration(milliseconds: 1500), (_) {
+    // Fast CPU & resource polling every 1.0 second (matches WinBox 1s cadence; strictly serialized, never blocked by heavy queries)
+    _livePollingTimer = Timer.periodic(const Duration(milliseconds: 1000), (_) {
       _executeDashboardPollingTick();
     });
     // Heavy secondary refreshes (sessions, reports, cards) every 10 seconds on independent timer

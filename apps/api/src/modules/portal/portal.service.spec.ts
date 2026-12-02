@@ -706,6 +706,22 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
         }),
       ).rejects.toThrow('رُفع بحجم ناقص على الراوتر');
     });
+
+    it('should compute exact MD5 matching Node crypto for high-byte (>=128) CHAP inputs', () => {
+      const crypto = require('crypto');
+      const md5Code = compilerService.compileMd5Js();
+      const fn = new Function(`${md5Code}; return hexMD5;`)();
+
+      const cases = [
+        'abc',
+        '\xD9sudafai-chap-proof\xD9\x8E\x30\xAC\xB2\xE6\x41\x8F\x61\x44\x24\xA7\x44\xEE\x16\x0E',
+        '\xFF\x80\xFE\x01test',
+      ];
+      for (const input of cases) {
+        const expected = crypto.createHash('md5').update(Buffer.from(input, 'latin1')).digest('hex');
+        expect(fn(input)).toBe(expected);
+      }
+    });
   });
 });
 
