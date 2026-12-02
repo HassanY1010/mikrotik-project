@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../../../core/constants/api_endpoints.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/models/models.dart';
 import '../../../core/providers.dart';
@@ -881,6 +882,27 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
 
                 const SizedBox(width: 6),
 
+                // 2b. Pair Agent Button
+                InkWell(
+                  onTap: () => _showAgentPairingDialog(context, ref, router),
+                  borderRadius: BorderRadius.circular(10),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: context.bgCard,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: context.borderColor),
+                    ),
+                    child: Icon(
+                      Icons.hub_outlined,
+                      size: 16,
+                      color: context.textPrimary,
+                    ),
+                  ),
+                ),
+
+                const SizedBox(width: 6),
+
                 // 3. Reconnect Button
                 Expanded(
                   flex: 3,
@@ -919,5 +941,68 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
         ],
       ),
     );
+  }
+
+  Future<void> _showAgentPairingDialog(
+    BuildContext context,
+    WidgetRef ref,
+    RouterDeviceModel router,
+  ) async {
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const Center(child: CircularProgressIndicator()),
+    );
+
+    try {
+      final apiClient = ref.read(apiClientProvider);
+      final res = await apiClient.post(ApiEndpoints.deviceAgentPairingCode(router.id));
+      if (context.mounted) Navigator.of(context).pop();
+
+      final data = unwrapApiEnvelope(res.data);
+      final code = (data['pairingCode'] ?? data['code'] ?? '').toString();
+
+      if (!context.mounted) return;
+      await showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('كود اقتران الوكيل (Agent)'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('استخدم هذا الكود لربط الوكيل المحلي براوتر ${router.name} (صالح لمدة 5 دقائق):'),
+              const SizedBox(height: 12),
+              SelectableText(
+                code.isNotEmpty ? code : 'تعذر استخراج الكود',
+                style: const TextStyle(fontSize: 28, fontWeight: FontWeight.bold, letterSpacing: 4),
+              ),
+            ],
+          ),
+          actions: [
+            if (code.isNotEmpty)
+              TextButton(
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: code));
+                  ScaffoldMessenger.of(ctx).showSnackBar(
+                    const SnackBar(content: Text('تم نسخ كود الاقتران')),
+                  );
+                },
+                child: const Text('نسخ الكود'),
+              ),
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('إغلاق'),
+            ),
+          ],
+        ),
+      );
+    } catch (e) {
+      if (context.mounted) Navigator.of(context).pop();
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('فشل إنشاء كود الاقتران: $e')),
+        );
+      }
+    }
   }
 }

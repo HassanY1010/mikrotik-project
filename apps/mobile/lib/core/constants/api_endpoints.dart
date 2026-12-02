@@ -43,6 +43,7 @@ class ApiEndpoints {
   static const String devices = '/devices';
   static const String deviceTestConnection = '/devices/test-connection';
   static String deviceTestConnectionById(String id) => '/devices/$id/test-connection';
+  static String deviceAgentPairingCode(String id) => '/devices/$id/agent/pairing-code';
   static String deviceItem(String id) => '/devices/$id';
   static String deviceEmergencyLock(String id) => '/devices/$id/emergency-lock';
   static String deviceAntiTethering(String id) => '/devices/$id/anti-tethering';
