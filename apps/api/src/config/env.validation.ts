@@ -14,12 +14,12 @@ export const envSchema = z.object({
   DATABASE_URL: z
     .string()
     .default(
-      'postgresql://postgres.mtstlpvqjxfzsrkzuvhq:hhaall112233hhaa@aws-0-ap-northeast-2.pooler.supabase.com:5432/postgres?sslmode=require',
+      'postgresql://postgres.qkugxzabstejytcswqcs:Hhaall112233hh@aws-1-ap-northeast-1.pooler.supabase.com:5432/postgres?sslmode=require',
     ),
-  DATABASE_HOST: z.string().default('aws-0-ap-northeast-2.pooler.supabase.com'),
+  DATABASE_HOST: z.string().default('aws-1-ap-northeast-1.pooler.supabase.com'),
   DATABASE_PORT: z.coerce.number().default(5432),
   DATABASE_NAME: z.string().default('postgres'),
-  DATABASE_USER: z.string().default('postgres.mtstlpvqjxfzsrkzuvhq'),
+  DATABASE_USER: z.string().default('postgres.qkugxzabstejytcswqcs'),
   DATABASE_PASSWORD: z.string().default('hhaall112233hhaa'),
   DATABASE_POOL_MIN: z.coerce.number().default(2),
   DATABASE_POOL_MAX: z.coerce.number().default(10),
@@ -103,9 +103,9 @@ export const envSchema = z.object({
   COOKIE_SAME_SITE: z.enum(['lax', 'strict', 'none']).default('lax'),
 
   // Supabase Storage
-  SUPABASE_URL: z.string().url().default('https://mtstlpvqjxfzsrkzuvhq.supabase.co'),
+  SUPABASE_URL: z.string().url().default('https://qkugxzabstejytcswqcs.supabase.co'),
   SUPABASE_SECRET_KEY: z.string().optional(),
-  SUPABASE_STORAGE_BUCKET: z.string().default('card-pdf-archive'),
+  SUPABASE_STORAGE_BUCKET: z.string().default('storage'),
   SUPABASE_BACKUP_BUCKET: z.string().default('router-backups'),
 });
 

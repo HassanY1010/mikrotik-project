@@ -11,7 +11,7 @@ export class ProvisioningBackupStorageService {
   constructor(private readonly configService: ConfigService) {
     this.supabaseUrl = (
       this.configService.get<string>('SUPABASE_URL') ||
-      'https://mtstlpvqjxfzsrkzuvhq.supabase.co'
+      'https://qkugxzabstejytcswqcs.supabase.co'
     ).replace(/\/+$/, '');
     this.secretKey = this.configService.get<string>('SUPABASE_SECRET_KEY') || '';
     this.bucket =
