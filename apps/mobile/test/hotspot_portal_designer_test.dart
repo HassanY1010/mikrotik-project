@@ -36,7 +36,13 @@ void main() {
 
       expect(bundle.files.length, 1);
       expect(bundle.mainHtmlPath, 'login.html');
-      expect(bundle.report.isValid, true); // It has an HTML file
+      // Missing username field is now a HARD rejection (not a warning): a
+      // login page without a username input can never authenticate a user.
+      expect(bundle.report.isValid, false);
+      expect(
+        bundle.report.errors.any((e) => e.contains('اسم المستخدم')),
+        isTrue,
+      );
 
       // Detected missing local files
       expect(bundle.report.missingLocalFiles, contains('css/style.css'));

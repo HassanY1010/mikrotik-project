@@ -157,6 +157,11 @@ export interface ProvisioningPreviewResponse {
   planToken?: {
     tenantId: string;
     deviceId: string;
+    /**
+     * Router address (IP/hostname) the plan was signed for. Covered by the
+     * Ed25519 signature; apply must refuse a plan signed for another host.
+     */
+    host?: string;
     sessionId?: string;
     snapshotHash?: string;
     commandsHash: string;
@@ -170,12 +175,35 @@ export interface ProvisioningPreviewResponse {
 export interface ExecutedStageLog {
   stage: string;
   command?: string;
-  status: 'SUCCESS' | 'FAILED' | 'SKIPPED';
+  /**
+   * COMMAND_SENT / COMMAND_ACCEPTED = the command reached the router but is
+   * NOT proven applied. VERIFIED / SKIPPED_VERIFIED = a live read matches the
+   * signed plan. FAILED = execution or verification failed. UNKNOWN = could
+   * not be read/compared (never a success). SUCCESS is legacy-only.
+   */
+  status:
+    | 'SUCCESS'
+    | 'FAILED'
+    | 'SKIPPED'
+    | 'COMMAND_SENT'
+    | 'COMMAND_ACCEPTED'
+    | 'VERIFIED'
+    | 'SKIPPED_VERIFIED'
+    | 'UNKNOWN';
   action?: 'CREATED' | 'MATCHED_EXISTING' | 'UPDATED' | 'CONFLICT_BLOCKED' | 'FAILED' | 'SKIPPED' | 'VERIFIED';
   previousValue?: string;
   verified?: boolean;
   error?: string;
   timestamp: string;
+}
+
+/** One planned setting proven (or not) against a fresh read of the router. */
+export interface ProvisioningCheck {
+  key: string;
+  label: string;
+  state: 'VERIFIED' | 'FAILED' | 'UNKNOWN';
+  detail: string;
+  required?: boolean;
 }
 
 export interface ProvisioningVerificationResult {
@@ -189,6 +217,13 @@ export interface ProvisioningVerificationResult {
   portalFilesVerified?: boolean;
   overallStatus: 'VERIFIED_READY' | 'PARTIALLY_VERIFIED' | 'VERIFICATION_FAILED';
   diagnosticsMessage: string;
+  /** Per-setting live checks derived from the signed plan (when reported). */
+  checks?: ProvisioningCheck[];
+  /** Real ping outcome: VERIFIED | FAILED | UNKNOWN — never assumed. */
+  pingStatus?: 'VERIFIED' | 'FAILED' | 'UNKNOWN';
+  pingDetail?: string;
+  /** false when any required check FAILED or could not be verified. */
+  allRequiredVerified?: boolean;
 }
 
 export interface ProvisioningApplyResult {

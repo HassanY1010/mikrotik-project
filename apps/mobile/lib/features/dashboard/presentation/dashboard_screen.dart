@@ -14,6 +14,123 @@ import '../../devices/presentation/quick_add_router_sheet.dart';
 import '../../router_setup/presentation/router_setup_screen.dart';
 import '../../auto_provisioning/presentation/auto_provisioning_screen.dart';
 
+/// Serialized ticker for the Dashboard's fast (CPU) polling loop.
+///
+/// Guarantees:
+///  * at most ONE [onTick] in flight at any moment — never concurrent CPU requests;
+///  * when a scheduled tick arrives while the previous cycle is still running,
+///    exactly ONE follow-up tick is deferred (coalesced) — the tick is not silently
+///    skipped, and no unbounded queue can build up;
+///  * every deferred / coalesced / dropped tick is counted and logged with a reason
+///    (`[DashboardPollingDiag]`), so overrun cycles are observable instead of invisible;
+///  * [stop] / [dispose] cancel the periodic timer and drop any pending deferred tick.
+class DashboardPollTicker {
+  DashboardPollTicker({
+    required Future<void> Function() onTick,
+    this.interval = const Duration(milliseconds: 1000),
+  }) : _onTick = onTick;
+
+  final Future<void> Function() _onTick;
+
+  /// Scheduled cadence of the ticker (unchanged 1000ms CPU polling cadence).
+  final Duration interval;
+
+  Timer? _timer;
+  bool _busy = false;
+  bool _deferredPending = false;
+  bool _stopped = true;
+
+  /// Cycles whose body actually ran (including deferred follow-ups).
+  int executedTicks = 0;
+
+  /// Scheduled ticks that found a cycle in flight and were deferred (once).
+  int deferredTicks = 0;
+
+  /// Extra scheduled ticks folded into an already-pending deferred tick.
+  int coalescedTicks = 0;
+
+  /// Ticks dropped because the ticker was stopped/disposed (reason logged).
+  int droppedTicks = 0;
+
+  /// Cycles whose body threw (counted, logged, loop stays alive).
+  int failedTicks = 0;
+
+  bool get isRunning => _timer != null;
+  bool get isBusy => _busy;
+  bool get hasDeferredTick => _deferredPending;
+
+  void start() {
+    _timer?.cancel();
+    _stopped = false;
+    _timer = Timer.periodic(interval, (_) {
+      // ignore: discarded_futures — tick() handles its own errors and counters
+      tick();
+    });
+  }
+
+  void stop() {
+    _stopped = true;
+    _timer?.cancel();
+    _timer = null;
+    if (_deferredPending) {
+      _deferredPending = false;
+      droppedTicks++;
+      _log('event=DROP reason=STOPPED_WITH_PENDING_DEFER');
+    }
+  }
+
+  void dispose() => stop();
+
+  Future<void> tick() async {
+    if (_stopped) {
+      droppedTicks++;
+      _log('event=DROP reason=TICK_WHILE_STOPPED');
+      return;
+    }
+    if (_busy) {
+      if (!_deferredPending) {
+        _deferredPending = true;
+        deferredTicks++;
+        _log('event=DEFER reason=PREVIOUS_CYCLE_STILL_RUNNING');
+      } else {
+        coalescedTicks++;
+        _log('event=COALESCE reason=DEFERRED_TICK_ALREADY_PENDING');
+      }
+      return;
+    }
+
+    _busy = true;
+    try {
+      // Single in-flight cycle; at most one coalesced follow-up runs here, never a queue.
+      do {
+        _deferredPending = false;
+        try {
+          await _onTick();
+          executedTicks++;
+        } catch (err) {
+          failedTicks++;
+          _log('event=FAIL reason=TICK_BODY_ERROR error=$err');
+        }
+      } while (_deferredPending && !_stopped);
+    } finally {
+      _busy = false;
+      if (_deferredPending) {
+        _deferredPending = false;
+        droppedTicks++;
+        _log('event=DROP reason=STOPPED_DURING_TICK');
+      }
+    }
+  }
+
+  void _log(String message) {
+    debugPrint(
+      '[DashboardPollingDiag] $message '
+      'executed=$executedTicks deferred=$deferredTicks '
+      'coalesced=$coalescedTicks dropped=$droppedTicks failed=$failedTicks',
+    );
+  }
+}
+
 class DashboardScreen extends ConsumerStatefulWidget {
   final Function(int tabIndex)? onNavigateTab;
   final VoidCallback? onOpenPos;
@@ -66,10 +183,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> with WidgetsB
   DateTime? _lastResumeRefreshAt;
 
   // Real-time live polling engine (decoupled fast CPU telemetry vs heavy secondary refreshes)
-  Timer? _livePollingTimer;
+  // The ticker serializes cycles: single in-flight tick, at most ONE deferred (coalesced)
+  // follow-up when a cycle overruns its interval — never a silent skip, never an unbounded queue.
+  late final DashboardPollTicker _liveTicker;
   Timer? _heavyRefreshTimer;
-  bool _isPollingMetrics = false;
   bool _isRefreshingHeavy = false;
+
+  /// Exposed for widget tests: the live polling ticker (serialization, defer
+  /// counters, and periodic-timer lifecycle).
+  @visibleForTesting
+  DashboardPollTicker get livePollTicker => _liveTicker;
   DateTime? _lastMetricsPollSuccessAt;
   FinancialReportModel? _lastKnownFinance;
 
@@ -77,12 +200,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> with WidgetsB
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _liveTicker = DashboardPollTicker(onTick: _executeDashboardPollingTick);
     _startLiveDashboardPolling();
   }
 
   @override
   void dispose() {
-    _livePollingTimer?.cancel();
+    _liveTicker.dispose();
     _heavyRefreshTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -99,30 +223,32 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> with WidgetsB
         _onAppResumed();
       }
     } else if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
-      _livePollingTimer?.cancel();
+      _liveTicker.stop();
       _heavyRefreshTimer?.cancel();
     }
   }
 
   void _startLiveDashboardPolling() {
-    _livePollingTimer?.cancel();
     _heavyRefreshTimer?.cancel();
     // Immediate initial polls on start
-    Future.microtask(() => _executeDashboardPollingTick());
+    Future.microtask(() => _liveTicker.tick());
     Future.microtask(() => _executeHeavyDashboardRefresh());
-    // Fast CPU & resource polling every 1.0 second (matches WinBox 1s cadence; strictly serialized, never blocked by heavy queries)
-    _livePollingTimer = Timer.periodic(const Duration(milliseconds: 1000), (_) {
-      _executeDashboardPollingTick();
-    });
+    // Fast CPU & resource polling every 1.0 second. The ticker keeps cycles strictly
+    // serialized: a cycle that overruns the interval defers exactly ONE follow-up tick
+    // (coalesced) instead of silently skipping it, and logs the reason.
+    _liveTicker.start();
     // Heavy secondary refreshes (sessions, reports, cards) every 10 seconds on independent timer
     _heavyRefreshTimer = Timer.periodic(const Duration(seconds: 10), (_) {
       _executeHeavyDashboardRefresh();
     });
   }
 
+  /// Body of a single fast polling cycle. Concurrency/deferral bookkeeping lives in
+  /// [DashboardPollTicker]; this method only performs one serialized poll and always
+  /// writes the newest successful reading (ordering is enforced by seq/stale guards
+  /// in `RouterSyncCoordinator`/`reportLocalTelemetry`).
   Future<void> _executeDashboardPollingTick() async {
-    if (_isPollingMetrics || !mounted) return;
-    _isPollingMetrics = true;
+    if (!mounted) return;
 
     try {
       final selectedId = ref.read(selectedRouterIdProvider);
@@ -144,8 +270,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> with WidgetsB
       }
     } catch (err) {
       debugPrint('Dashboard live polling tick warning: $err');
-    } finally {
-      _isPollingMetrics = false;
     }
   }
 

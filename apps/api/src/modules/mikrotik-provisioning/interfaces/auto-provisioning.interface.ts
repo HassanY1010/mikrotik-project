@@ -12,6 +12,7 @@ import type {
   RouterIpAddressItem,
   RouterIpPoolItem,
   RouterNatRuleItem,
+  RouterNtpServerItem,
   RouterPackageItem,
   RouterPppoeClientItem,
   RouterBondingItem,
@@ -161,6 +162,15 @@ export interface FullRouterDiscoveryReport {
   hotspotUserProfiles: HotspotProfileItem[];
   queueTypes: RouterQueueTypeItem[];
   schedulers: RouterSchedulerItem[];
+  /**
+   * Rows of the ROS7 `/system/ntp/client/servers` table.
+   * - `undefined` + `ntpServersReadFailed !== true`  -> NTP table not applicable (e.g. ROS6).
+   * - `undefined` + `ntpServersReadFailed === true`  -> UNKNOWN state (read attempted and failed):
+   *   planners must never treat this as "no servers exist".
+   * - `array` -> authoritative known state read from the router.
+   */
+  ntpServers?: RouterNtpServerItem[];
+  ntpServersReadFailed?: boolean;
   existingBackups: RouterBackupItem[];
   discoveryCompleteness?: DiscoveryCompletenessReport;
   wanRoleAmbiguous: boolean;
@@ -253,6 +263,8 @@ export interface AutoProvisioningPlan {
   planToken?: {
     tenantId: string;
     deviceId: string;
+    /** Router address the plan was signed for (covered by the signature). */
+    host?: string;
     sessionId: string;
     nonce: string;
     planHash: string;

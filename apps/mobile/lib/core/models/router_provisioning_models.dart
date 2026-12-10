@@ -102,6 +102,9 @@ class RouterDiscoverySnapshotModel {
   final List<Map<String, dynamic>> hotspotProfiles;
   final List<Map<String, dynamic>> hotspotUserProfiles;
   final Map<String, dynamic>? dns;
+  /// Raw rows of the ROS7 `/system/ntp/client/servers` table.
+  /// `null` = read not possible / unknown state (must never be treated as empty).
+  final List<Map<String, dynamic>>? ntpServers;
   final String? snapshotHash;
   final DateTime? discoveredAt;
   final bool isComplete;
@@ -126,6 +129,7 @@ class RouterDiscoverySnapshotModel {
     this.hotspotProfiles = const [],
     this.hotspotUserProfiles = const [],
     this.dns,
+    this.ntpServers,
     this.snapshotHash,
     this.discoveredAt,
     this.isComplete = true,
@@ -173,6 +177,7 @@ class RouterDiscoverySnapshotModel {
       hotspotProfiles: parseMapList(json['hotspotProfiles']),
       hotspotUserProfiles: parseMapList(json['hotspotUserProfiles']),
       dns: json['dns'] as Map<String, dynamic>?,
+      ntpServers: json['ntpServers'] is List ? parseMapList(json['ntpServers']) : null,
       snapshotHash: json['snapshotHash'] as String?,
       discoveredAt: json['discoveredAt'] != null ? DateTime.tryParse(json['discoveredAt'].toString()) : null,
       isComplete: json['isComplete'] as bool? ?? true,
@@ -196,6 +201,9 @@ class RouterDiscoverySnapshotModel {
     'hotspotProfiles': hotspotProfiles,
     'hotspotUserProfiles': hotspotUserProfiles,
     if (dns != null) 'dns': dns,
+    // Omitted when the NTP table could not be read: the API then treats the NTP
+    // state as UNKNOWN instead of falsely assuming "router has no servers".
+    if (ntpServers != null) 'ntpServers': ntpServers,
     'resource': {
       'version': version,
       'cpuLoad': cpuLoad,
@@ -474,7 +482,10 @@ class ProvisionPreviewResponse {
 class ExecutedStageLogModel {
   final String stage;
   final String? command;
-  final String status; // 'SUCCESS' | 'FAILED' | 'SKIPPED'
+
+  /// COMMAND_SENT | COMMAND_ACCEPTED | VERIFIED | SKIPPED_VERIFIED |
+  /// FAILED | UNKNOWN | SKIPPED | SUCCESS (legacy payloads only)
+  final String status;
   final String? error;
   final String timestamp;
 
@@ -490,7 +501,8 @@ class ExecutedStageLogModel {
     return ExecutedStageLogModel(
       stage: json['stage'] as String? ?? '',
       command: json['command'] as String?,
-      status: json['status'] as String? ?? 'SUCCESS',
+      // Never assume success when the producer omitted the status.
+      status: json['status'] as String? ?? 'UNKNOWN',
       error: json['error'] as String?,
       timestamp: json['timestamp'] as String? ?? '',
     );
@@ -505,6 +517,51 @@ class ExecutedStageLogModel {
   };
 }
 
+/// A single post-execution verification result for one planned setting.
+///
+/// [state] is one of:
+///  - `VERIFIED` : the live router state was read and matches the signed plan.
+///  - `FAILED`   : the live router state was read and does NOT match the plan
+///                 (or the required object is missing entirely).
+///  - `UNKNOWN`  : the state could not be read or compared. NEVER a success.
+class ProvisionCheckModel {
+  final String key;
+  final String label;
+  final String state;
+  final String detail;
+  final bool required;
+
+  const ProvisionCheckModel({
+    required this.key,
+    required this.label,
+    required this.state,
+    this.detail = '',
+    this.required = true,
+  });
+
+  bool get isVerified => state == 'VERIFIED';
+  bool get isFailed => state == 'FAILED';
+  bool get isUnknown => state == 'UNKNOWN';
+
+  factory ProvisionCheckModel.fromJson(Map<String, dynamic> json) {
+    return ProvisionCheckModel(
+      key: json['key'] as String? ?? '',
+      label: json['label'] as String? ?? '',
+      state: json['state'] as String? ?? 'UNKNOWN',
+      detail: json['detail'] as String? ?? '',
+      required: json['required'] as bool? ?? true,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'key': key,
+        'label': label,
+        'state': state,
+        'detail': detail,
+        'required': required,
+      };
+}
+
 class ProvisionVerificationResultModel {
   final bool internetReachable;
   final bool wanConfigured;
@@ -515,27 +572,47 @@ class ProvisionVerificationResultModel {
   final String overallStatus; // 'VERIFIED_READY' | 'PARTIALLY_VERIFIED' | 'VERIFICATION_FAILED'
   final String diagnosticsMessage;
 
+  /// Per-setting verification results (empty when the producer did not report them).
+  final List<ProvisionCheckModel> checks;
+
+  /// Real ping outcome: 'VERIFIED' | 'FAILED' | 'UNKNOWN' — never assumed.
+  final String pingStatus;
+  final String pingDetail;
+  final int pingPacketsSent;
+
   const ProvisionVerificationResultModel({
     required this.internetReachable,
     required this.wanConfigured,
     required this.defaultRouteActive,
     required this.hotspotOperational,
-    this.securityPoliciesVerified = true,
+    this.securityPoliciesVerified = false,
     this.pingPacketsReceived = 0,
     required this.overallStatus,
     required this.diagnosticsMessage,
+    this.checks = const [],
+    this.pingStatus = 'UNKNOWN',
+    this.pingDetail = '',
+    this.pingPacketsSent = 0,
   });
 
   factory ProvisionVerificationResultModel.fromJson(Map<String, dynamic> json) {
+    final checksRaw = json['checks'] as List<dynamic>? ?? const [];
     return ProvisionVerificationResultModel(
       internetReachable: json['internetReachable'] as bool? ?? false,
       wanConfigured: json['wanConfigured'] as bool? ?? false,
       defaultRouteActive: json['defaultRouteActive'] as bool? ?? false,
       hotspotOperational: json['hotspotOperational'] as bool? ?? false,
-      securityPoliciesVerified: json['securityPoliciesVerified'] as bool? ?? true,
+      // Never default an unproven security claim to true.
+      securityPoliciesVerified: json['securityPoliciesVerified'] as bool? ?? false,
       pingPacketsReceived: json['pingPacketsReceived'] as int? ?? 0,
       overallStatus: json['overallStatus'] as String? ?? 'VERIFICATION_FAILED',
       diagnosticsMessage: json['diagnosticsMessage'] as String? ?? '',
+      checks: checksRaw
+          .map((e) => ProvisionCheckModel.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      pingStatus: json['pingStatus'] as String? ?? 'UNKNOWN',
+      pingDetail: json['pingDetail'] as String? ?? '',
+      pingPacketsSent: json['pingPacketsSent'] as int? ?? 0,
     );
   }
 
@@ -548,7 +625,19 @@ class ProvisionVerificationResultModel {
     'pingPacketsReceived': pingPacketsReceived,
     'overallStatus': overallStatus,
     'diagnosticsMessage': diagnosticsMessage,
+    'checks': checks.map((c) => c.toJson()).toList(),
+    'pingStatus': pingStatus,
+    'pingDetail': pingDetail,
+    'pingPacketsSent': pingPacketsSent,
   };
+
+  /// First check whose key starts with [keyPrefix] (exact match when [exact]).
+  ProvisionCheckModel? findCheck(String keyPrefix, {bool exact = false}) {
+    for (final c in checks) {
+      if (exact ? c.key == keyPrefix : c.key.startsWith(keyPrefix)) return c;
+    }
+    return null;
+  }
 }
 
 class ProvisionApplyResult {

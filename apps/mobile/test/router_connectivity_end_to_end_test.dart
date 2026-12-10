@@ -71,6 +71,55 @@ class _MockRouterOsBinaryServer {
   final List<Map<String, String>> activeSessions;
   final String challengeHex = '0102030405060708090a0b0c0d0e0f10';
 
+  // Stateful filesystem + hotspot profile simulation so upload verification
+  // (existence + byte size) and html-directory read-back checks are exercised
+  // against a faithful device model instead of static fixtures.
+  final Map<String, int> _fileSizes = {}; // file name -> byte size
+  final Map<String, String> _fileIdsByName = {}; // file name -> .id
+  final Map<String, String> _fileNamesById = {}; // .id -> file name
+  String _profileHtmlDirectory;
+  String _profileHtmlDirectoryOverride;
+  int _fileSeq = 0;
+
+  // --- Failure/behavior flags for publish scenarios -------------------------
+  /// Every command received (as [cmd, ...args]) — used to assert ordering
+  /// (e.g. a profile read must happen AFTER the restore command).
+  final List<List<String>> commandLog = [];
+  /// profile/set returns !trap when the html-directory value equals this.
+  String? failSetForHtmlDir;
+  /// The restore (2nd+) profile/set command returns !trap.
+  bool failRestoreSet = false;
+  /// html-directory returned by the read-after-write verification print only.
+  String? verifyReadBackValue;
+  /// The profile read after a restore returns !trap.
+  bool failRollbackRead = false;
+  /// html-directory returned by the profile read after a restore.
+  String? rollbackReadBackValue;
+  /// Paths for which RouterOS omits the `size` attribute entirely.
+  final Set<String> omitSizeForPaths = {};
+  /// When true, /file/add silently drops staging writes (file never lands).
+  bool dropStagingWrites = false;
+  /// When true, uploads store MORE bytes than sent (size mismatch upward).
+  bool inflateWrites = false;
+  /// Create a file under this directory during upload (concurrent change).
+  String? spawnOverrideDirOnUpload;
+  /// Extra hotspot profiles that must never be touched by a single-profile
+  /// publish (name -> html-directory).
+  final Map<String, String> extraProfiles = {};
+  /// Seed an existing file on the mock router (name must include directories,
+  /// e.g. `hotspot-staging/login.html`).
+  void seedFile(String name, int size) {
+    _fileSizes[name] = size;
+    final id = _fileIdsByName.putIfAbsent(name, () => '*s${_fileIdsByName.length + 1}');
+    _fileNamesById[id] = name;
+  }
+
+  // Read-back sequencing counters (verification print vs the read print that
+  // follows a restore attempt).
+  int _profileSetCount = 0;
+  bool _verifyPrintConsumed = false;
+  bool _rollbackPrintConsumed = false;
+
   int get port => _server.port;
 
   _MockRouterOsBinaryServer({
@@ -79,7 +128,11 @@ class _MockRouterOsBinaryServer {
     this.expectedPassword = 'secret',
     Map<String, String>? resourceAttrs,
     this.activeSessions = const [],
-  }) : resourceAttrs = resourceAttrs ??
+    String profileHtmlDirectory = 'hotspot',
+    String profileHtmlDirectoryOverride = '',
+  })  : _profileHtmlDirectory = profileHtmlDirectory,
+        _profileHtmlDirectoryOverride = profileHtmlDirectoryOverride,
+        resourceAttrs = resourceAttrs ??
             {
               'board-name': legacyMd5 ? 'RB951Ui-2HnD' : 'hAP ax^2',
               'version': legacyMd5 ? '6.49.10 (long-term)' : '7.16.1 (stable)',
@@ -145,6 +198,7 @@ class _MockRouterOsBinaryServer {
   void _processSentence(Socket socket, List<String> words) {
     if (words.isEmpty) return;
     final cmd = words.first;
+    commandLog.add(List<String>.from(words));
     final attrs = <String, String>{};
     for (final w in words.skip(1)) {
       if (w.startsWith('=')) {
@@ -205,6 +259,26 @@ class _MockRouterOsBinaryServer {
     }
 
     if (cmd == '/file/print') {
+      // Optional ?name= lookup (used by the uploader to detect existing files)
+      String? nameFilter;
+      for (final w in words.skip(1)) {
+        if (w.startsWith('?name=')) {
+          nameFilter = w.substring('?name='.length);
+        }
+      }
+      if (nameFilter != null) {
+        final size = _fileSizes[nameFilter];
+        if (size != null) {
+          socket.add(_encodeSentence([
+            '!re',
+            '=.id=${_fileIdsByName[nameFilter]!}',
+            '=name=$nameFilter',
+            if (!omitSizeForPaths.contains(nameFilter)) '=size=$size',
+          ]));
+        }
+        socket.add(_encodeSentence(['!done']));
+        return;
+      }
       socket.add(_encodeSentence([
         '!re',
         '=.id=*f1',
@@ -212,22 +286,152 @@ class _MockRouterOsBinaryServer {
         '=size=2048',
         '=creation-time=jan/01/2026 12:00:00',
       ]));
+      for (final entry in _fileSizes.entries) {
+        socket.add(_encodeSentence([
+          '!re',
+          '=.id=${_fileIdsByName[entry.key]!}',
+          '=name=${entry.key}',
+          if (!omitSizeForPaths.contains(entry.key)) '=size=${entry.value}',
+        ]));
+      }
+      socket.add(_encodeSentence(['!done']));
+      return;
+    }
+
+    if (cmd == '/file/add') {
+      final name = attrs['name'];
+      final contentBytes = _contentsByteLength(words);
+      if (name == null || contentBytes == null) {
+        socket.add(_encodeSentence(['!trap', '=message=invalid file add arguments']));
+        socket.add(_encodeSentence(['!done']));
+        return;
+      }
+      final isStagingWrite = name.contains('-staging/');
+      if (!(dropStagingWrites && isStagingWrite)) {
+        _fileSeq++;
+        final id = '*u$_fileSeq';
+        _fileIdsByName[name] = id;
+        _fileNamesById[id] = name;
+        _fileSizes[name] = inflateWrites ? contentBytes + 20 : contentBytes;
+        // Concurrent change: a file appears under the override directory while
+        // the upload runs (the pre-upload gate could not see it).
+        final spawnDir = spawnOverrideDirOnUpload;
+        if (spawnDir != null && !_fileSizes.containsKey('$spawnDir/index.html')) {
+          _fileSeq++;
+          final spawnId = '*u$_fileSeq';
+          _fileIdsByName['$spawnDir/index.html'] = spawnId;
+          _fileNamesById[spawnId] = '$spawnDir/index.html';
+          _fileSizes['$spawnDir/index.html'] = 10;
+        }
+      }
+      socket.add(_encodeSentence(['!done']));
+      return;
+    }
+
+    if (cmd == '/file/set') {
+      final id = attrs['.id'];
+      final contentBytes = _contentsByteLength(words);
+      final name = id != null ? _fileNamesById[id] : null;
+      if (name != null && contentBytes != null) {
+        _fileSizes[name] = contentBytes;
+      }
       socket.add(_encodeSentence(['!done']));
       return;
     }
 
     if (cmd == '/ip/hotspot/profile/print') {
+      // Read AFTER a restore attempt (2nd profile/set).
+      if (_profileSetCount >= 2 && !_rollbackPrintConsumed) {
+        _rollbackPrintConsumed = true;
+        if (failRollbackRead) {
+          socket.add(_encodeSentence(['!trap', '=message=profile read failed after restore']));
+          socket.add(_encodeSentence(['!done']));
+          return;
+        }
+        socket.add(_encodeSentence([
+          '!re',
+          '=.id=*p1',
+          '=name=hsprof1',
+          '=html-directory=${rollbackReadBackValue ?? _profileHtmlDirectory}',
+          '=html-directory-override=$_profileHtmlDirectoryOverride',
+        ]));
+        socket.add(_encodeSentence(['!done']));
+        return;
+      }
+      // Read-after-write verification print (after the 1st profile/set).
+      if (_profileSetCount >= 1 && !_verifyPrintConsumed) {
+        _verifyPrintConsumed = true;
+        final value = verifyReadBackValue ?? _profileHtmlDirectory;
+        socket.add(_encodeSentence([
+          '!re',
+          '=.id=*p1',
+          '=name=hsprof1',
+          '=html-directory=$value',
+          '=html-directory-override=$_profileHtmlDirectoryOverride',
+        ]));
+        for (final e in extraProfiles.entries) {
+          socket.add(_encodeSentence([
+            '!re',
+            '=.id=*x${e.key}',
+            '=name=${e.key}',
+            '=html-directory=${e.value}',
+            '=html-directory-override=',
+          ]));
+        }
+        socket.add(_encodeSentence(['!done']));
+        return;
+      }
       socket.add(_encodeSentence([
         '!re',
         '=.id=*p1',
         '=name=hsprof1',
-        '=html-directory=hotspot',
+        '=html-directory=$_profileHtmlDirectory',
+        '=html-directory-override=$_profileHtmlDirectoryOverride',
       ]));
+      for (final e in extraProfiles.entries) {
+        socket.add(_encodeSentence([
+          '!re',
+          '=.id=*x${e.key}',
+          '=name=${e.key}',
+          '=html-directory=${e.value}',
+          '=html-directory-override=',
+        ]));
+      }
+      socket.add(_encodeSentence(['!done']));
+      return;
+    }
+
+    if (cmd == '/ip/hotspot/profile/set') {
+      _profileSetCount += 1;
+      final htmlDir = attrs['html-directory'];
+      if (failSetForHtmlDir != null && htmlDir == failSetForHtmlDir) {
+        socket.add(_encodeSentence(['!trap', '=message=cannot set html-directory to $htmlDir']));
+        socket.add(_encodeSentence(['!done']));
+        return;
+      }
+      if (failRestoreSet && _profileSetCount >= 2) {
+        socket.add(_encodeSentence(['!trap', '=message=restore command rejected']));
+        socket.add(_encodeSentence(['!done']));
+        return;
+      }
+      if (htmlDir != null) {
+        _profileHtmlDirectory = htmlDir;
+      }
       socket.add(_encodeSentence(['!done']));
       return;
     }
 
     socket.add(_encodeSentence(['!done']));
+  }
+
+  /// Byte length of the `=contents=` word (UTF-8), or null when absent.
+  int? _contentsByteLength(List<String> words) {
+    for (final w in words.skip(1)) {
+      if (w.startsWith('=contents=')) {
+        return utf8.encode(w.substring('=contents='.length)).length;
+      }
+    }
+    return null;
   }
 }
 
@@ -864,6 +1068,303 @@ void main() {
       expect(publishRes['success'], isTrue);
       expect(publishRes['filesWritten'].length, 2);
       expect(publishRes['profileUpdated'], isNotNull);
+    });
+
+    // --- P0/P1 publish hardening: overwrite consent, html-directory-override,
+    //     verified rollback, fail-closed size checks, single-profile policy ---
+
+    final portalFiles = [
+      {'name': 'login.html', 'content': '<html><body>Portal</body></html>', 'encoding': 'utf-8'},
+    ];
+
+    Future<PortalPublishException> expectPublishFailure(
+      Future<Map<String, dynamic>> future,
+    ) async {
+      try {
+        await future;
+        fail('expected PortalPublishException but publish succeeded');
+      } on PortalPublishException catch (ex) {
+        return ex;
+      }
+    }
+
+    Future<Map<String, dynamic>> publish({
+      bool overwriteConfirmed = false,
+      String applyToProfile = 'hsprof1',
+    }) {
+      final discovery = MikrotikDiscoveryService();
+      return discovery.publishPortalLocally(
+        host: '127.0.0.1',
+        username: 'admin',
+        password: 'secret',
+        files: portalFiles,
+        directoryName: 'hotspot',
+        applyToProfile: applyToProfile,
+        apiPort: rosServer.port,
+        overwriteConfirmed: overwriteConfirmed,
+      );
+    }
+
+    bool didUpload() =>
+        rosServer.commandLog.any((c) => c.first == '/file/add' || c.first == '/file/set');
+    bool didSwitchProfile() => rosServer.commandLog.any((c) =>
+        c.first == '/ip/hotspot/profile/set' && c.contains('=html-directory=hotspot-staging'));
+
+    test('P1 overwrite: rejects when staging already has files and writes nothing', () async {
+      rosServer.seedFile('hotspot-staging/login.html', 10);
+
+      final ex = await expectPublishFailure(publish());
+
+      expect(ex.code, 'OVERWRITE_CONFIRMATION_REQUIRED');
+      expect(ex.existingFilesCount, 1);
+      expect(ex.directory, 'hotspot-staging');
+      expect(didUpload(), isFalse);
+      expect(didSwitchProfile(), isFalse);
+    });
+
+    test('P1 overwrite: publishes only with explicit confirmation', () async {
+      rosServer.seedFile('hotspot-staging/login.html', 10);
+
+      final res = await publish(overwriteConfirmed: true);
+
+      expect(res['success'], isTrue);
+      expect(res['filesVerified'], ['login.html']);
+      expect(
+        rosServer._fileSizes['hotspot-staging/login.html'],
+        utf8.encode('<html><body>Portal</body></html>').length,
+      );
+    });
+
+    test('P1 overwrite: retry after rejection succeeds — dismissal is never consent', () async {
+      rosServer.seedFile('hotspot-staging/login.html', 10);
+
+      // 1st attempt without confirmation → rejected, nothing written
+      final first = await expectPublishFailure(publish());
+      expect(first.code, 'OVERWRITE_CONFIRMATION_REQUIRED');
+      expect(didUpload(), isFalse);
+
+      // Explicit confirmation on retry → succeeds
+      final res = await publish(overwriteConfirmed: true);
+      expect(res['success'], isTrue);
+      expect(didUpload(), isTrue);
+    });
+
+    test('P0 override: publishes normally when html-directory-override is empty', () async {
+      final res = await publish();
+
+      expect(res['success'], isTrue);
+      expect(res['originalHtmlDirectoryOverride'], '');
+      expect(res['profileSwitchVerified'], isTrue);
+      expect(res['profileUpdatedHtmlDirectory'], 'hotspot-staging');
+      expect(res['profileResolution'], 'requested');
+      expect(res['rollbackAttempted'], isFalse);
+      expect(res['rollbackVerified'], isFalse);
+      expect(res['originalHtmlDirectory'], 'hotspot');
+      expect(res['loginHtmlExpectedBytes'],
+          utf8.encode('<html><body>Portal</body></html>').length);
+      expect(res['loginHtmlVerifiedBytes'],
+          utf8.encode('<html><body>Portal</body></html>').length);
+      expect(res['allProfilesUpdated'], ['hsprof1']);
+    });
+
+    test('P0 override: refuses to publish when the override directory exists', () async {
+      final server = _MockRouterOsBinaryServer(
+        legacyMd5: false,
+        profileHtmlDirectoryOverride: 'custom-portal',
+      );
+      await server.start();
+      server.seedFile('custom-portal/index.html', 10);
+      try {
+        final discovery = MikrotikDiscoveryService();
+        final ex = await expectPublishFailure(discovery.publishPortalLocally(
+          host: '127.0.0.1',
+          username: 'admin',
+          password: 'secret',
+          files: portalFiles,
+          directoryName: 'hotspot',
+          applyToProfile: 'hsprof1',
+          apiPort: server.port,
+        ));
+
+        expect(ex.code, 'HTML_DIRECTORY_OVERRIDE_ACTIVE');
+        expect(ex.htmlDirectoryOverride, 'custom-portal');
+        expect(ex.profileName, 'hsprof1');
+        expect(server.commandLog.any((c) => c.first == '/file/add'), isFalse);
+        expect(server.commandLog.any((c) => c.first == '/ip/hotspot/profile/set'), isFalse);
+        expect(server._profileHtmlDirectory, 'hotspot');
+      } finally {
+        await server.stop();
+      }
+    });
+
+    test('P0 override: publishes when the override directory does not exist and keeps it', () async {
+      final server = _MockRouterOsBinaryServer(
+        legacyMd5: false,
+        profileHtmlDirectoryOverride: 'ghost-dir',
+      );
+      await server.start();
+      try {
+        final discovery = MikrotikDiscoveryService();
+        final res = await discovery.publishPortalLocally(
+          host: '127.0.0.1',
+          username: 'admin',
+          password: 'secret',
+          files: portalFiles,
+          directoryName: 'hotspot',
+          applyToProfile: 'hsprof1',
+          apiPort: server.port,
+        );
+
+        expect(res['success'], isTrue);
+        expect(res['originalHtmlDirectoryOverride'], 'ghost-dir');
+        expect(res['profileUpdatedHtmlDirectory'], 'hotspot-staging');
+        expect(server._profileHtmlDirectory, 'hotspot-staging');
+        // The user's override setting was never cleared or changed
+        expect(server._profileHtmlDirectoryOverride, 'ghost-dir');
+      } finally {
+        await server.stop();
+      }
+    });
+
+    test('P0 override: detects an override that becomes effective during upload and rolls back', () async {
+      rosServer.spawnOverrideDirOnUpload = 'later-dir';
+      rosServer._profileHtmlDirectoryOverride = 'later-dir';
+
+      final ex = await expectPublishFailure(publish());
+
+      expect(ex.code, 'PROFILE_SWITCH_FAILED');
+      expect(ex.message, contains('المجلد الفعلي الذي سيقدمه Hotspot'));
+      expect(ex.rollbackAttempted, isTrue);
+      expect(ex.rollbackVerified, isTrue);
+      // Restored and proven by read-back
+      expect(rosServer._profileHtmlDirectory, 'hotspot');
+      expect(rosServer._profileHtmlDirectoryOverride, 'later-dir');
+    });
+
+    test('P0 rollback: switch failure restores the original and proves it by read-back', () async {
+      rosServer.failSetForHtmlDir = 'hotspot-staging';
+
+      final ex = await expectPublishFailure(publish());
+
+      expect(ex.code, 'PROFILE_SWITCH_FAILED');
+      expect(ex.rollbackAttempted, isTrue);
+      expect(ex.rollbackVerified, isTrue);
+      expect(ex.originalHtmlDirectory, 'hotspot');
+      expect(ex.message, contains('تمت استعادة الإعداد الأصلي'));
+      // A profile read happened AFTER the restore command (proof, not assumption)
+      final log = rosServer.commandLog;
+      final restoreIdx = log.indexWhere(
+          (c) => c.first == '/ip/hotspot/profile/set' && c.contains('=html-directory=hotspot'));
+      expect(restoreIdx, greaterThanOrEqualTo(0));
+      final readAfterRestore =
+          log.indexWhere((c) => c.first == '/ip/hotspot/profile/print', restoreIdx);
+      expect(readAfterRestore, greaterThan(restoreIdx));
+      expect(rosServer._profileHtmlDirectory, 'hotspot');
+    });
+
+    test('P0 rollback: restore command failure reports rollbackVerified=false', () async {
+      rosServer.verifyReadBackValue = 'wrong-dir';
+      rosServer.failRestoreSet = true;
+
+      final ex = await expectPublishFailure(publish());
+
+      expect(ex.code, 'PROFILE_SWITCH_FAILED');
+      expect(ex.rollbackAttempted, isTrue);
+      expect(ex.rollbackVerified, isFalse);
+      expect(ex.message, contains('rollbackVerified=false'));
+      // The router stayed on the staging value — the failure is NOT hidden
+      expect(rosServer._profileHtmlDirectory, 'hotspot-staging');
+    });
+
+    test('P0 rollback: read failure after a successful restore reports rollbackVerified=false', () async {
+      rosServer.verifyReadBackValue = 'wrong-dir';
+      rosServer.failRollbackRead = true;
+
+      final ex = await expectPublishFailure(publish());
+
+      expect(ex.code, 'PROFILE_SWITCH_FAILED');
+      expect(ex.rollbackAttempted, isTrue);
+      expect(ex.rollbackVerified, isFalse);
+      expect(ex.message, contains('profile read failed after restore'));
+      // The restore command ran, but no restore success is claimed without a read
+      expect(rosServer._profileHtmlDirectory, 'hotspot');
+    });
+
+    test('P0 rollback: value mismatch after restore reports rollbackVerified=false', () async {
+      rosServer.verifyReadBackValue = 'wrong-dir';
+      rosServer.rollbackReadBackValue = 'stale-value';
+
+      final ex = await expectPublishFailure(publish());
+
+      expect(ex.code, 'PROFILE_SWITCH_FAILED');
+      expect(ex.rollbackAttempted, isTrue);
+      expect(ex.rollbackVerified, isFalse);
+      expect(ex.message, contains('لا تطابق القيمة الأصلية'));
+      // The restore command itself persisted the original value
+      expect(rosServer._profileHtmlDirectory, 'hotspot');
+    });
+
+    test('P1 size: missing size attribute fails verification and never switches the profile', () async {
+      rosServer.omitSizeForPaths.add('hotspot-staging/login.html');
+
+      final ex = await expectPublishFailure(publish());
+
+      expect(ex.code, 'PORTAL_FILE_SIZE_MISSING');
+      expect(didSwitchProfile(), isFalse);
+      expect(rosServer._profileHtmlDirectory, 'hotspot');
+    });
+
+    test('P1 size: a root file with the same basename never satisfies verification', () async {
+      // Root file with the EXACT expected bytes: the old basename fallback
+      // would have accepted it; the full-path rule must reject it.
+      rosServer.seedFile(
+          'login.html', utf8.encode('<html><body>Portal</body></html>').length);
+      rosServer.dropStagingWrites = true;
+
+      final ex = await expectPublishFailure(publish());
+
+      expect(ex.code, 'PORTAL_FILE_NOT_FOUND_IN_TARGET_DIR');
+      expect(didSwitchProfile(), isFalse);
+      expect(rosServer._profileHtmlDirectory, 'hotspot');
+    });
+
+    test('P1 size: a stored size different from the bytes sent fails verification', () async {
+      rosServer.inflateWrites = true;
+
+      final ex = await expectPublishFailure(publish());
+
+      expect(ex.code, 'PORTAL_FILE_SIZE_MISMATCH');
+      expect(didSwitchProfile(), isFalse);
+      expect(rosServer._profileHtmlDirectory, 'hotspot');
+    });
+
+    test('P0 single profile: only the resolved profile is updated — others untouched', () async {
+      rosServer.extraProfiles['other-prof'] = 'other-dir';
+
+      final res = await publish();
+
+      expect(res['success'], isTrue);
+      expect(res['profileUpdated'], 'hsprof1');
+      expect(res['allProfilesUpdated'], ['hsprof1']);
+
+      final setCommands = rosServer.commandLog
+          .where((c) => c.first == '/ip/hotspot/profile/set')
+          .toList();
+      expect(setCommands.length, 1);
+      expect(setCommands.single, contains('=.id=*p1'));
+      expect(rosServer.extraProfiles['other-prof'], 'other-dir');
+    });
+
+    test('P0 no early success: a failed verification never returns a success result', () async {
+      // Truncated upload → size mismatch → hard failure before any switch
+      rosServer.omitSizeForPaths.add('hotspot-staging/login.html');
+
+      await expectPublishFailure(publish());
+
+      // No success-shaped result can exist: the profile is untouched and no
+      // profile/set command was ever issued.
+      expect(rosServer._profileHtmlDirectory, 'hotspot');
+      expect(didSwitchProfile(), isFalse);
     });
   });
 }

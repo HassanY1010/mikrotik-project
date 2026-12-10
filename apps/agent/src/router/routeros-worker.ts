@@ -30,6 +30,7 @@ import {
   HotspotPortalPublishPayload,
   HotspotPortalPublishResult,
 } from '../types';
+import { PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES } from '@mikrotik-saas/shared-types';
 
 interface CommandResponse {
   type: '!re' | '!done' | '!trap' | '!fatal';
@@ -773,14 +774,34 @@ export class RouterOsWorker implements IRouterWorker {
       throw new Error('No files provided for HotSpot portal deployment.');
     }
 
+    // Stage [validation]: central size budget in UTF-8 BYTES (never characters).
+    // Reject before upload so RouterOS can never silently truncate a text file.
+    // Binary (base64) files are exempt and rely on post-upload size verification.
+    for (const file of payload.files) {
+      if (file.encoding === 'base64') continue;
+      const actualBytes = Buffer.byteLength(file.content ?? '', 'utf8');
+      if (actualBytes > PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES) {
+        throw new Error(
+          `[validation] File "${file.name}" is ${actualBytes} bytes (UTF-8), exceeding the ${PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES}-byte portal file budget. Upload aborted to prevent silent truncation on the router.`,
+        );
+      }
+    }
+
+    const loginHtmlFile = payload.files.find((f) => (f.name ?? '').toLowerCase().endsWith('login.html'));
+    const loginHtmlExpectedBytes = loginHtmlFile
+      ? Buffer.byteLength(loginHtmlFile.content ?? '', 'utf8')
+      : undefined;
+
     // 1. Flash Detection & Staging Directory Setup
     let hasFlash = false;
     let existingFileNames = new Set<string>();
+    let initialFileListOk = false;
     try {
       const verifyRes = await this.executeCommand(['/file/print']);
       const fileRecs = verifyRes.filter((r) => r.type === '!re');
       existingFileNames = new Set(fileRecs.map((r) => r.attributes['name'] ?? ''));
       hasFlash = Array.from(existingFileNames).some((name) => name.startsWith('flash/'));
+      initialFileListOk = true;
     } catch {
       // Non-fatal
     }
@@ -794,33 +815,93 @@ export class RouterOsWorker implements IRouterWorker {
       throw new Error(`Staging directory "${stagingDir}" contains ${existingInStaging.length} existing files. Overwrite confirmation required.`);
     }
 
-    // 3. Capture Original Profile Settings for Rollback
+    // 3. Unified target-profile resolution (mirrors API & Flutter paths):
+    //    requested -> active-server -> canonical('Mikrotik' | 'default' | first) -> none.
+    //    'none' is a hard failure: uploading without activating a profile would be
+    //    a false success (files present but the portal never served).
     let originalProfileName: string | undefined;
     let originalHtmlDirectory: string | undefined;
+    let originalHtmlDirectoryOverride = '';
     let targetProfileId: string | undefined;
+    let profileResolution: 'requested' | 'active-server' | 'canonical' | 'none' = 'none';
 
     try {
       const profRes = await this.executeCommand(['/ip/hotspot/profile/print']);
       const profRecs = profRes.filter((r) => r.type === '!re');
+
+      let activeServerProfileName: string | undefined;
+      try {
+        const hsRes = await this.executeCommand(['/ip/hotspot/print']);
+        const hsRecs = hsRes.filter((r) => r.type === '!re');
+        activeServerProfileName = hsRecs.find((h) => h.attributes['profile'])?.attributes['profile'];
+      } catch {
+        // Non-fatal: fall through to canonical resolution
+      }
+
       if (payload.applyToProfile) {
         const match = profRecs.find((r) => r.attributes['name'] === payload.applyToProfile!.trim());
         if (match) {
           originalProfileName = match.attributes['name'];
           originalHtmlDirectory = match.attributes['html-directory'] ?? 'hotspot';
+          originalHtmlDirectoryOverride = (match.attributes['html-directory-override'] ?? '').trim();
           targetProfileId = match.attributes['.id'];
+          profileResolution = 'requested';
         }
-      } else if (profRecs.length > 0) {
-        const firstProf = profRecs[0];
-        originalProfileName = firstProf.attributes['name'];
-        originalHtmlDirectory = firstProf.attributes['html-directory'] ?? 'hotspot';
-        targetProfileId = firstProf.attributes['.id'];
       }
-    } catch (profErr) {
-      // Non-fatal
+
+      if (!targetProfileId && activeServerProfileName) {
+        const activeMatch = profRecs.find((r) => r.attributes['name'] === activeServerProfileName);
+        if (activeMatch) {
+          originalProfileName = activeMatch.attributes['name'];
+          originalHtmlDirectory = activeMatch.attributes['html-directory'] ?? 'hotspot';
+          originalHtmlDirectoryOverride = (activeMatch.attributes['html-directory-override'] ?? '').trim();
+          targetProfileId = activeMatch.attributes['.id'];
+          profileResolution = 'active-server';
+        }
+      }
+
+      if (!targetProfileId && profRecs.length > 0) {
+        const canonicalMatch =
+          profRecs.find((r) => r.attributes['name'] === 'Mikrotik') ||
+          profRecs.find((r) => r.attributes['name'] === 'default') ||
+          profRecs[0];
+        originalProfileName = canonicalMatch.attributes['name'];
+        originalHtmlDirectory = canonicalMatch.attributes['html-directory'] ?? 'hotspot';
+        originalHtmlDirectoryOverride = (canonicalMatch.attributes['html-directory-override'] ?? '').trim();
+        targetProfileId = canonicalMatch.attributes['.id'];
+        profileResolution = 'canonical';
+      }
+    } catch {
+      // Non-fatal: resolution failure is handled by the 'none' check below
+    }
+
+    if (!targetProfileId || !originalProfileName) {
+      throw new Error(
+        '[profile-switch] No Hotspot Profile could be resolved on the router; refusing to report a successful publish without a verified html-directory activation.',
+      );
+    }
+
+    // html-directory-override gate (P0): RouterOS serves the login pages from
+    // html-directory-override when it is set AND its directory exists — changing
+    // html-directory alone would then be a false success. The override is a user
+    // setting: it is never cleared or changed silently, so an active override is
+    // a hard rejection. When the file listing is unavailable we cannot prove the
+    // override directory is absent, so we fail closed.
+    if (originalHtmlDirectoryOverride) {
+      const overrideDir = originalHtmlDirectoryOverride;
+      const overrideExists =
+        !initialFileListOk ||
+        Array.from(existingFileNames).some((n) => n === overrideDir || n.startsWith(`${overrideDir}/`));
+      if (overrideExists) {
+        throw new Error(
+          `[html-directory-override] Profile "${originalProfileName}" serves its pages from the active html-directory-override "${overrideDir}" (existing directory); changing html-directory alone would be a false success. Refusing to publish. The override was left untouched — clear or remove html-directory-override on the router manually, then retry.`,
+        );
+      }
     }
 
     // 4. Upload Files to Staging (Lossless Binary Support)
     const written: string[] = [];
+    const expectedSizes = new Map<string, number>();
     for (const file of payload.files) {
       const cleanName = (file.name ?? '')
         .replace(/^\/+/, '')
@@ -832,12 +913,16 @@ export class RouterOsWorker implements IRouterWorker {
       const filePath = `${stagingDir}/${cleanName}`;
 
       let contentsWord: string | Buffer;
+      let expectedBytes: number;
       if (file.encoding === 'base64') {
         const binBuf = Buffer.from(file.content ?? '', 'base64');
         contentsWord = Buffer.concat([Buffer.from('=contents='), binBuf]);
+        expectedBytes = binBuf.length;
       } else {
         contentsWord = `=contents=${file.content ?? ''}`;
+        expectedBytes = Buffer.byteLength(file.content ?? '', 'utf8');
       }
+      expectedSizes.set(cleanName, expectedBytes);
 
       // Check if file exists on router
       const checkRes = await this.executeCommand(['/file/print', `?name=${filePath}`]);
@@ -851,7 +936,7 @@ export class RouterOsWorker implements IRouterWorker {
         ]);
         const trap = setRes.find((r) => r.type === '!trap');
         if (trap) {
-          throw new Error(`Failed to update router file "${filePath}": ${trap.attributes['message'] ?? 'unknown error'}`);
+          throw new Error(`[upload] Failed to update router file "${filePath}": ${trap.attributes['message'] ?? 'unknown error'}`);
         }
       } else {
         const addRes = await this.executeCommand([
@@ -861,32 +946,73 @@ export class RouterOsWorker implements IRouterWorker {
         ]);
         const trap = addRes.find((r) => r.type === '!trap');
         if (trap) {
-          throw new Error(`Failed to create router file "${filePath}": ${trap.attributes['message'] ?? 'unknown error'}`);
+          throw new Error(`[upload] Failed to create router file "${filePath}": ${trap.attributes['message'] ?? 'unknown error'}`);
         }
       }
 
       written.push(cleanName);
     }
 
-    // 5. Verify Written Files in Staging
+    // 5. Verify Written Files in Staging — fail-closed (P1): the file MUST
+    // exist at its FULL path inside the staging directory (never a basename
+    // fallback, so a root file with the same name can never satisfy the check),
+    // RouterOS MUST return a `size` attribute (missing size = failed
+    // verification, not a pass), and the reported size MUST equal the exact
+    // UTF-8 byte length that was sent.
     const verified: string[] = [];
+    let loginHtmlVerifiedBytes: number | undefined;
     const postVerifyRes = await this.executeCommand(['/file/print']);
-    const postExistingFileNames = new Set(
-      postVerifyRes.filter((r) => r.type === '!re').map((r) => r.attributes['name']),
-    );
+    const postRecords = postVerifyRes.filter((r) => r.type === '!re');
+    const postFileMap = new Map<string, { size: number; hasSizeAttr: boolean }>();
+    for (const rec of postRecords) {
+      const fName = rec.attributes['name'] ?? '';
+      postFileMap.set(fName, {
+        size: parseInt(rec.attributes['size'] ?? '0', 10),
+        hasSizeAttr: rec.attributes['size'] !== undefined,
+      });
+    }
+    const postFileNames = Array.from(postFileMap.keys());
+
     for (const w of written) {
       const targetPath = `${stagingDir}/${w}`;
-      if (postExistingFileNames.has(targetPath) || postExistingFileNames.has(w)) {
-        verified.push(w);
+      const entry = postFileMap.get(targetPath);
+      if (!entry) {
+        throw new Error(
+          `[size-verification] File "${w}" was NOT found at its full target path "${targetPath}" after upload (a file with the same basename elsewhere does not count). Profile switch aborted.`,
+        );
       }
+      if (!entry.hasSizeAttr) {
+        throw new Error(
+          `[size-verification] RouterOS returned no size attribute for "${targetPath}" — verification failed closed (existence alone is not proof of content integrity). Profile switch aborted.`,
+        );
+      }
+      const expected = expectedSizes.get(w) ?? 0;
+      if (entry.size !== expected) {
+        throw new Error(
+          `[size-verification] File "${w}" was written with a mismatched size on the router: ${entry.size} bytes found, ${expected} bytes expected. Profile switch aborted to protect the login page.`,
+        );
+      }
+      if (w.toLowerCase().endsWith('login.html')) {
+        loginHtmlVerifiedBytes = entry.size;
+      }
+      verified.push(w);
     }
 
     if (verified.length < written.length) {
-      throw new Error(`Staging verification incomplete: ${verified.length}/${written.length} files verified. Profile update aborted.`);
+      throw new Error(
+        `[size-verification] Staging verification incomplete: ${verified.length}/${written.length} files verified. Profile update aborted.`,
+      );
     }
 
-    // 6. Atomic Profile Update with Immediate Rollback on Failure
+    // 6. Atomic Profile Update with read-back verification and a VERIFIED
+    // rollback on failure (P0): after the switch we re-read BOTH html-directory
+    // and html-directory-override and confirm the directory Hotspot will
+    // actually serve from. On any failure we restore the original value, READ
+    // IT BACK, and compare — a rollback is never "successful" merely because
+    // the set command was sent, and a restore failure is never hidden.
     let profileUpdated: string | undefined;
+    let profileSwitchVerified = false;
+    let profileUpdatedHtmlDirectory: string | undefined;
     if (targetProfileId && originalProfileName) {
       try {
         const profRes = await this.executeCommand([
@@ -898,23 +1024,75 @@ export class RouterOsWorker implements IRouterWorker {
         if (trap) {
           throw new Error(trap.attributes['message'] ?? 'Profile set error');
         }
+
+        // Read-after-write: re-read the profile and confirm both values.
+        const verifyRes = await this.executeCommand(['/ip/hotspot/profile/print']);
+        const verifyRec = verifyRes
+          .filter((r) => r.type === '!re')
+          .find((r) => r.attributes['.id'] === targetProfileId);
+        const readBack = verifyRec?.attributes['html-directory'];
+        const readBackOverride = (verifyRec?.attributes['html-directory-override'] ?? '').trim();
+        const overrideActiveNow =
+          readBackOverride.length > 0 &&
+          postFileNames.some((n) => n === readBackOverride || n.startsWith(`${readBackOverride}/`));
+        const servedDirectory = overrideActiveNow ? readBackOverride : readBack;
+        if (readBack !== stagingDir || servedDirectory !== stagingDir) {
+          throw new Error(
+            `read-back mismatch: html-directory="${readBack ?? 'unavailable'}", html-directory-override="${readBackOverride || 'empty'}", effective served directory="${servedDirectory ?? 'unavailable'}" instead of "${stagingDir}"`,
+          );
+        }
+
         profileUpdated = originalProfileName;
+        profileSwitchVerified = true;
+        profileUpdatedHtmlDirectory = readBack;
       } catch (switchErr) {
-        // Rollback
+        let rollbackAttempted = false;
+        let rollbackVerified = false;
+        let rollbackReadBack: string | undefined;
+        let rollbackError: string | undefined;
         if (originalHtmlDirectory) {
+          rollbackAttempted = true;
           try {
-            await this.executeCommand([
+            const restoreRes = await this.executeCommand([
               '/ip/hotspot/profile/set',
               `=.id=${targetProfileId}`,
               `=html-directory=${originalHtmlDirectory}`,
             ]);
-          } catch {
-            // ignore
+            const restoreTrap = restoreRes.find((r) => r.type === '!trap');
+            if (restoreTrap) {
+              throw new Error(restoreTrap.attributes['message'] ?? 'Profile set error on rollback');
+            }
+            const rbRes = await this.executeCommand(['/ip/hotspot/profile/print']);
+            const rbRec = rbRes
+              .filter((r) => r.type === '!re')
+              .find((r) => r.attributes['.id'] === targetProfileId);
+            rollbackReadBack = rbRec?.attributes['html-directory'];
+            rollbackVerified = rollbackReadBack === originalHtmlDirectory;
+            if (!rollbackVerified) {
+              rollbackError = `read-back after restore returned "${rollbackReadBack ?? 'unavailable'}" instead of the original "${originalHtmlDirectory}"`;
+            }
+          } catch (restoreErr) {
+            rollbackVerified = false;
+            rollbackError = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
           }
         }
-        throw new Error(`Failed to activate profile "${originalProfileName}" to staging: ${switchErr}. Preserved original directory "${originalHtmlDirectory}".`);
+        const rollbackMessage = !rollbackAttempted
+          ? 'No original value was available to restore.'
+          : rollbackVerified
+            ? `Original directory "${originalHtmlDirectory}" was restored and VERIFIED by a read-back.`
+            : `WARNING: the original directory "${originalHtmlDirectory}" could NOT be verified as restored (${rollbackError ?? 'read-back did not match'}) — the router may still be on an unexpected html-directory (rollbackVerified=false).`;
+        throw new Error(
+          `[profile-switch] Failed to activate profile "${originalProfileName}" on staging: ${switchErr}. ${rollbackMessage}`,
+        );
       }
     }
+
+    const resolutionNote =
+      profileResolution === 'requested'
+        ? ''
+        : profileResolution === 'active-server'
+          ? ` (requested profile "${payload.applyToProfile}" not found; used the active server profile instead)`
+          : ` (used reference profile "${originalProfileName}")`;
 
     return {
       published: true,
@@ -923,10 +1101,21 @@ export class RouterOsWorker implements IRouterWorker {
       filesWritten: written,
       filesVerified: verified,
       profileUpdated,
+      profileSwitchVerified,
+      profileUpdatedHtmlDirectory,
+      profileResolution,
+      loginHtmlExpectedBytes,
+      loginHtmlVerifiedBytes,
       originalProfileName,
       originalHtmlDirectory,
+      originalHtmlDirectoryOverride,
       rollbackSupported: Boolean(originalProfileName && originalHtmlDirectory),
-      message: `Successfully uploaded ${written.length} captive portal file(s) to ${stagingDir}/ (${verified.length} verified)`,
+      // No rollback was needed on the success path (nothing to restore).
+      rollbackAttempted: false,
+      // Only meaningful when rollbackAttempted is true; never claimed without
+      // a post-restore read-back.
+      rollbackVerified: false,
+      message: `Uploaded ${written.length} captive portal file(s) to ${stagingDir}/ (${verified.length} verified by byte size) and confirmed the effective served directory (re-read html-directory and html-directory-override) is "${stagingDir}" for profile "${profileUpdated}"${resolutionNote}.`,
     };
   }
 

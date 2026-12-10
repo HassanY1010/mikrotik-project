@@ -521,6 +521,21 @@ export enum HotspotPortalLoginMethod {
   BOTH = 'BOTH',
 }
 
+/**
+ * Central, adjustable size budget (UTF-8 bytes) for text portal files
+ * (HTML/JS/CSS) uploaded to RouterOS through `/file/set =contents=...`.
+ *
+ * RouterOS v6 is documented (see MIKROTIK_INTEGRATION_AUDIT.md) to cap string
+ * file contents around 4096 bytes, but this ceiling has NOT yet been verified
+ * on real v6/v7 hardware. It is therefore enforced as a protective guard:
+ * any text file above the budget is rejected BEFORE upload (never truncated),
+ * and post-upload size verification remains the authoritative check.
+ *
+ * Binary files (base64) are exempt from this pre-upload budget and rely on
+ * post-upload byte-size verification instead.
+ */
+export const PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES = 4096;
+
 export interface HotspotPortalConfig {
   id: string;
   tenantId: string;
@@ -571,9 +586,43 @@ export interface HotspotPortalPublishResult {
   filesWritten: string[];
   filesVerified?: string[];
   profileUpdated?: string;
+  /**
+   * Read-back verification result: true only after re-reading the profile from
+   * the router and confirming `html-directory` equals the staging directory.
+   */
+  profileSwitchVerified?: boolean;
+  /** The html-directory value actually read back from the router after the switch. */
+  profileUpdatedHtmlDirectory?: string;
+  /**
+   * How the target profile was resolved:
+   * - 'requested': applyToProfile was provided and found on the router.
+   * - 'active-server': resolved from the running Hotspot server binding.
+   * - 'canonical': deterministic fallback ('Mikrotik' then 'default' then first profile).
+   * - 'none': no hotspot profile exists on the router (publish fails explicitly).
+   */
+  profileResolution?: 'requested' | 'active-server' | 'canonical' | 'none';
+  /** Expected UTF-8 byte size of login.html before upload (when present in the bundle). */
+  loginHtmlExpectedBytes?: number;
+  /** Verified byte size of login.html read back from the router after upload. */
+  loginHtmlVerifiedBytes?: number;
   originalProfileName?: string;
   originalHtmlDirectory?: string;
+  /**
+   * Original `html-directory-override` of the target profile (empty string when
+   * the profile has no override). The publish flow never modifies it.
+   */
+  originalHtmlDirectoryOverride?: string;
   rollbackSupported?: boolean;
+  /**
+   * True only when restoring `originalHtmlDirectory` was actually attempted
+   * after a failed switch or a failed read-back verification.
+   */
+  rollbackAttempted?: boolean;
+  /**
+   * True only when a rollback was attempted AND a follow-up read-back proved
+   * the router is back on `originalHtmlDirectory`. Never claimed without a read.
+   */
+  rollbackVerified?: boolean;
   message?: string;
 }
 

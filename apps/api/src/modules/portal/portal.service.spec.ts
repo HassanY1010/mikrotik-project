@@ -67,6 +67,64 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
       expect(clean).toContain('color: red;');
     });
 
+    it('should neutralize custom CSS that tries to hide authentication fields', () => {
+      const html = compilerService.compileLoginHtml(
+        {
+          id: 'tpl-guard',
+          tenantId: mockTenantId,
+          name: 'Guard Test',
+          themePreset: HotspotPortalThemePreset.MODERN_DARK,
+          networkName: 'Guard Net',
+          title: 'مرحباً',
+          subtitle: 'أدخل الكرت',
+          loginMethod: HotspotPortalLoginMethod.BOTH,
+          showRemainingTime: true,
+          isDefault: true,
+          customCss: '.fi{display:none}#username{visibility:hidden}body{opacity:0}.sup{display:none}',
+        } as any,
+        'router',
+      );
+
+      // Hiding declarations on auth elements / blanket selectors are stripped
+      expect(html).not.toMatch(/#username\s*\{\s*visibility\s*:\s*hidden/);
+      expect(html).not.toMatch(/body\s*\{\s*opacity\s*:\s*0\s*\}/);
+      expect(html).not.toMatch(/\.fi\s*\{\s*display\s*:\s*none/);
+      // Decorative rules are left untouched
+      expect(html).toContain('.sup{display:none}');
+      // Defensive guard is emitted AFTER the user CSS and covers the core fields
+      const guardIdx = html.indexOf('.card,.fg,.fl');
+      const customIdx = html.indexOf('.sup{display:none}');
+      expect(guardIdx).toBeGreaterThan(customIdx);
+      expect(guardIdx).toBeGreaterThan(-1);
+      expect(html).toContain('#username');
+      expect(html).toContain('#submitBtn');
+      // Budget must hold with guard + custom CSS
+      expect(Buffer.byteLength(html, 'utf8')).toBeLessThan(4096);
+    });
+
+    it('should strip </style> breakout attempts from customCss', () => {
+      const html = compilerService.compileLoginHtml(
+        {
+          id: 'tpl-breakout',
+          tenantId: mockTenantId,
+          name: 'Breakout Test',
+          themePreset: HotspotPortalThemePreset.MODERN_DARK,
+          networkName: 'Breakout Net',
+          title: 'مرحباً',
+          subtitle: 'أدخل الكرت',
+          loginMethod: HotspotPortalLoginMethod.VOUCHER,
+          showRemainingTime: true,
+          isDefault: true,
+          customCss: '}</style><script>alert(1)</script><style>{',
+        } as any,
+        'router',
+      );
+
+      // Exactly one (legit) closing style tag remains — no breakout
+      expect((html.match(/<\/style>/g) || []).length).toBe(1);
+      expect(Buffer.byteLength(html, 'utf8')).toBeLessThan(4096);
+    });
+
     it('should compile login.html with RouterOS variables in router mode', () => {
       const config = {
         id: 'tpl-1',
@@ -292,22 +350,47 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
 
     it('should publish and verify files in staging directory and preserve original profile settings', async () => {
       const executedCommands: (string | Buffer)[][] = [];
+      // Stateful profile: profile/set actually updates html-directory so the
+      // new read-after-write verification can confirm the switch.
+      let profileHtmlDir = 'original-hotspot';
       const mockClient = {
         connect: jest.fn().mockResolvedValue(undefined),
         executeCommand: jest.fn(async (cmd: (string | Buffer)[]) => {
           executedCommands.push(cmd);
           if (cmd[0] === '/ip/hotspot/profile/print') {
             return [
-              { type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': 'original-hotspot' } },
+              { type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': profileHtmlDir } },
             ];
+          }
+          if (cmd[0] === '/ip/hotspot/profile/set') {
+            const htmlDirWord = cmd.find(
+              (c) => typeof c === 'string' && (c as string).startsWith('=html-directory='),
+            );
+            if (typeof htmlDirWord === 'string') {
+              profileHtmlDir = htmlDirWord.slice('=html-directory='.length);
+            }
+            return [{ type: '!done' }];
           }
           if (cmd[0] === '/file/print' && typeof cmd[1] === 'string' && cmd[1]?.startsWith('?name=')) {
             return []; // file doesn't exist yet
           }
           if (cmd[0] === '/file/print') {
+            // Sizes must match the exact bytes sent (fail-closed exact check)
             return [
-              { type: '!re', attributes: { name: 'hotspot-staging/login.html', size: '512' } },
-              { type: '!re', attributes: { name: 'hotspot-staging/css/style.css', size: '256' } },
+              {
+                type: '!re',
+                attributes: {
+                  name: 'hotspot-staging/login.html',
+                  size: String(Buffer.byteLength('<h1>New Portal</h1>', 'utf8')),
+                },
+              },
+              {
+                type: '!re',
+                attributes: {
+                  name: 'hotspot-staging/css/style.css',
+                  size: String(Buffer.byteLength('body { margin: 0; }', 'utf8')),
+                },
+              },
             ];
           }
           return [{ type: '!done' }];
@@ -352,6 +435,13 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
       expect(res.rollbackSupported).toBe(true);
       expect(res.filesWritten).toEqual(['login.html', 'css/style.css']);
       expect(res.filesVerified).toEqual(['login.html', 'css/style.css']);
+      // Read-back verification & unified reporting
+      expect(res.profileUpdated).toBe('hsprof1');
+      expect(res.profileSwitchVerified).toBe(true);
+      expect(res.profileUpdatedHtmlDirectory).toBe('hotspot-staging');
+      expect(res.profileResolution).toBe('canonical');
+      expect(res.loginHtmlExpectedBytes).toBe(Buffer.byteLength('<h1>New Portal</h1>', 'utf8'));
+      expect(res.loginHtmlVerifiedBytes).toBe(Buffer.byteLength('<h1>New Portal</h1>', 'utf8'));
     });
 
     it('should abort immediately and NOT activate profile if file 2 fails to upload', async () => {
@@ -441,17 +531,33 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
       const executedCommands: (string | Buffer)[][] = [];
       const binaryData = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]); // PNG header bytes
       const base64Data = binaryData.toString('base64');
+      let profileHtmlDir = 'hotspot';
 
       const mockClient = {
         connect: jest.fn().mockResolvedValue(undefined),
         executeCommand: jest.fn(async (cmd: (string | Buffer)[]) => {
           executedCommands.push(cmd);
           if (cmd[0] === '/ip/hotspot/profile/print') {
-            return [{ type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': 'hotspot' } }];
+            return [{ type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': profileHtmlDir } }];
+          }
+          if (cmd[0] === '/ip/hotspot/profile/set') {
+            const htmlDirWord = cmd.find(
+              (c) => typeof c === 'string' && (c as string).startsWith('=html-directory='),
+            );
+            if (typeof htmlDirWord === 'string') {
+              profileHtmlDir = htmlDirWord.slice('=html-directory='.length);
+            }
+            return [{ type: '!done' }];
           }
           if (cmd[0] === '/file/print') {
             return [
-              { type: '!re', attributes: { name: 'hotspot-staging/login.html', size: '128' } },
+              {
+                type: '!re',
+                attributes: {
+                  name: 'hotspot-staging/login.html',
+                  size: String(Buffer.byteLength('<h1>Test</h1>', 'utf8')),
+                },
+              },
               { type: '!re', attributes: { name: 'hotspot-staging/logo.png', size: '8' } },
             ];
           }
@@ -481,7 +587,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
 
       const service = module.get<PortalService>(PortalService);
 
-      await service.publishToRouter(mockTenantId, mockDeviceId, {
+      const res = await service.publishToRouter(mockTenantId, mockDeviceId, {
         directoryName: 'hotspot',
         files: [
           { name: 'login.html', content: '<h1>Test</h1>' },
@@ -501,6 +607,11 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
       // Verify raw bytes match original PNG header without UTF-8 expansion
       const expectedBuffer = Buffer.concat([Buffer.from('=contents='), binaryData]);
       expect(contentsWord).toEqual(expectedBuffer);
+      // Read-back verification still succeeds for mixed text+binary bundles
+      expect(res.profileSwitchVerified).toBe(true);
+      expect(res.profileUpdatedHtmlDirectory).toBe('hotspot-staging');
+      expect(res.loginHtmlExpectedBytes).toBe(Buffer.byteLength('<h1>Test</h1>', 'utf8'));
+      expect(res.loginHtmlVerifiedBytes).toBe(Buffer.byteLength('<h1>Test</h1>', 'utf8'));
     });
 
     it('should successfully rollback profile to previous html-directory', async () => {
@@ -707,6 +818,222 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
       ).rejects.toThrow('رُفع بحجم ناقص على الراوتر');
     });
 
+    it('should reject text files above the central size budget BEFORE any router connection', async () => {
+      const oversizedCss = `/* ${'x'.repeat(5000)} */`;
+
+      await expect(
+        portalService.publishToRouter(mockTenantId, mockDeviceId, {
+          directoryName: 'hotspot',
+          files: [
+            { name: 'login.html', content: '<html><body><input name="username"></body></html>' },
+            { name: 'big.css', content: oversizedCss },
+          ],
+        }),
+      ).rejects.toThrow('يتجاوز الميزانية الآمنة');
+    });
+
+    it('should fail explicitly when the router exposes no hotspot profile (no false success)', async () => {
+      const executedCommands: (string | Buffer)[][] = [];
+      const mockClient = {
+        connect: jest.fn().mockResolvedValue(undefined),
+        executeCommand: jest.fn(async (cmd: (string | Buffer)[]) => {
+          executedCommands.push(cmd);
+          if (cmd[0] === '/ip/hotspot/profile/print') return [];
+          if (cmd[0] === '/ip/hotspot/print') return [];
+          if (cmd[0] === '/file/print') return [];
+          return [{ type: '!done' }];
+        }),
+      };
+
+      const mockFactory: any = { getClient: jest.fn().mockResolvedValue(mockClient) };
+      devicesService.findById.mockResolvedValue({
+        id: mockDeviceId,
+        name: 'CCR Router',
+        passwordEncrypted: 'enc-pass',
+      });
+
+      const module: TestingModule = await Test.createTestingModule({
+        providers: [
+          PortalService,
+          PortalCompilerService,
+          { provide: DevicesService, useValue: devicesService },
+          { provide: AgentService, useValue: agentService },
+          { provide: MikrotikClientFactory, useValue: mockFactory },
+        ],
+      }).compile();
+
+      const service = module.get<PortalService>(PortalService);
+
+      await expect(
+        service.publishToRouter(mockTenantId, mockDeviceId, {
+          directoryName: 'hotspot',
+          files: [{ name: 'login.html', content: '<h1>x</h1>' }],
+          overwriteConfirmed: true,
+        }),
+      ).rejects.toThrow('تعذر تحديد أي Hotspot Profile');
+
+      // Hard guarantee: neither the profile nor any file was touched
+      expect(executedCommands.some((c) => c[0] === '/ip/hotspot/profile/set')).toBe(false);
+      expect(executedCommands.some((c) => c[0] === '/file/add')).toBe(false);
+    });
+
+    it('should verify profile switch via read-back and roll back when the value does not stick', async () => {
+      const executedCommands: (string | Buffer)[][] = [];
+      // profile/set returns !done but the value does NOT persist (silent
+      // write failure) — read-after-write verification must catch it.
+      const mockClient = {
+        connect: jest.fn().mockResolvedValue(undefined),
+        executeCommand: jest.fn(async (cmd: (string | Buffer)[]) => {
+          executedCommands.push(cmd);
+          if (cmd[0] === '/ip/hotspot/profile/print') {
+            return [
+              { type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': 'original-hotspot' } },
+            ];
+          }
+          if (cmd[0] === '/ip/hotspot/profile/set') {
+            return [{ type: '!done' }]; // intentionally does not persist
+          }
+          if (cmd[0] === '/file/print' && typeof cmd[1] === 'string' && cmd[1]?.startsWith('?name=')) {
+            return [];
+          }
+          if (cmd[0] === '/file/print') {
+            return [
+              {
+                type: '!re',
+                attributes: {
+                  name: 'hotspot-staging/login.html',
+                  size: String(Buffer.byteLength('<h1>Hi</h1>', 'utf8')),
+                },
+              },
+            ];
+          }
+          return [{ type: '!done' }];
+        }),
+      };
+
+      const mockFactory: any = { getClient: jest.fn().mockResolvedValue(mockClient) };
+      devicesService.findById.mockResolvedValue({
+        id: mockDeviceId,
+        name: 'CCR Router',
+        passwordEncrypted: 'enc-pass',
+      });
+
+      const module: TestingModule = await Test.createTestingModule({
+        providers: [
+          PortalService,
+          PortalCompilerService,
+          { provide: DevicesService, useValue: devicesService },
+          { provide: AgentService, useValue: agentService },
+          { provide: MikrotikClientFactory, useValue: mockFactory },
+        ],
+      }).compile();
+
+      const service = module.get<PortalService>(PortalService);
+
+      await expect(
+        service.publishToRouter(mockTenantId, mockDeviceId, {
+          directoryName: 'hotspot',
+          files: [{ name: 'login.html', content: '<h1>Hi</h1>' }],
+          overwriteConfirmed: true,
+        }),
+      ).rejects.toThrow('فشل تفعيل البروفايل');
+
+      // The staging switch was attempted...
+      expect(executedCommands).toContainEqual([
+        '/ip/hotspot/profile/set',
+        '=.id=*1',
+        '=html-directory=hotspot-staging',
+      ]);
+      // ...and the original directory was restored via rollback
+      expect(executedCommands).toContainEqual([
+        '/ip/hotspot/profile/set',
+        '=.id=*1',
+        '=html-directory=original-hotspot',
+      ]);
+    });
+
+    it('should fall back to the active hotspot server profile when applyToProfile does not exist', async () => {
+      const executedCommands: (string | Buffer)[][] = [];
+      const profileDirs: Record<string, string> = { '*1': 'hotspot', '*2': 'hotspot' };
+      const mockClient = {
+        connect: jest.fn().mockResolvedValue(undefined),
+        executeCommand: jest.fn(async (cmd: (string | Buffer)[]) => {
+          executedCommands.push(cmd);
+          if (cmd[0] === '/ip/hotspot/profile/print') {
+            return [
+              { type: '!re', attributes: { '.id': '*1', name: 'default', 'html-directory': profileDirs['*1'] } },
+              { type: '!re', attributes: { '.id': '*2', name: 'hsprof1', 'html-directory': profileDirs['*2'] } },
+            ];
+          }
+          if (cmd[0] === '/ip/hotspot/print') {
+            return [{ type: '!re', attributes: { profile: 'hsprof1' } }];
+          }
+          if (cmd[0] === '/ip/hotspot/profile/set') {
+            const idWord = cmd.find((c) => typeof c === 'string' && (c as string).startsWith('=.id='));
+            const htmlDirWord = cmd.find(
+              (c) => typeof c === 'string' && (c as string).startsWith('=html-directory='),
+            );
+            if (typeof idWord === 'string' && typeof htmlDirWord === 'string') {
+              profileDirs[idWord.slice('=.id='.length)] = htmlDirWord.slice('=html-directory='.length);
+            }
+            return [{ type: '!done' }];
+          }
+          if (cmd[0] === '/file/print' && typeof cmd[1] === 'string' && cmd[1]?.startsWith('?name=')) {
+            return [];
+          }
+          if (cmd[0] === '/file/print') {
+            return [
+              {
+                type: '!re',
+                attributes: {
+                  name: 'hotspot-staging/login.html',
+                  size: String(Buffer.byteLength('<h1>Hi</h1>', 'utf8')),
+                },
+              },
+            ];
+          }
+          return [{ type: '!done' }];
+        }),
+      };
+
+      const mockFactory: any = { getClient: jest.fn().mockResolvedValue(mockClient) };
+      devicesService.findById.mockResolvedValue({
+        id: mockDeviceId,
+        name: 'CCR Router',
+        passwordEncrypted: 'enc-pass',
+      });
+
+      const module: TestingModule = await Test.createTestingModule({
+        providers: [
+          PortalService,
+          PortalCompilerService,
+          { provide: DevicesService, useValue: devicesService },
+          { provide: AgentService, useValue: agentService },
+          { provide: MikrotikClientFactory, useValue: mockFactory },
+        ],
+      }).compile();
+
+      const service = module.get<PortalService>(PortalService);
+
+      const res = await service.publishToRouter(mockTenantId, mockDeviceId, {
+        directoryName: 'hotspot',
+        applyToProfile: 'does-not-exist',
+        files: [{ name: 'login.html', content: '<h1>Hi</h1>' }],
+        overwriteConfirmed: true,
+      });
+
+      expect(res.status).toBe('COMPLETED');
+      expect(res.profileResolution).toBe('active-server');
+      expect(res.profileUpdated).toBe('hsprof1');
+      expect(res.profileSwitchVerified).toBe(true);
+      expect(res.profileUpdatedHtmlDirectory).toBe('hotspot-staging');
+      // The unrelated 'default' profile was NOT touched
+      const defaultTouched = executedCommands.some(
+        (c) => c[0] === '/ip/hotspot/profile/set' && (c as string[]).includes('=.id=*1'),
+      );
+      expect(defaultTouched).toBe(false);
+    });
+
     it('should compute exact MD5 matching Node crypto for high-byte (>=128) CHAP inputs', () => {
       const crypto = require('crypto');
       const md5Code = compilerService.compileMd5Js();
@@ -721,6 +1048,375 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
         const expected = crypto.createHash('md5').update(Buffer.from(input, 'latin1')).digest('hex');
         expect(fn(input)).toBe(expected);
       }
+    });
+
+    // --- P0/P1: html-directory-override, verified rollback, fail-closed size ---
+
+    type DirectRouterOptions = {
+      profile?: { id?: string; name?: string; htmlDirectory?: string; override?: string };
+      existingFiles?: Record<string, number>;
+      omitSizeFor?: string[];
+      dropStagingWrites?: boolean;
+      inflateWrites?: boolean;
+      truncateWrites?: boolean;
+      failSetForDir?: string;
+      failRestoreSet?: boolean;
+      verifyReadBackValue?: string;
+      failRollbackRead?: boolean;
+      rollbackReadBackValue?: string;
+      spawnOverrideDirOnUpload?: string;
+    };
+
+    /** Stateful fake RouterOS direct client for the unified publish path. */
+    const makeDirectRouter = (opts: DirectRouterOptions = {}) => {
+      const files = new Map<string, number>(Object.entries(opts.existingFiles ?? {}));
+      const omitSize = new Set(opts.omitSizeFor ?? []);
+      const profiles = [
+        {
+          id: opts.profile?.id ?? '*1',
+          name: opts.profile?.name ?? 'hsprof1',
+          htmlDirectory: opts.profile?.htmlDirectory ?? 'hotspot',
+          override: opts.profile?.override ?? '',
+        },
+      ];
+      const commands: (string | Buffer)[][] = [];
+      let setCount = 0;
+      let verifyPrintConsumed = false;
+      let rollbackPrintConsumed = false;
+      let seq = 0;
+      const idByName = new Map<string, string>();
+      const idFor = (name: string): string => {
+        if (!idByName.has(name)) {
+          seq += 1;
+          idByName.set(name, `*f${seq}`);
+        }
+        return idByName.get(name)!;
+      };
+      const sizeAttrs = (name: string): Record<string, string> =>
+        omitSize.has(name) ? {} : { size: String(files.get(name)) };
+      const rows = (dirFor: (p: (typeof profiles)[number]) => string) =>
+        profiles.map((p) => ({
+          type: '!re',
+          attributes: {
+            '.id': p.id,
+            name: p.name,
+            'html-directory': dirFor(p),
+            'html-directory-override': p.override,
+          },
+        }));
+
+      const client = {
+        connect: jest.fn().mockResolvedValue(undefined),
+        executeCommand: jest.fn(async (cmd: (string | Buffer)[]) => {
+          commands.push(cmd);
+          const c = String(cmd[0]);
+          const args = cmd.slice(1).map((w) => (Buffer.isBuffer(w) ? '<buffer>' : String(w)));
+
+          if (c === '/file/print') {
+            const nameArg = args.find((a) => a.startsWith('?name='));
+            if (nameArg) {
+              const name = nameArg.slice('?name='.length);
+              if (!files.has(name)) return [];
+              return [{ type: '!re', attributes: { '.id': idFor(name), name, ...sizeAttrs(name) } }];
+            }
+            return Array.from(files.keys()).map((name) => ({
+              type: '!re',
+              attributes: { '.id': idFor(name), name, ...sizeAttrs(name) },
+            }));
+          }
+
+          if (c === '/file/add' || c === '/file/set') {
+            const nameArg = args.find((a) => a.startsWith('=name='));
+            const idArg = args.find((a) => a.startsWith('=.id='));
+            const contentsWord = cmd.find(
+              (w) => !Buffer.isBuffer(w) && String(w).startsWith('=contents='),
+            ) as string | undefined;
+            const contentsBuf = cmd.find((w) => Buffer.isBuffer(w)) as Buffer | undefined;
+            let byteLen = 0;
+            if (contentsBuf) {
+              byteLen = contentsBuf.length - '=contents='.length;
+            } else if (contentsWord) {
+              byteLen = Buffer.byteLength(contentsWord.slice('=contents='.length), 'utf8');
+            }
+            if (opts.truncateWrites) byteLen = Math.max(0, byteLen - 20);
+            if (opts.inflateWrites) byteLen += 20;
+            let name: string | undefined;
+            if (nameArg) {
+              name = nameArg.slice('=name='.length);
+            } else if (idArg) {
+              const id = idArg.slice('=.id='.length);
+              name = Array.from(idByName.entries()).find(([, v]) => v === id)?.[0];
+            }
+            if (name) {
+              const isStaging = name.includes('-staging/');
+              if (!(opts.dropStagingWrites && isStaging)) {
+                idFor(name);
+                files.set(name, byteLen);
+                // Concurrent change: a file appears under the override
+                // directory during upload (the pre-upload gate could not see it).
+                const spawn = opts.spawnOverrideDirOnUpload;
+                if (spawn && c === '/file/add' && !files.has(`${spawn}/index.html`)) {
+                  idFor(`${spawn}/index.html`);
+                  files.set(`${spawn}/index.html`, 10);
+                }
+              }
+            }
+            return [{ type: '!done' }];
+          }
+
+          if (c === '/ip/hotspot/profile/print') {
+            // Read AFTER a restore attempt (2nd profile/set).
+            if (setCount >= 2 && !rollbackPrintConsumed) {
+              rollbackPrintConsumed = true;
+              if (opts.failRollbackRead) throw new Error('profile read failed after restore');
+              const rb = opts.rollbackReadBackValue;
+              return rows((p) => rb ?? p.htmlDirectory);
+            }
+            // Read-after-write verification print (after the 1st profile/set).
+            if (setCount >= 1 && !verifyPrintConsumed) {
+              verifyPrintConsumed = true;
+              const v = opts.verifyReadBackValue;
+              return rows((p) => v ?? p.htmlDirectory);
+            }
+            return rows((p) => p.htmlDirectory);
+          }
+
+          if (c === '/ip/hotspot/profile/set') {
+            setCount += 1;
+            const idArg = args.find((a) => a.startsWith('=.id='));
+            const dirArg = args.find((a) => a.startsWith('=html-directory='));
+            const dirValue = dirArg ? dirArg.slice('=html-directory='.length) : undefined;
+            if (opts.failSetForDir !== undefined && dirValue === opts.failSetForDir) {
+              return [
+                { type: '!trap', attributes: { message: `cannot set html-directory to ${dirValue}` } },
+              ];
+            }
+            if (opts.failRestoreSet && setCount >= 2) {
+              return [{ type: '!trap', attributes: { message: 'restore command rejected' } }];
+            }
+            if (idArg && dirValue !== undefined) {
+              const p = profiles.find((x) => x.id === idArg.slice('=.id='.length));
+              if (p) p.htmlDirectory = dirValue;
+            }
+            return [{ type: '!done' }];
+          }
+
+          if (c === '/ip/hotspot/print') return [];
+
+          return [{ type: '!done' }];
+        }),
+      };
+
+      return { client, commands, profiles };
+    };
+
+    const buildDirectService = async (client: any): Promise<PortalService> => {
+      const mockFactory: any = { getClient: jest.fn().mockResolvedValue(client) };
+      devicesService.findById.mockResolvedValue({
+        id: mockDeviceId,
+        name: 'CCR Router',
+        passwordEncrypted: 'enc-pass',
+      });
+      const testModule: TestingModule = await Test.createTestingModule({
+        providers: [
+          PortalService,
+          PortalCompilerService,
+          { provide: DevicesService, useValue: devicesService },
+          { provide: AgentService, useValue: agentService },
+          { provide: MikrotikClientFactory, useValue: mockFactory },
+        ],
+      }).compile();
+      return testModule.get<PortalService>(PortalService);
+    };
+
+    const publishDirect = (service: PortalService, extra: Record<string, unknown> = {}) =>
+      service.publishToRouter(mockTenantId, mockDeviceId, {
+        directoryName: 'hotspot',
+        files: [{ name: 'login.html', content: '<html><body>Portal</body></html>' }],
+        applyToProfile: 'hsprof1',
+        overwriteConfirmed: true,
+        ...extra,
+      } as any);
+
+    it('should publish when html-directory-override is empty and return the unified result fields', async () => {
+      const router = makeDirectRouter({ profile: { override: '' } });
+      const service = await buildDirectService(router.client);
+
+      const res: any = await publishDirect(service);
+
+      expect(res.status).toBe('COMPLETED');
+      expect(res.profileResolution).toBe('requested');
+      expect(res.profileSwitchVerified).toBe(true);
+      expect(res.profileUpdatedHtmlDirectory).toBe('hotspot-staging');
+      expect(res.originalHtmlDirectory).toBe('hotspot');
+      expect(res.originalHtmlDirectoryOverride).toBe('');
+      expect(res.rollbackAttempted).toBe(false);
+      expect(res.rollbackVerified).toBe(false);
+      const expected = Buffer.byteLength('<html><body>Portal</body></html>', 'utf8');
+      expect(res.loginHtmlExpectedBytes).toBe(expected);
+      expect(res.loginHtmlVerifiedBytes).toBe(expected);
+      expect(res.filesVerified).toEqual(['login.html']);
+    });
+
+    it('should refuse to publish when html-directory-override points to an existing directory', async () => {
+      const router = makeDirectRouter({
+        profile: { override: 'custom-portal' },
+        existingFiles: { 'custom-portal/index.html': 10 },
+      });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service).catch((e) => e);
+      expect(err.getResponse?.().code).toBe('HTML_DIRECTORY_OVERRIDE_ACTIVE');
+      expect(err.message).toContain('html-directory-override');
+
+      // Nothing was uploaded and no setting was touched
+      expect(router.commands.some((c) => c[0] === '/file/add')).toBe(false);
+      expect(router.commands.some((c) => c[0] === '/ip/hotspot/profile/set')).toBe(false);
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot');
+      expect(router.profiles[0].override).toBe('custom-portal');
+    });
+
+    it('should publish when html-directory-override points to a missing directory and keep the override untouched', async () => {
+      const router = makeDirectRouter({ profile: { override: 'ghost-dir' } });
+      const service = await buildDirectService(router.client);
+
+      const res: any = await publishDirect(service);
+
+      expect(res.status).toBe('COMPLETED');
+      expect(res.originalHtmlDirectoryOverride).toBe('ghost-dir');
+      expect(res.profileUpdatedHtmlDirectory).toBe('hotspot-staging');
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot-staging');
+      expect(router.profiles[0].override).toBe('ghost-dir');
+    });
+
+    it('should verify the ACTUAL served directory at read-back and roll back when an override wins', async () => {
+      // The override directory does not exist at the pre-upload gate, but a
+      // file appears under it during upload — the effective served directory
+      // check must catch it instead of declaring success.
+      const router = makeDirectRouter({
+        profile: { override: 'later-dir' },
+        spawnOverrideDirOnUpload: 'later-dir',
+      });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service).catch((e) => e);
+      expect(err.getResponse?.().code).toBe('PROFILE_SWITCH_FAILED');
+      expect(err.message).toContain('المجلد الفعلي الذي سيقدمه Hotspot');
+      const body = err.getResponse();
+      expect(body.rollbackAttempted).toBe(true);
+      expect(body.rollbackVerified).toBe(true);
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot');
+      expect(router.profiles[0].override).toBe('later-dir');
+    });
+
+    it('should fail the switch, restore the original directory and prove it with a read-back', async () => {
+      const router = makeDirectRouter({ failSetForDir: 'hotspot-staging' });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service).catch((e) => e);
+      expect(err.getResponse?.().code).toBe('PROFILE_SWITCH_FAILED');
+      expect(err.message).toContain('تمت استعادة الإعداد الأصلي');
+      const body = err.getResponse();
+      expect(body.rollbackAttempted).toBe(true);
+      expect(body.rollbackVerified).toBe(true);
+      expect(body.originalHtmlDirectory).toBe('hotspot');
+
+      const restoreIdx = router.commands.findIndex(
+        (c) => c[0] === '/ip/hotspot/profile/set' && c.includes('=html-directory=hotspot'),
+      );
+      expect(restoreIdx).toBeGreaterThan(-1);
+      const readAfterRestore = router.commands.findIndex(
+        (c, i) => i > restoreIdx && c[0] === '/ip/hotspot/profile/print',
+      );
+      expect(readAfterRestore).toBeGreaterThan(restoreIdx);
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot');
+    });
+
+    it('should report rollbackVerified=false when the restore command itself fails', async () => {
+      const router = makeDirectRouter({
+        verifyReadBackValue: 'wrong-dir',
+        failRestoreSet: true,
+      });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service).catch((e) => e);
+      const body = err.getResponse();
+      expect(body.code).toBe('PROFILE_SWITCH_FAILED');
+      expect(body.rollbackAttempted).toBe(true);
+      expect(body.rollbackVerified).toBe(false);
+      expect(err.message).toContain('rollbackVerified=false');
+      // The router stayed on the staging value — the failure is NOT hidden
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot-staging');
+    });
+
+    it('should report rollbackVerified=false when the read after a successful restore fails', async () => {
+      const router = makeDirectRouter({
+        verifyReadBackValue: 'wrong-dir',
+        failRollbackRead: true,
+      });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service).catch((e) => e);
+      const body = err.getResponse();
+      expect(body.rollbackAttempted).toBe(true);
+      expect(body.rollbackVerified).toBe(false);
+      expect(err.message).toContain('profile read failed after restore');
+      // The restore command ran, but no restore success is claimed without a read
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot');
+    });
+
+    it('should report rollbackVerified=false when the value read after restore does not match the original', async () => {
+      const router = makeDirectRouter({
+        verifyReadBackValue: 'wrong-dir',
+        rollbackReadBackValue: 'stale-value',
+      });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service).catch((e) => e);
+      const body = err.getResponse();
+      expect(body.rollbackAttempted).toBe(true);
+      expect(body.rollbackVerified).toBe(false);
+      expect(err.message).toContain('لا تطابق القيمة الأصلية');
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot');
+    });
+
+    it('should fail verification when RouterOS omits the size attribute (existence alone is not a pass)', async () => {
+      const router = makeDirectRouter({ omitSizeFor: ['hotspot-staging/login.html'] });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service).catch((e) => e);
+      expect(err.getResponse?.().code).toBe('PORTAL_FILE_SIZE_MISSING');
+      // No verification pass => the profile switch never happens and no
+      // success result (status COMPLETED) can be produced.
+      expect(router.commands.some((c) => c[0] === '/ip/hotspot/profile/set')).toBe(false);
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot');
+    });
+
+    it('should never accept a root file with the same basename instead of the staging file', async () => {
+      const router = makeDirectRouter({
+        dropStagingWrites: true,
+        // Root file with the EXACT expected bytes: the old basename fallback
+        // would have accepted it; the full-path rule must reject it.
+        existingFiles: {
+          'login.html': Buffer.byteLength('<html><body>Portal</body></html>', 'utf8'),
+        },
+      });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service).catch((e) => e);
+      expect(err.getResponse?.().code).toBe('PORTAL_FILE_NOT_FOUND_IN_TARGET_DIR');
+      expect(router.commands.some((c) => c[0] === '/ip/hotspot/profile/set')).toBe(false);
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot');
+    });
+
+    it('should reject when the stored size differs from the bytes sent (larger than expected)', async () => {
+      const router = makeDirectRouter({ inflateWrites: true });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service).catch((e) => e);
+      expect(err.message).toContain('حجم غير مطابق');
+      expect(router.commands.some((c) => c[0] === '/ip/hotspot/profile/set')).toBe(false);
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot');
     });
   });
 });

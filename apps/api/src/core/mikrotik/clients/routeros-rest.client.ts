@@ -26,6 +26,7 @@ import type {
   RouterArpItem,
   RouterNeighborItem,
   RouterNatRuleItem,
+  RouterNtpServerItem,
   RouterRouteItem,
   RouterBondingItem,
   RouterPppoeClientItem,
@@ -1390,6 +1391,17 @@ export class RouterOsRestClient implements IMikrotikClient {
       onEvent: r['on-event'],
       disabled: r['disabled'] === 'true' || r['disabled'] === true,
       comment: r['comment'],
+    }));
+  }
+
+  async listNtpServers(): Promise<RouterNtpServerItem[]> {
+    await this.connect();
+    const items = await this.request<any>('/system/ntp/client/servers', { method: 'GET' });
+    return this.toArray<any>(items).map((r) => ({
+      id: r['.id'],
+      address: r['address'] ?? '',
+      disabled:
+        r.disabled === undefined ? undefined : r.disabled === 'yes' || r.disabled === true,
     }));
   }
 

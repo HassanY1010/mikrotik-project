@@ -817,6 +817,8 @@ final selectedRouterIdProvider = NotifierProvider<SelectedRouterNotifier, String
 /// In-memory diagnostic counters & monotonic timing snapshot for CPU polling.
 class CpuTelemetryDiagSnapshot {
   int skippedOverlaps = 0;
+  int deferredRuns = 0;
+  int coalescedDefers = 0;
   int successCount = 0;
   int failureCount = 0;
   int timeoutCount = 0;
@@ -827,6 +829,8 @@ class CpuTelemetryDiagSnapshot {
 
   CpuTelemetryDiagSnapshot copy() => CpuTelemetryDiagSnapshot()
     ..skippedOverlaps = skippedOverlaps
+    ..deferredRuns = deferredRuns
+    ..coalescedDefers = coalescedDefers
     ..successCount = successCount
     ..failureCount = failureCount
     ..timeoutCount = timeoutCount
@@ -839,6 +843,7 @@ class CpuTelemetryDiagSnapshot {
 /// Per-router synchronization lock and monotonic sequence/timestamp fence preventing duplicate sockets and stale data
 class RouterSyncCoordinator {
   static final Map<String, bool> _activeLocks = {};
+  static final Map<String, bool> _pendingDeferredReruns = {};
   static final Map<String, int> _lastCompletedTimestamps = {};
   static final Map<String, int> _seqCounters = {};
   static final Map<String, int> _lastCompletedSeq = {};
@@ -856,9 +861,11 @@ class RouterSyncCoordinator {
     if (deviceId != null) {
       _diagnostics.remove(deviceId);
       _pendingDiagLogs.remove(deviceId);
+      _pendingDeferredReruns.remove(deviceId);
     } else {
       _diagnostics.clear();
       _pendingDiagLogs.clear();
+      _pendingDeferredReruns.clear();
     }
   }
 
@@ -895,6 +902,41 @@ class RouterSyncCoordinator {
     debugPrint(
       '[CpuTelemetryDiag] device=$deviceId event=SKIP_OVERLAP '
       'monotonicMs=$nowMono skippedOverlaps=${diag.skippedOverlaps}',
+    );
+  }
+
+  /// A monitoring cycle arrived while another was in flight and was DEFERRED
+  /// (exactly one pending rerun) instead of being silently lost.
+  static void recordDeferredRerun(String deviceId) {
+    final diag = _diagnostics.putIfAbsent(deviceId, CpuTelemetryDiagSnapshot.new);
+    diag.deferredRuns++;
+    final nowMono = _monotonicClock.elapsedMilliseconds;
+    _enqueueDiagLog(deviceId, {
+      'seq': _seqCounters[deviceId] ?? 0,
+      'timestamp': DateTime.now().toUtc().toIso8601String(),
+      'status': 'DEFER_RERUN',
+      'ok': diag.successCount,
+      'fail': diag.failureCount,
+      'timeout': diag.timeoutCount,
+      'skippedOverlaps': diag.skippedOverlaps,
+      'deferredRuns': diag.deferredRuns,
+    });
+    debugPrint(
+      '[CpuTelemetryDiag] device=$deviceId event=DEFER_RERUN '
+      'monotonicMs=$nowMono deferredRuns=${diag.deferredRuns} '
+      'coalescedDefers=${diag.coalescedDefers}',
+    );
+  }
+
+  /// Additional overlapping cycles beyond the single deferred one: counted and folded
+  /// into the already-pending rerun (bounded — never a growing queue).
+  static void recordCoalescedDefer(String deviceId) {
+    final diag = _diagnostics.putIfAbsent(deviceId, CpuTelemetryDiagSnapshot.new);
+    diag.coalescedDefers++;
+    debugPrint(
+      '[CpuTelemetryDiag] device=$deviceId event=DEFER_COALESCED '
+      'monotonicMs=${_monotonicClock.elapsedMilliseconds} '
+      'deferredRuns=${diag.deferredRuns} coalescedDefers=${diag.coalescedDefers}',
     );
   }
 
@@ -964,8 +1006,29 @@ class RouterSyncCoordinator {
     }
   }
 
-  static Future<T?> runLocked<T>(String deviceId, Future<T?> Function() action) async {
+  /// Runs [action] under a per-device lock so at most one operation per device is
+  /// ever in flight (no duplicate sockets, no interleaved writes).
+  ///
+  /// With `deferIfBusy: true` (CPU monitoring path), an overlapping cycle is NOT
+  /// silently lost: exactly ONE deferred rerun is registered (further overlaps are
+  /// coalesced into it — bounded, never a queue) and executed, still serialized,
+  /// right after the in-flight action completes. Without `deferIfBusy`, the legacy
+  /// SKIP_OVERLAP behavior is preserved unchanged for other sync operations.
+  static Future<T?> runLocked<T>(
+    String deviceId,
+    Future<T?> Function() action, {
+    bool deferIfBusy = false,
+  }) async {
     if (_activeLocks[deviceId] == true) {
+      if (deferIfBusy) {
+        if (_pendingDeferredReruns[deviceId] != true) {
+          _pendingDeferredReruns[deviceId] = true;
+          recordDeferredRerun(deviceId);
+        } else {
+          recordCoalescedDefer(deviceId);
+        }
+        return null;
+      }
       recordSkippedOverlap(deviceId);
       return null;
     }
@@ -974,6 +1037,13 @@ class RouterSyncCoordinator {
       return await action();
     } finally {
       _activeLocks[deviceId] = false;
+      if (deferIfBusy && _pendingDeferredReruns[deviceId] == true) {
+        // Execute the single deferred monitoring cycle — still serialized (the lock
+        // is re-acquired synchronously below), still seq-ordered (the rerun allocates
+        // a fresh, higher seq inside the action).
+        _pendingDeferredReruns[deviceId] = false;
+        await runLocked(deviceId, action, deferIfBusy: true);
+      }
     }
   }
 
@@ -1662,7 +1732,7 @@ class RoutersNotifier extends AsyncNotifier<List<RouterDeviceModel>> {
         }
       }
       return null;
-    });
+    }, deferIfBusy: true);
   }
 
   Future<Map<String, dynamic>> toggleEmergencyLock(String deviceId, bool lock) async {
@@ -1746,6 +1816,9 @@ class RoutersNotifier extends AsyncNotifier<List<RouterDeviceModel>> {
         targetDevice.isPrivateLan &&
         effectivePassword != null &&
         effectivePassword.isNotEmpty) {
+      // Allocate a monotonic seq BEFORE probing so a slow manual test result can never
+      // overwrite a newer polling reading — same ordering fence as the polling path.
+      final seq = RouterSyncCoordinator.nextSeq(deviceId);
       try {
         final localRes = await discovery.verifyCredentialsLocally(
           host: targetDevice.host,
@@ -1762,6 +1835,7 @@ class RoutersNotifier extends AsyncNotifier<List<RouterDeviceModel>> {
           verificationResult: localRes,
           reportedHost: targetDevice.host,
           rosVersion: targetDevice.rosVersion,
+          seq: seq,
         );
 
         return {
@@ -1780,6 +1854,7 @@ class RoutersNotifier extends AsyncNotifier<List<RouterDeviceModel>> {
           verificationResult: errRes,
           reportedHost: targetDevice.host,
           rosVersion: targetDevice.rosVersion,
+          seq: seq,
         );
         return {
           ...errRes,

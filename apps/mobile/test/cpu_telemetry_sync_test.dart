@@ -34,6 +34,12 @@ class _FakeDiscovery extends MikrotikDiscoveryService {
   bool shouldFail = false;
   bool shouldThrowTimeout = false;
 
+  // Controls for verifyCredentialsLocally (manual testConnection path).
+  Duration verifyDelay = Duration.zero;
+  bool verifyShouldThrow = false;
+  int verifyCpu = 99;
+  int verifyCallCount = 0;
+
   _FakeDiscovery(this.cpuSequence);
 
   @override
@@ -74,6 +80,39 @@ class _FakeDiscovery extends MikrotikDiscoveryService {
         'diskFree': 50000000,
         'diskTotal': 100000000,
         'uptime': '1h',
+      },
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>> verifyCredentialsLocally({
+    required String host,
+    required String username,
+    required String password,
+    int apiPort = 8728,
+    int restPort = 80,
+    String rosVersion = 'V7',
+    bool useSsl = false,
+  }) async {
+    verifyCallCount++;
+    if (verifyDelay > Duration.zero) {
+      await Future.delayed(verifyDelay);
+    }
+    if (verifyShouldThrow) {
+      throw Exception('Simulated connection failure during manual test');
+    }
+    return {
+      'success': true,
+      'code': 'CONNECTED_SUCCESS',
+      'latencyMs': 10,
+      'verifiedAt': DateTime.now().toUtc().toIso8601String(),
+      'routerInfo': {
+        'cpuLoad': verifyCpu,
+        'memoryFree': 600000000,
+        'memoryTotal': 1000000000,
+        'diskFree': 60000000,
+        'diskTotal': 100000000,
+        'uptime': '2h',
       },
     };
   }
@@ -170,7 +209,7 @@ void main() {
       expect(discovery.callCount, equals(4));
     });
 
-    test('3 & 4. Overlapping poll while slow request is in flight is skipped without stacking', () async {
+    test('3 & 4. Overlapping poll while slow request is in flight is deferred exactly once (not lost, not stacked)', () async {
       final storage = _FakeStorage(prefs);
       final discovery = _FakeDiscovery([10, 20])..delay = const Duration(milliseconds: 120);
       final container = ProviderContainer(
@@ -187,12 +226,59 @@ void main() {
       notifier.cacheSessionPassword('dev-cpu-1', 'pass123');
 
       final f1 = notifier.pollRouterTelemetry('dev-cpu-1');
-      final f2 = notifier.pollRouterTelemetry('dev-cpu-1'); // overlaps f1
+      final f2 = notifier.pollRouterTelemetry('dev-cpu-1'); // overlaps f1 → deferred
       final results = await Future.wait([f1, f2]);
 
-      expect(results[0]?.cpuLoad, equals(10));
-      expect(results[1], isNull); // skipped overlap
-      expect(discovery.callCount, equals(1));
+      expect(results[0]?.cpuLoad, equals(10)); // original cycle's own result
+      expect(results[1], isNull); // deferred caller returns immediately (no stacking)
+      // The deferred monitoring cycle runs exactly once after f1 completes — not silently lost
+      expect(discovery.callCount, equals(2));
+
+      final diag = RouterSyncCoordinator.getDiagnostics('dev-cpu-1');
+      expect(diag.deferredRuns, equals(1));
+      expect(diag.coalescedDefers, equals(0));
+      expect(diag.skippedOverlaps, equals(0));
+
+      // The newest successful reading is what remains displayed
+      final state = container.read(routersProvider).asData!.value;
+      expect(state.first.cpuLoad, equals(20));
+    });
+
+    test('3b. Many overlapping polls coalesce into a SINGLE deferred run (bounded, no queue growth)', () async {
+      final storage = _FakeStorage(prefs);
+      final discovery = _FakeDiscovery([10, 20])..delay = const Duration(milliseconds: 80);
+      final container = ProviderContainer(
+        overrides: [
+          localStorageProvider.overrideWithValue(storage),
+          mikrotikDiscoveryServiceProvider.overrideWithValue(discovery),
+          routersProvider.overrideWith(() => _TestRoutersNotifier([makeRouter(cpuLoad: 5)])),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(routersProvider.future);
+      final notifier = container.read(routersProvider.notifier);
+      notifier.cacheSessionPassword('dev-cpu-1', 'pass123');
+
+      final results = await Future.wait(
+        List.generate(5, (_) => notifier.pollRouterTelemetry('dev-cpu-1')),
+      );
+
+      expect(results[0]?.cpuLoad, equals(10)); // original cycle
+      for (final r in results.skip(1)) {
+        expect(r, isNull); // deferred/coalesced callers never stack
+      }
+      // Exactly original + ONE deferred rerun — no unbounded queue of requests
+      expect(discovery.callCount, equals(2));
+
+      final diag = RouterSyncCoordinator.getDiagnostics('dev-cpu-1');
+      expect(diag.deferredRuns, equals(1));
+      expect(diag.coalescedDefers, equals(3)); // calls #3,#4,#5 folded into the pending rerun
+      expect(diag.skippedOverlaps, equals(0));
+      expect(diag.successCount, equals(2));
+
+      final state = container.read(routersProvider).asData!.value;
+      expect(state.first.cpuLoad, equals(20)); // newest reading displayed
     });
 
     test('5 & 8. Out-of-order stale seq response is rejected and never overwrites newer CPU', () async {
@@ -332,7 +418,7 @@ void main() {
       expect(snap2.successCount, equals(2));
     });
 
-    test('D2. Increments skippedOverlaps counter when overlapping poll cycle is skipped', () async {
+    test('D2. Overlapping poll cycles are deferred exactly once and coalesced — counted, never silently lost', () async {
       final storage = _FakeStorage(prefs);
       final discovery = _FakeDiscovery([12, 13])..delay = const Duration(milliseconds: 100);
       final container = ProviderContainer(
@@ -354,8 +440,11 @@ void main() {
       await Future.wait([f1, f2, f3]);
 
       final diag = RouterSyncCoordinator.getDiagnostics('dev-cpu-1');
-      expect(diag.skippedOverlaps, equals(2));
-      expect(diag.successCount, equals(1));
+      expect(diag.deferredRuns, equals(1)); // f2 → exactly one deferred rerun
+      expect(diag.coalescedDefers, equals(1)); // f3 folded into the same pending rerun
+      expect(diag.skippedOverlaps, equals(0)); // monitoring cycles are never silently skipped
+      expect(discovery.callCount, equals(2)); // original + one deferred
+      expect(diag.successCount, equals(2));
     });
 
     test('D3. Failed and timed-out requests increment failure/timeout counters and never successCount', () async {
@@ -424,6 +513,8 @@ void main() {
       expect(diag.successCount, equals(4));
       expect(diag.failureCount, equals(0));
       expect(diag.skippedOverlaps, equals(0));
+      expect(diag.deferredRuns, equals(0));
+      expect(diag.coalescedDefers, equals(0));
       expect(diag.lastCpuLoad, equals(4));
     });
 
@@ -542,6 +633,108 @@ void main() {
       final recoveredBatch = List<Map<String, dynamic>>.from(recoveredPayload['cpuDiagnostics'] as List);
       expect(recoveredBatch.length, equals(1));
       expect(recoveredBatch.first['seq'], equals(26));
+    });
+  });
+
+  group('testConnection ↔ polling ordering fence (stale manual results never overwrite newer readings)', () {
+    test('TC1. Slower testConnection result (older seq) is rejected after a newer poll completed', () async {
+      final storage = _FakeStorage(prefs);
+      final discovery = _FakeDiscovery([5])
+        ..verifyDelay = const Duration(milliseconds: 300)
+        ..verifyCpu = 99;
+      final container = ProviderContainer(
+        overrides: [
+          localStorageProvider.overrideWithValue(storage),
+          mikrotikDiscoveryServiceProvider.overrideWithValue(discovery),
+          routersProvider.overrideWith(() => _TestRoutersNotifier([makeRouter(cpuLoad: 1)])),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(routersProvider.future);
+      final notifier = container.read(routersProvider.notifier);
+      notifier.cacheSessionPassword('dev-cpu-1', 'pass123');
+
+      // Manual test starts first (allocates the LOWER seq) and its probe is slow.
+      final manualFuture = notifier.testConnection('dev-cpu-1');
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      // A regular polling cycle starts later (HIGHER seq) and completes first.
+      final polled = await notifier.pollRouterTelemetry('dev-cpu-1');
+      expect(polled?.cpuLoad, equals(5));
+
+      // The slow manual result arrives afterwards but carries the older seq → fenced off.
+      final manual = await manualFuture;
+      expect(manual['success'], isTrue);
+      expect(discovery.verifyCallCount, equals(1));
+
+      final state = container.read(routersProvider).asData!.value;
+      expect(state.first.cpuLoad, equals(5)); // newer poll reading still displayed
+      expect(state.first.isOnline, isTrue);
+    });
+
+    test('TC2. Newest testConnection result applies normally (manual reconnect UX intact)', () async {
+      final storage = _FakeStorage(prefs);
+      final discovery = _FakeDiscovery([5])..verifyCpu = 42;
+      final container = ProviderContainer(
+        overrides: [
+          localStorageProvider.overrideWithValue(storage),
+          mikrotikDiscoveryServiceProvider.overrideWithValue(discovery),
+          routersProvider.overrideWith(() => _TestRoutersNotifier([makeRouter(cpuLoad: 1)])),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(routersProvider.future);
+      final notifier = container.read(routersProvider.notifier);
+      notifier.cacheSessionPassword('dev-cpu-1', 'pass123');
+
+      final polled = await notifier.pollRouterTelemetry('dev-cpu-1');
+      expect(polled?.cpuLoad, equals(5));
+
+      // Manual test runs AFTER the poll → higher seq → accepted as the newest reading.
+      final manual = await notifier.testConnection('dev-cpu-1');
+      expect(manual['success'], isTrue);
+
+      final state = container.read(routersProvider).asData!.value;
+      expect(state.first.cpuLoad, equals(42));
+      expect(state.first.isOnline, isTrue);
+    });
+
+    test('TC3. Failing testConnection (offline report) cannot clear a newer successful polling reading', () async {
+      final storage = _FakeStorage(prefs);
+      final discovery = _FakeDiscovery([7])
+        ..verifyDelay = const Duration(milliseconds: 300)
+        ..verifyShouldThrow = true;
+      final container = ProviderContainer(
+        overrides: [
+          localStorageProvider.overrideWithValue(storage),
+          mikrotikDiscoveryServiceProvider.overrideWithValue(discovery),
+          routersProvider.overrideWith(() => _TestRoutersNotifier([makeRouter(cpuLoad: 1)])),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(routersProvider.future);
+      final notifier = container.read(routersProvider.notifier);
+      notifier.cacheSessionPassword('dev-cpu-1', 'pass123');
+
+      // Manual test starts first (lower seq) and will FAIL slowly.
+      final manualFuture = notifier.testConnection('dev-cpu-1');
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      // Newer poll succeeds first.
+      final polled = await notifier.pollRouterTelemetry('dev-cpu-1');
+      expect(polled?.cpuLoad, equals(7));
+      expect(polled?.isEffectiveOnline, isTrue);
+
+      // The late offline report carries the older seq → rejected, newer reading preserved.
+      final manual = await manualFuture;
+      expect(manual['success'], isFalse);
+
+      final state = container.read(routersProvider).asData!.value;
+      expect(state.first.cpuLoad, equals(7));
+      expect(state.first.isOnline, isTrue);
     });
   });
 }

@@ -41,6 +41,24 @@ import {
   SecurityPolicyReportItem,
 } from '../interfaces/provisioning.interface';
 import { DevicesService } from '../devices.service';
+import {
+  PROVISION_STATUS,
+  buildOutcome,
+  buildSetCommandWords,
+  collectionForCommand,
+  collectionsForExpectations,
+  derivePingTarget,
+  evaluatePlanVerification,
+  extractPlanExpectations,
+  expectationForCommand,
+  isReconcileVerified,
+  restRowToStrings,
+  reconcileExistingObject,
+  type PingOutcome,
+  type PlanCheck,
+  type PlanExpectation,
+  type ReconcileOutcome,
+} from './provisioning-verification';
 
 @Injectable()
 export class RouterProvisioningService {
@@ -399,6 +417,16 @@ export class RouterProvisioningService {
       const mgmtCtx = this.resolveEffectiveManagementContext(device.host || '', discovery, dto);
       const effectiveHost = mgmtCtx.effectiveHost;
       const effectiveDevice = { ...device, host: effectiveHost };
+
+      // Address binding: if the client declares the router it intends to
+      // program, the signed plan must be for exactly that address.
+      const declaredTarget = String(dto.targetHost || '').trim();
+      if (declaredTarget && effectiveHost && declaredTarget !== effectiveHost) {
+        throw new BadRequestException({
+          code: 'PLAN_HOST_MISMATCH',
+          message: `العنوان المُعلن (${declaredTarget}) لا يطابق عنوان الراوتر المستهدف (${effectiveHost})؛ لن يتم توقيع خطة لهذا الجهاز.`,
+        });
+      }
 
       const conflicts: ProvisioningConflict[] = [];
       const warnings: ProvisioningWarning[] = [];
@@ -850,6 +878,8 @@ export class RouterProvisioningService {
       const signPayload = {
         tenantId,
         deviceId,
+        // Bind the signature to the exact router address this preview targets.
+        host: (effectiveHost || device.host || '').trim(),
         sessionId: dto.sessionId,
         nonce: dto.nonce,
         fencingToken: (dto as any).fencingToken,
@@ -883,6 +913,7 @@ export class RouterProvisioningService {
         planToken: {
           tenantId,
           deviceId,
+          host: (effectiveHost || device.host || '').trim(),
           sessionId: dto.sessionId || 'session-default',
           snapshotHash: authoritativeSnapshotHash || dto.snapshotHash || '',
           commandsHash,
@@ -1023,6 +1054,25 @@ export class RouterProvisioningService {
           throw new ConflictException({
             code: 'WRONG_DEVICE_PLAN_REJECTED',
             message: 'الخطة المقدمة تم توقيعها لجهاز راوتر آخر ولا يمكن تطبيقها على هذا الجهاز.',
+          });
+        }
+        // Identity binding: refuse a plan signed for a different router address
+        // (covers a host that changed between preview and apply, or a plan
+        // lifted from another device record).
+        const tokenHost = typeof token.host === 'string' ? token.host.trim() : '';
+        const signedHost =
+          typeof previewRes.planToken?.host === 'string' ? previewRes.planToken.host.trim() : '';
+        const targetHost = (device.host || '').trim();
+        if (tokenHost && targetHost && tokenHost !== targetHost) {
+          throw new ConflictException({
+            code: 'PLAN_HOST_MISMATCH',
+            message: `الخطة الموقعة موجّهة للعنوان (${tokenHost}) بينما هذا الجهاز هو (${targetHost})؛ يرجى إعادة توليد المعاينة لهذا الجهاز.`,
+          });
+        }
+        if (tokenHost && signedHost && tokenHost !== signedHost) {
+          throw new ConflictException({
+            code: 'PLAN_HOST_MISMATCH',
+            message: 'عنوان الخطة المقدمة لا يطابق العنوان الذي وُقّعت عليه المعاينة؛ يرجى إعادة فحص المعاينة.',
           });
         }
         if (token.expiresAt) {
@@ -1208,6 +1258,29 @@ export class RouterProvisioningService {
     const isV7 = (device.rosVersion || '').toUpperCase().includes('V7');
     const applyMgmtCtx = this.resolveEffectiveManagementContext(device.host || '', previewRes.discovery, dto);
     const effectiveApplyDevice = { ...device, host: applyMgmtCtx.effectiveHost };
+
+    // Address binding at apply time: the signed plan must still target the
+    // address we are actually about to connect to (host may have changed
+    // between preview and apply).
+    {
+      const applyTargetHost = (applyMgmtCtx.effectiveHost || '').trim();
+      const signedApplyHost =
+        typeof previewRes.planToken?.host === 'string' ? previewRes.planToken.host.trim() : '';
+      const declaredApplyHost = String(dto.targetHost || '').trim();
+      if (signedApplyHost && applyTargetHost && signedApplyHost !== applyTargetHost) {
+        throw new ConflictException({
+          code: 'PLAN_HOST_MISMATCH',
+          message: `الخطة الموقعة للعنوان (${signedApplyHost}) بينما جلسة التنفيذ تستهدف (${applyTargetHost}) بعد تغير المسار؛ يرجى إعادة توليد المعاينة.`,
+        });
+      }
+      if (declaredApplyHost && applyTargetHost && declaredApplyHost !== applyTargetHost) {
+        throw new ConflictException({
+          code: 'PLAN_HOST_MISMATCH',
+          message: `العنوان المُعلن (${declaredApplyHost}) لا يطابق عنوان الراوتر المستهدف (${applyTargetHost}).`,
+        });
+      }
+    }
+
     // Record any resources that were already MATCHED & verified in discovery
     const matchedAudits: PlannedResourceAudit[] = [];
     const commands = this.generateRouterCommands(
@@ -1728,13 +1801,19 @@ export class RouterProvisioningService {
     for (const item of commands) {
       try {
         const words = this.commandStringToWords(item.command);
-        if (client.runRawCommand) {
-          await client.runRawCommand(words);
+        if (typeof client.runRawCommand !== 'function') {
+          // No raw command channel means the command was NEVER sent — this is
+          // a hard failure, never a silent skip.
+          throw new Error(
+            'عميل الراوتر لا يدعم تنفيذ الأوامر الخام (runRawCommand) — لم يُرسل أي أمر لهذا الإعداد.',
+          );
         }
+        await client.runRawCommand(words);
         executedStages.push({
           stage: item.stage,
           command: this.sanitizeCommandForDisplay(item.command),
-          status: 'SUCCESS',
+          // Accepted by RouterOS; STAGE 3 is what turns this into VERIFIED.
+          status: PROVISION_STATUS.commandAccepted,
           timestamp: new Date().toISOString(),
         });
       } catch (cmdErr: any) {
@@ -1801,11 +1880,11 @@ export class RouterProvisioningService {
               executedStages.push({
                 stage: item.stage,
                 command: this.sanitizeCommandForDisplay(item.command),
-                status: 'SUCCESS',
+                status: PROVISION_STATUS.skippedVerified,
                 action: 'MATCHED_EXISTING',
                 previousValue: existingRange,
                 verified: true,
-                error: `Notice: النطاق (${poolName}) موجود مسبقاً ومطابق (${existingRange})`,
+                error: `Notice: النطاق (${poolName}) موجود مسبقاً ومطابق (${existingRange}) — تم التحقق بالقراءة الفعلية`,
                 timestamp: new Date().toISOString(),
               });
             } else {
@@ -1853,22 +1932,74 @@ export class RouterProvisioningService {
                 };
               }
 
-              // Safe to update via set
+              // Safe to update via set (requires a raw command channel)
+              if (typeof client.runRawCommand !== 'function') {
+                throw new Error(
+                  `النطاق (${poolName}) موجود بقيم مختلفة ولا يدعم العميل تنفيذ أوامر التحديث — تعذر إصلاحه.`,
+                );
+              }
               const poolTarget = matchedPool.id ? `=.id=${matchedPool.id}` : `=.id=${poolName}`;
-              await client.runRawCommand?.([
+              await client.runRawCommand([
                 '/ip/pool/set',
                 poolTarget,
                 `=ranges=${desiredRange}`,
                 '=comment=SudaFi Hotspot Pool',
               ]);
+              // Re-read the pool so the update is proven, not assumed.
+              let recheckPool: any;
+              try {
+                const poolsRes2 = await client.runRawCommand(['/ip/pool/print']);
+                if (Array.isArray(poolsRes2)) {
+                  const normalized2 = poolsRes2.map((r: any) =>
+                    r?.attributes ? { id: r.attributes['.id'], ...r.attributes } : r,
+                  );
+                  recheckPool = normalized2.find((p: any) => p?.name === poolName);
+                }
+              } catch (_) {
+                recheckPool = undefined;
+              }
+              if (!recheckPool || String(recheckPool.ranges || '').trim() !== desiredRange.trim()) {
+                executedStages.push({
+                  stage: item.stage,
+                  command: `/ip/pool/set ${poolTarget} =ranges=${desiredRange}`,
+                  status: PROVISION_STATUS.failed,
+                  action: 'FAILED',
+                  previousValue: existingRange,
+                  verified: false,
+                  error: `فشل التحقق بعد تحديث النطاق (${poolName}): القيمة الحالية (${recheckPool?.ranges ?? '-'}) لا تطابق (${desiredRange}).`,
+                  timestamp: new Date().toISOString(),
+                });
+                return {
+                  success: false,
+                  deviceId: device.id,
+                  deviceName: device.name,
+                  backupFilename,
+                  executedStages,
+                  failedStage: item.stage,
+                  failureReason: `تم إرسال تحديث النطاق (${poolName}) لكن إعادة القراءة تُظهر قيمة غير مطابقة (${recheckPool?.ranges ?? 'غير مقروءة'}) بدلاً من (${desiredRange}).`,
+                  recoveryInstructions: backupFilename
+                    ? `يمكنك استعادة النسخة الاحتياطية (${backupFilename}).`
+                    : 'راجع IP Pools في WinBox يدوياً.',
+                  verification: {
+                    internetReachable: false,
+                    wanConfigured: false,
+                    defaultRouteActive: false,
+                    hotspotOperational: false,
+                    pingPacketsReceived: 0,
+                    securityPoliciesVerified: false,
+                    overallStatus: 'VERIFICATION_FAILED',
+                    diagnosticsMessage: `توقف الإعداد عند مرحلة [${item.stage}]: تحديث النطاق لم ينعكس على الراوتر.`,
+                  },
+                };
+              }
               executedStages.push({
                 stage: item.stage,
                 command: `/ip/pool/set ${poolTarget} =ranges=${desiredRange}`,
-                status: 'SUCCESS',
+                status: PROVISION_STATUS.verified,
                 action: 'UPDATED',
                 previousValue: existingRange,
                 verified: true,
-                error: `Notice: تم تحديث النطاق (${poolName}) من (${existingRange}) إلى (${desiredRange})`,
+                error: `Notice: تم تحديث النطاق (${poolName}) من (${existingRange}) إلى (${desiredRange}) وإعادة قراءته للتحقق`,
                 timestamp: new Date().toISOString(),
               });
             }
@@ -1922,8 +2053,8 @@ export class RouterProvisioningService {
               executedStages.push({
                 stage: item.stage,
                 command: this.sanitizeCommandForDisplay(item.command),
-                status: 'SUCCESS',
-                error: `Notice: البروفايل (${hsProfileName}) موجود مسبقاً وتطابقت خصائصه وسرعته الفعلية (${desiredRateLimit})`,
+                status: PROVISION_STATUS.skippedVerified,
+                error: `Notice: البروفايل (${hsProfileName}) موجود مسبقاً وتطابقت خصائصه وسرعته الفعلية (${desiredRateLimit}) — تم التحقق بالقراءة الفعلية`,
                 timestamp: new Date().toISOString(),
               });
             } else {
@@ -1953,8 +2084,8 @@ export class RouterProvisioningService {
                 executedStages.push({
                   stage: item.stage,
                   command: this.sanitizeCommandForDisplay(item.command),
-                  status: 'SUCCESS',
-                  error: `Notice: تم تحديث البروفايل الموجود مسبقاً بنجاح وتأكيد السرعة المطلوبة (${desiredRateLimit}) من الراوتر`,
+                  status: PROVISION_STATUS.verified,
+                  error: `Notice: تم تحديث البروفايل الموجود مسبقاً وتأكيد السرعة المطلوبة (${desiredRateLimit}) من الراوتر`,
                   timestamp: new Date().toISOString(),
                 });
               } catch (updateErr: any) {
@@ -1991,13 +2122,98 @@ export class RouterProvisioningService {
               }
             }
           } else {
-            executedStages.push({
-              stage: item.stage,
-              command: this.sanitizeCommandForDisplay(item.command),
-              status: 'SUCCESS',
-              error: `Notice: Existing entry adapted (${errMsg})`,
-              timestamp: new Date().toISOString(),
-            });
+            // "already exists" is NEVER an automatic success: read the live
+            // object and compare it with the signed plan.
+            const exp = expectationForCommand(item.command);
+            const collection = collectionForCommand(item.command);
+            if (!exp) {
+              executedStages.push({
+                stage: item.stage,
+                command: this.sanitizeCommandForDisplay(item.command),
+                status: PROVISION_STATUS.failed,
+                error: `أبلغ الراوتر أن العنصر موجود مسبقاً لكن تعذر تحديد الإعداد المقابل للتحقق منه (${collection}). الخطأ الأصلي: ${errMsg}`,
+                timestamp: new Date().toISOString(),
+              });
+              return {
+                success: false,
+                deviceId: device.id,
+                deviceName: device.name,
+                backupFilename,
+                executedStages,
+                failedStage: item.stage,
+                failureReason: `العنصر موجود مسبقاً ولا يمكن التحقق من مطابقته للخطة (${collection}). الخطأ الأصلي: ${errMsg}`,
+                recoveryInstructions: backupFilename
+                  ? `يمكنك استعادة النسخة الاحتياطية (${backupFilename}).`
+                  : 'راجع الإعدادات المذكورة في WinBox يدوياً.',
+                verification: {
+                  internetReachable: false,
+                  wanConfigured: false,
+                  defaultRouteActive: false,
+                  hotspotOperational: false,
+                  pingPacketsReceived: 0,
+                  securityPoliciesVerified: false,
+                  overallStatus: 'VERIFICATION_FAILED',
+                  diagnosticsMessage: `توقف الإعداد عند مرحلة [${item.stage}]: تعذر التحقق من العنصر الموجود مسبقاً.`,
+                },
+              };
+            }
+
+            const outcome = await this.reconcileExisting(client, collection, exp);
+            if (isReconcileVerified(outcome)) {
+              executedStages.push({
+                stage: item.stage,
+                command:
+                  outcome.kind === 'UPDATED_VERIFIED'
+                    ? this.sanitizeCommandForDisplay(
+                        `${collection}/set =.id=${outcome.id ?? ''} ${Object.entries(
+                          outcome.changed,
+                        )
+                          .map(([k, v]) => `=${k}=${v}`)
+                          .join(' ')}`.trim(),
+                      )
+                    : this.sanitizeCommandForDisplay(item.command),
+                status:
+                  outcome.kind === 'UPDATED_VERIFIED'
+                    ? PROVISION_STATUS.verified
+                    : PROVISION_STATUS.skippedVerified,
+                action: outcome.kind === 'UPDATED_VERIFIED' ? 'UPDATED' : 'MATCHED_EXISTING',
+                verified: true,
+                error: outcome.message,
+                timestamp: new Date().toISOString(),
+              });
+            } else {
+              executedStages.push({
+                stage: item.stage,
+                command: this.sanitizeCommandForDisplay(item.command),
+                status: PROVISION_STATUS.failed,
+                action: 'FAILED',
+                verified: false,
+                error: `${outcome.message} الخطأ الأصلي: ${errMsg}`,
+                timestamp: new Date().toISOString(),
+              });
+              return {
+                success: false,
+                deviceId: device.id,
+                deviceName: device.name,
+                backupFilename,
+                executedStages,
+                failedStage: item.stage,
+                failureReason: `${outcome.message} الخطأ الأصلي: ${errMsg}`,
+                recoveryInstructions: backupFilename
+                  ? `يمكنك استعادة النسخة الاحتياطية (${backupFilename}).`
+                  : 'راجع الإعدادات المذكورة في WinBox يدوياً.',
+                verification: {
+                  internetReachable: false,
+                  wanConfigured: false,
+                  defaultRouteActive: false,
+                  hotspotOperational: false,
+                  pingPacketsReceived: 0,
+                  securityPoliciesVerified: false,
+                  overallStatus: 'VERIFICATION_FAILED',
+                  diagnosticsMessage: `توقف الإعداد عند مرحلة [${item.stage}]: ${outcome.message}`,
+                },
+              };
+            }
           }
         } else {
           executedStages.push({
@@ -2045,7 +2261,7 @@ export class RouterProvisioningService {
       if (audit.state === 'MATCHED' && !executedStages.some((s) => s.stage === audit.stage)) {
         executedStages.push({
           stage: audit.stage,
-          status: 'SUCCESS',
+          status: PROVISION_STATUS.skippedVerified,
           action: 'MATCHED_EXISTING',
           previousValue: audit.previousValue,
           verified: true,
@@ -2055,7 +2271,7 @@ export class RouterProvisioningService {
       }
     }
 
-    const verification = await this.verifyProvisioning(client, dto);
+    const verification = await this.verifyProvisioning(client, dto, commands);
 
     // =========================================================================
     // STAGE 4: Platform & DB Synchronization
@@ -2132,6 +2348,34 @@ export class RouterProvisioningService {
       this.logger.warn(`Failed to synchronize platform DB after provisioning: ${syncErr}`);
     }
 
+    // =========================================================================
+    // STAGE 5: Honest success gate — a full success requires every required
+    // setting to be VERIFIED on a live read (and a ping that really worked
+    // when the plan provisions connectivity).
+    // =========================================================================
+    const fullSuccess =
+      verification.overallStatus === 'VERIFIED_READY' &&
+      (verification.allRequiredVerified ?? false);
+
+    if (!fullSuccess) {
+      this.logger.warn(
+        `Provisioning verification incomplete on device "${device.name}": ${verification.diagnosticsMessage}`,
+      );
+      return {
+        success: false,
+        deviceId: device.id,
+        deviceName: device.name,
+        backupFilename,
+        executedStages,
+        failedStage: 'VERIFICATION',
+        failureReason: verification.diagnosticsMessage,
+        recoveryInstructions: backupFilename
+          ? `تم أخذ نسخة احتياطية باسم [${backupFilename}]. راجع الإعدادات غير المتحقق منها أدناه قبل إعادة المحاولة.`
+          : 'راجع الإعدادات غير المتحقق منها أدناه قبل إعادة المحاولة.',
+        verification,
+      };
+    }
+
     return {
       success: true,
       deviceId: device.id,
@@ -2145,116 +2389,141 @@ export class RouterProvisioningService {
     }
   }
 
+  /** Reads a RouterOS collection as plain string rows (used for verification). */
+  private async readCollectionRows(
+    client: IMikrotikClient,
+    collection: string,
+  ): Promise<Array<Record<string, string>>> {
+    if (typeof client.runRawCommand !== 'function') {
+      throw new Error('runRawCommand غير متوفر على هذا العميل');
+    }
+    const res = await client.runRawCommand([`${collection}/print`]);
+    const rows: Array<Record<string, string>> = [];
+    if (Array.isArray(res)) {
+      for (const r of res) {
+        if (r && r.type === '!re' && r.attributes) {
+          rows.push({ ...r.attributes });
+        } else if (r && !r.type && typeof r === 'object') {
+          rows.push(restRowToStrings(r));
+        }
+      }
+    }
+    return rows;
+  }
+
+  /** Applies the attribute diff produced by reconciliation. */
+  private async applySetAttrs(
+    client: IMikrotikClient,
+    collection: string,
+    id: string,
+    attrs: Record<string, string>,
+  ): Promise<void> {
+    if (typeof client.runRawCommand !== 'function') {
+      throw new Error('runRawCommand غير متوفر على هذا العميل');
+    }
+    await client.runRawCommand(buildSetCommandWords(collection, id, attrs));
+  }
+
+  /**
+   * Number of live clients that would be dropped by changing a disruptive
+   * object. Throws when it cannot be determined — never assumes "zero".
+   */
+  private async countActiveRouterClients(client: IMikrotikClient): Promise<number> {
+    const hasLeases = typeof client.listDhcpLeases === 'function';
+    const hasSessions = typeof client.listActiveSessions === 'function';
+    if (!hasLeases && !hasSessions) {
+      throw new Error('لا يوفر العميل قراءة التأجيرات/الجلسات النشطة للتحقق من السلامة');
+    }
+    let n = 0;
+    if (hasLeases) n += (await client.listDhcpLeases!()).length;
+    if (hasSessions) n += (await client.listActiveSessions!()).length;
+    return n;
+  }
+
+  /** Shared "already exists" handling: read → compare → update → re-read. */
+  private async reconcileExisting(
+    client: IMikrotikClient,
+    collection: string,
+    exp: PlanExpectation,
+  ): Promise<ReconcileOutcome> {
+    return reconcileExistingObject({
+      collection,
+      exp,
+      readRows: (c) => this.readCollectionRows(client, c),
+      applySet: (c, id, attrs) => this.applySetAttrs(client, c, id, attrs),
+      countActiveClients: () => this.countActiveRouterClients(client),
+    });
+  }
+
   /**
    * Verifies multiple aspects: WAN, Default Route, Ping, and Hotspot operational state
    */
   private async verifyProvisioning(
     client: IMikrotikClient,
     dto: ProvisionPreviewDto,
+    commands: GeneratedCommandItem[] = [],
   ): Promise<ProvisioningVerificationResult> {
-    let wanConfigured = false;
-    let defaultRouteActive = false;
-    let hotspotOperational = false;
     let profileSpeedVerified = true;
-    let pingPacketsReceived = 0;
 
-    // 1. Verify WAN IP / Interface status
-    try {
-      if (client.listIpAddresses) {
-        const ips = await client.listIpAddresses();
-        const wanIp = ips.find((ip) => ip.interface === dto.wan.interface && !ip.disabled);
-        if (wanIp || dto.wan.mode === 'DHCP') {
-          wanConfigured = true;
-        }
-      }
-      if (dto.wan.mode === 'DHCP' && client.listDhcpClients) {
-        const dhcps = await client.listDhcpClients();
-        const activeDhcp = dhcps.find((d) => d.interface === dto.wan.interface && !d.disabled);
-        if (activeDhcp && (activeDhcp.status === 'bound' || activeDhcp.address)) {
-          wanConfigured = true;
-        }
-      }
-    } catch (_) {}
+    // 1-3. WAN / default route / ping are proven by the plan-derived engine
+    //      at the end of this method (same rules as the mobile app), so no
+    //      legacy booleans are maintained here.
 
-    // 2. Verify Default Route
-    try {
-      if (client.listRoutes) {
-        const routes = await client.listRoutes();
-        const defRoute = routes.find(
-          (r) => (r.dstAddress === '0.0.0.0/0' || r.dstAddress === '0.0.0.0') && !r.disabled,
-        );
-        if (defRoute) {
-          defaultRouteActive = true;
-        }
-      }
-    } catch (_) {}
-
-    // 3. Multi-destination Ping test (Google DNS & Cloudflare DNS)
-    let isReachable = false;
-    try {
-      if (client.pingHost) {
-        const pingRes = await client.pingHost('8.8.8.8', 3);
-        pingPacketsReceived = pingRes.packetsReceived;
-        isReachable = pingRes.isReachable;
-
-        // Fallback to 1.1.1.1 if 8.8.8.8 had no replies
-        if (!isReachable) {
-          const pingBackup = await client.pingHost('1.1.1.1', 2);
-          if (pingBackup.isReachable) {
-            pingPacketsReceived += pingBackup.packetsReceived;
-            isReachable = true;
-          }
-        }
-      }
-    } catch (_) {}
-
-    // 4. Verify Hotspot Server is running and valid
-    try {
-      if (client.listHotspotServers) {
-        const servers = await client.listHotspotServers();
-        const hsServerName = dto.hotspot?.serverName || 'hs-sudafi';
-        const targetServer = servers.find((s) => s.name === hsServerName || s.interface === (dto.lan.bridgeName || 'bridge-hotspot'));
-        if (targetServer && !targetServer.disabled && !targetServer.invalid) {
-          hotspotOperational = true;
-        }
-      }
-      if (client.listHotspotProfiles) {
-        const profiles = await client.listHotspotProfiles();
-        const hsProfileName = dto.hotspot?.profileName || 'hsp-sudafi';
-        const targetProf = profiles.find((p) => p.name === hsProfileName);
-        const desiredRateLimit = dto.hotspot?.defaultRateLimit || '2M/5M';
-        if (targetProf && targetProf.rateLimit && targetProf.rateLimit.trim() !== desiredRateLimit.trim()) {
+    // 4. Hotspot profile speed must be read back from the router.
+    if (dto.hotspot?.defaultRateLimit) {
+      const desiredRateLimit = dto.hotspot.defaultRateLimit.trim();
+      if (typeof client.listHotspotProfiles !== 'function') {
+        profileSpeedVerified = false;
+      } else {
+        try {
+          const profiles = await client.listHotspotProfiles();
+          const hsProfileName = dto.hotspot?.profileName || 'hsp-sudafi';
+          const targetProf = profiles.find((p) => p.name === hsProfileName);
+          profileSpeedVerified =
+            !!targetProf &&
+            !!targetProf.rateLimit &&
+            targetProf.rateLimit.trim() === desiredRateLimit;
+        } catch (_) {
           profileSpeedVerified = false;
         }
       }
-    } catch (_) {}
+    }
 
     // 5. Verify Security Policies against actual router configuration
+    //    (never defaulted to true: a check that cannot run is NOT verified)
     let securityPoliciesVerified = true;
     try {
-      if (dto.securityPolicies?.antiTethering !== false && client.listMangleRules) {
-        const mangle = await client.listMangleRules();
-        const hasTtlRule = mangle.some(
-          (r) =>
-            !r.disabled &&
-            (r.comment === 'SudaFi_Anti_Tethering_TTL' ||
-              (r.chain === 'postrouting' && r.action === 'change-ttl')),
-        );
-        if (!hasTtlRule) {
+      if (dto.securityPolicies?.antiTethering !== false) {
+        if (typeof client.listMangleRules !== 'function') {
           securityPoliciesVerified = false;
+        } else {
+          const mangle = await client.listMangleRules();
+          const hasTtlRule = mangle.some(
+            (r) =>
+              !r.disabled &&
+              (r.comment === 'SudaFi_Anti_Tethering_TTL' ||
+                (r.chain === 'postrouting' && r.action === 'change-ttl')),
+          );
+          if (!hasTtlRule) {
+            securityPoliciesVerified = false;
+          }
         }
       }
 
-      if (dto.securityPolicies?.protectManagementAccess !== false && client.listFilterRules) {
-        const filters = await client.listFilterRules();
-        const hasAdminDrop = filters.some(
-          (r) =>
-            !r.disabled &&
-            (r.comment === 'SudaFi_Drop_Subscriber_Admin_Ports' ||
-              (r.chain === 'input' && r.action === 'drop')),
-        );
-        if (!hasAdminDrop) {
+      if (dto.securityPolicies?.protectManagementAccess !== false) {
+        if (typeof client.listFilterRules !== 'function') {
           securityPoliciesVerified = false;
+        } else {
+          const filters = await client.listFilterRules();
+          const hasAdminDrop = filters.some(
+            (r) =>
+              !r.disabled &&
+              (r.comment === 'SudaFi_Drop_Subscriber_Admin_Ports' ||
+                (r.chain === 'input' && r.action === 'drop')),
+          );
+          if (!hasAdminDrop) {
+            securityPoliciesVerified = false;
+          }
         }
       }
     } catch (_) {
@@ -2262,79 +2531,194 @@ export class RouterProvisioningService {
     }
 
     // 6. Verify Captive Portal Files presence (login.html and alogin.html)
-    let portalFilesVerified = true;
+    //    Stays false unless the files are actually read from the router.
+    let portalFilesVerified = false;
     const htmlDir = dto.hotspot?.htmlDirectory || 'hotspot';
     try {
       if (typeof (client as any).executeCommand === 'function') {
         const fileRes = await (client as any).executeCommand(['/file/print']);
         const fileRecs = (fileRes || []).filter((r: any) => r.type === '!re');
-        if (fileRecs.length > 0) {
-          const names: string[] = fileRecs.map((r: any) => r.attributes?.['name'] ?? '');
-          const hasLogin = names.some(
-            (f) =>
-              f === `${htmlDir}/login.html` ||
-              f === `flash/${htmlDir}/login.html` ||
-              f.endsWith(`/${htmlDir}/login.html`) ||
-              f.endsWith('/login.html'),
-          );
-          const hasAlogin = names.some(
-            (f) =>
-              f === `${htmlDir}/alogin.html` ||
-              f === `flash/${htmlDir}/alogin.html` ||
-              f.endsWith(`/${htmlDir}/alogin.html`) ||
-              f.endsWith('/alogin.html'),
-          );
-          if (!hasLogin || !hasAlogin) {
-            portalFilesVerified = false;
-          }
-        }
+        const names: string[] = fileRecs.map((r: any) => r.attributes?.['name'] ?? '');
+        const hasLogin = names.some(
+          (f) =>
+            f === `${htmlDir}/login.html` ||
+            f === `flash/${htmlDir}/login.html` ||
+            f.endsWith(`/${htmlDir}/login.html`) ||
+            f.endsWith('/login.html'),
+        );
+        const hasAlogin = names.some(
+          (f) =>
+            f === `${htmlDir}/alogin.html` ||
+            f === `flash/${htmlDir}/alogin.html` ||
+            f.endsWith(`/${htmlDir}/alogin.html`) ||
+            f.endsWith('/alogin.html'),
+        );
+        portalFilesVerified = hasLogin && hasAlogin;
       }
-    } catch (_) {}
-
-    let overallStatus: 'VERIFIED_READY' | 'PARTIALLY_VERIFIED' | 'VERIFICATION_FAILED' =
-      'VERIFICATION_FAILED';
-    let diagnosticsMessage = '';
-
-    if (
-      isReachable &&
-      hotspotOperational &&
-      wanConfigured &&
-      defaultRouteActive &&
-      securityPoliciesVerified &&
-      profileSpeedVerified &&
-      portalFilesVerified
-    ) {
-      overallStatus = 'VERIFIED_READY';
-      diagnosticsMessage = 'تم التحقق بنجاح: الإنترنت يعمل وخادم الهوتسبوت جاهز ومفعل وملفات البوابة وسياسات الأمان مطبقة بالكامل.';
-    } else if (hotspotOperational) {
-      overallStatus = 'PARTIALLY_VERIFIED';
-      if (!profileSpeedVerified) {
-        diagnosticsMessage = `تم تفعيل خادم الهوتسبوت لكن سرعة البروفايل على الراوتر لا تطابق السرعة المطلوبة (${dto.hotspot?.defaultRateLimit || '2M/5M'}).`;
-      } else if (!portalFilesVerified) {
-        diagnosticsMessage = 'تم تفعيل خادم الهوتسبوت والإنترنت بنجاح، ولكن ملفات البوابة الأساسية (login.html / alogin.html) غير موجودة بالمجلد المحدد على الراوتر.';
-      } else if (!securityPoliciesVerified) {
-        diagnosticsMessage = 'تم تفعيل خادم الهوتسبوت والإنترنت، ولكن لم يتم التأكد من اكتمال تطبيق كافة سياسات الأمان على الراوتر.';
-      } else if (isReachable) {
-        diagnosticsMessage = 'خادم الهوتسبوت يعمل والإنترنت متصل.';
-      } else {
-        diagnosticsMessage = 'تم تفعيل خادم الهوتسبوت بنجاح، ولكن تعذر الوصول إلى الإنترنت الخارجي عبر منفذ WAN.';
-      }
-    } else {
-      overallStatus = 'VERIFICATION_FAILED';
-      diagnosticsMessage = 'فشل التحقق من عمل خادم الهوتسبوت أو الإنترنت بعد التثبيت.';
+    } catch (_) {
+      portalFilesVerified = false;
     }
 
+    // =========================================================================
+    // Plan-derived live verification — the SAME engine the mobile app uses.
+    // Every assertion comes from the signed plan and is compared against a
+    // fresh read of the router. Nothing is assumed, nothing is defaulted.
+    // =========================================================================
+    const expectations = extractPlanExpectations(commands);
+    const collections = collectionsForExpectations(expectations);
+    const liveRows: Record<string, Array<Record<string, string>>> = {};
+    const readErrors: Record<string, string> = {};
+
+    for (const collection of collections) {
+      try {
+        liveRows[collection] = await this.readCollectionRows(client, collection);
+      } catch (e) {
+        // A failed read is a hard UNKNOWN — it is never swallowed.
+        readErrors[collection] = e instanceof Error ? e.message : String(e);
+      }
+    }
+
+    // Real ping: never assumed, never faked.
+    let ping: PingOutcome;
+    if (typeof client.pingHost !== 'function') {
+      ping = {
+        state: 'UNKNOWN',
+        packetsReceived: 0,
+        packetsSent: 0,
+        detail: 'العميل لا يوفر فحص Ping — لم يتم التحقق من الاتصال الخارجي.',
+      };
+    } else {
+      const pingTarget = derivePingTarget(expectations) ?? '8.8.8.8';
+      try {
+        const res = await client.pingHost(pingTarget, 3);
+        ping =
+          res.packetsReceived > 0
+            ? {
+                state: 'VERIFIED',
+                packetsReceived: res.packetsReceived,
+                packetsSent: Math.max(res.packetsReceived, 3),
+                detail: `استجاب ${res.packetsReceived} حزمة من الهدف ${pingTarget}`,
+              }
+            : {
+                state: 'FAILED',
+                packetsReceived: 0,
+                packetsSent: 3,
+                detail: `لم تصل أي استجابة من الهدف ${pingTarget}`,
+              };
+      } catch (e) {
+        ping = {
+          state: 'UNKNOWN',
+          packetsReceived: 0,
+          packetsSent: 0,
+          detail: `تعذر تنفيذ فحص Ping إلى ${pingTarget}: ${
+            e instanceof Error ? e.message : String(e)
+          }`,
+        };
+      }
+    }
+
+    const extraChecks: PlanCheck[] = [];
+    if (
+      dto.securityPolicies?.antiTethering !== false ||
+      dto.securityPolicies?.protectManagementAccess !== false
+    ) {
+      extraChecks.push({
+        key: 'SECURITY_POLICIES',
+        label: 'سياسات الحماية (TTL Lock وعزل منافذ الإدارة)',
+        state: securityPoliciesVerified ? 'VERIFIED' : 'FAILED',
+        detail: securityPoliciesVerified
+          ? 'تمت قراءة قواعد Mangle/Filter من الراوتر وتطابقت مع السياسات المطلوبة.'
+          : 'لم تُثبت قواعد الحماية المطلوبة بالقراءة الفعلية (أو تعذر قراءتها).',
+        required: true,
+      });
+    }
+    if (dto.hotspot?.defaultRateLimit) {
+      extraChecks.push({
+        key: 'HOTSPOT_PROFILE_SPEED',
+        label: 'سرعة بروفايل الهوتسبوت',
+        state: profileSpeedVerified ? 'VERIFIED' : 'FAILED',
+        detail: profileSpeedVerified
+          ? `السرعة الفعلية للبروفايل مطابقة (${dto.hotspot.defaultRateLimit}).`
+          : `السرعة الفعلية للبروفايل غير مطابقة أو البروفايل غير مقروء (المطلوبة: ${dto.hotspot.defaultRateLimit}).`,
+        required: true,
+      });
+    }
+    if (dto.hotspot) {
+      extraChecks.push({
+        key: 'PORTAL_FILES',
+        label: 'ملفات البوابة (login.html / alogin.html)',
+        state: portalFilesVerified ? 'VERIFIED' : 'FAILED',
+        detail: portalFilesVerified
+          ? 'ملفات البوابة موجودة فعلياً على الراوتر.'
+          : 'تعذر إثبات وجود ملفات البوابة على الراوتر.',
+        required: true,
+      });
+    }
+
+    const planOutcome = evaluatePlanVerification({
+      expectations,
+      liveRows,
+      readErrors,
+      ping,
+    });
+
+    const allChecks: PlanCheck[] =
+      expectations.length === 0
+        ? [
+            {
+              key: 'PLAN',
+              label: 'أوامر الخطة',
+              state: 'UNKNOWN',
+              detail: 'لا توجد أوامر خطة يمكن قراءتها والتحقق منها على الراوتر.',
+              required: true,
+            },
+            ...extraChecks,
+          ]
+        : [...planOutcome.checks, ...extraChecks];
+
+    const outcome = buildOutcome(allChecks, ping, planOutcome.pingRequired);
+
+    const groupState = (arr: PlanCheck[]): 'VERIFIED' | 'FAILED' | 'UNKNOWN' =>
+      arr.length === 0
+        ? 'UNKNOWN'
+        : arr.every((c) => c.state === 'VERIFIED')
+          ? 'VERIFIED'
+          : arr.some((c) => c.state === 'FAILED')
+            ? 'FAILED'
+            : 'UNKNOWN';
+
+    const bridgeCheck = outcome.checks.find((c) => c.key.startsWith('BRIDGE:'));
+    const bridgeName = bridgeCheck ? bridgeCheck.key.substring('BRIDGE:'.length) : undefined;
+    const wanState = groupState(
+      outcome.checks.filter(
+        (c) =>
+          c.key.startsWith('DHCP_CLIENT:') ||
+          c.key.startsWith('PPPOE_CLIENT:') ||
+          (c.key.startsWith('IP_ADDRESS:') &&
+            c.key.substring('IP_ADDRESS:'.length) !== bridgeName),
+      ),
+    );
+    const routeState = groupState(outcome.checks.filter((c) => c.key === 'DEFAULT_ROUTE'));
+    const hsState = groupState(outcome.checks.filter((c) => c.key.startsWith('HOTSPOT_')));
+    const securityState = groupState(
+      outcome.checks.filter((c) => c.key === 'SECURITY_POLICIES'),
+    );
+
     return {
-      internetReachable: isReachable,
-      wanConfigured,
-      defaultRouteActive,
-      hotspotOperational,
-      securityPoliciesVerified,
+      internetReachable: outcome.ping.state === 'VERIFIED',
+      wanConfigured: wanState === 'VERIFIED',
+      defaultRouteActive: routeState === 'VERIFIED',
+      hotspotOperational: hsState === 'VERIFIED',
+      securityPoliciesVerified: securityState === 'VERIFIED',
       profileSpeedVerified,
       portalFilesVerified,
-      pingPacketsReceived,
-      overallStatus,
-      diagnosticsMessage,
+      pingPacketsReceived: outcome.ping.packetsReceived,
+      overallStatus: outcome.overallStatus,
+      diagnosticsMessage: outcome.diagnosticsMessage,
+      checks: outcome.checks,
+      pingStatus: outcome.ping.state,
+      pingDetail: outcome.ping.detail,
+      allRequiredVerified: outcome.canDeclareFullSuccess,
     };
   }
 

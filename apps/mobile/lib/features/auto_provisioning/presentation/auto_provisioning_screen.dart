@@ -5,6 +5,7 @@ import '../../../core/models/models.dart';
 import '../../../core/models/router_provisioning_models.dart';
 import '../../../core/providers.dart';
 import '../../../core/services/mikrotik_discovery_service.dart';
+import '../../../core/services/provisioning_verification.dart';
 import '../../../core/theme/app_theme.dart';
 import '../models/auto_provisioning_models.dart';
 import '../services/auto_provisioning_service.dart';
@@ -516,6 +517,14 @@ class _AutoProvisioningScreenState extends ConsumerState<AutoProvisioningScreen>
             commands.add(GeneratedCommandModel(stage: st.stage, command: cmd));
           }
         }
+
+        // Never execute a signed plan against a different router/device than
+        // the one it was signed for (expiry + device identity + host binding).
+        assertPlanTokenAllowsExecution(
+          planToken: _preview?.planToken,
+          targetDeviceId: deviceId,
+          targetHost: host,
+        );
 
         final localResult = await discoveryService.executePlanLocally(
           host: host,

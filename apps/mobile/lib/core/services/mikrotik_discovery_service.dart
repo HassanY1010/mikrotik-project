@@ -9,6 +9,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/router_provisioning_models.dart';
 import '../models/models.dart';
+import 'ntp_duplicate_reconciler.dart';
+import 'provisioning_verification.dart';
 
 /// Structured REST operation representation with verified HTTP method, path, and payload
 class MikrotikRestOperation {
@@ -81,6 +83,15 @@ class DiscoveredRouterModel {
 /// Service that discovers MikroTik routers on the active local subnet (LAN/Wi-Fi)
 /// using MNDP (MikroTik Neighbor Discovery Protocol) and multi-port signature probing.
 class MikrotikDiscoveryService {
+  /// Central, adjustable size budget (UTF-8 bytes) for text portal files
+  /// uploaded to RouterOS. Mirrors `PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES` in
+  /// packages/shared-types. It is a protective ceiling until the exact
+  /// RouterOS content limit is field-verified on real v6/v7 hardware:
+  /// text files above it are rejected BEFORE upload (never silently
+  /// truncated). Binary (base64) files are exempt and rely on post-upload
+  /// byte-size verification instead.
+  static const int portalTextFileBudgetBytes = 4096;
+
   bool _isSearching = false;
   bool get isSearching => _isSearching;
 
@@ -1025,6 +1036,7 @@ class MikrotikDiscoveryService {
           fetchEndpoint('/ip/firewall/mangle'),
           fetchEndpoint('/ip/dns'),
           fetchEndpoint('/system/resource/cpu'),
+          fetchEndpoint('/system/ntp/client/servers'),
         ]);
 
         final resRaw = normalizeResourceResponse(results[0]);
@@ -1044,6 +1056,12 @@ class MikrotikDiscoveryService {
         final filterRulesRaw = normalizeList(results[14]);
         final mangleRulesRaw = normalizeList(results[15]);
         final dnsRaw = results[16] is Map<String, dynamic> ? results[16] as Map<String, dynamic> : null;
+
+        // NTP servers table (ROS7) is OPTIONAL: a failed read (e.g. ROS6, no such table)
+        // must not mark the whole discovery incomplete, but it must leave the NTP state
+        // UNKNOWN (null) instead of falsely reporting "router has no NTP servers".
+        final ntpReadFailed = endpointErrors.remove('/system/ntp/client/servers') != null;
+        final ntpServersRaw = ntpReadFailed ? null : normalizeList(results[18]);
 
         int? avgCpuLoad;
         final cpuList = normalizeList(results[17]);
@@ -1096,6 +1114,7 @@ class MikrotikDiscoveryService {
             filterRulesRaw: filterRulesRaw,
             mangleRulesRaw: mangleRulesRaw,
             dnsRaw: dnsRaw,
+            ntpServersRaw: ntpServersRaw,
             rosVersion: rosVersion,
             isComplete: endpointErrors.isEmpty,
             avgCpuLoad: avgCpuLoad,
@@ -1161,6 +1180,9 @@ class MikrotikDiscoveryService {
     required List<Map<String, dynamic>> filterRulesRaw,
     required List<Map<String, dynamic>> mangleRulesRaw,
     required Map<String, dynamic>? dnsRaw,
+    /// Raw rows of `/system/ntp/client/servers`; `null` means the read was not
+    /// possible (unknown state), `[]` means the table is genuinely empty.
+    List<Map<String, dynamic>>? ntpServersRaw,
     required String rosVersion,
     required bool isComplete,
     int? avgCpuLoad,
@@ -1244,6 +1266,7 @@ class MikrotikDiscoveryService {
       hotspotProfiles: normalizedHsProfiles,
       hotspotUserProfiles: normalizedHsUserProfiles,
       dns: dnsRaw,
+      ntpServers: ntpServersRaw,
       snapshotHash: computedHash,
       discoveredAt: now,
       isComplete: isComplete,
@@ -1315,6 +1338,14 @@ class MikrotikDiscoveryService {
       final filterRulesRaw = await printList('/ip/firewall/filter/print');
       final mangleRulesRaw = await printList('/ip/firewall/mangle/print');
       final dnsRows = await printList('/ip/dns/print');
+      // NTP servers table (ROS7): failure => UNKNOWN state (null), never "no servers".
+      List<Map<String, dynamic>>? ntpServersRaw;
+      try {
+        final ntpRows = await binClient.sendCommand(['/system/ntp/client/servers/print']);
+        ntpServersRaw = ntpRows.map((r) => Map<String, dynamic>.from(r)).toList();
+      } catch (_) {
+        ntpServersRaw = null;
+      }
 
       if (ifacesRaw.isEmpty) {
         throw Exception('تعذر قراءة واجهات الشبكة من الراوتر عبر Binary API.');
@@ -1338,6 +1369,7 @@ class MikrotikDiscoveryService {
         filterRulesRaw: filterRulesRaw,
         mangleRulesRaw: mangleRulesRaw,
         dnsRaw: dnsRows.isNotEmpty ? dnsRows.first : null,
+        ntpServersRaw: ntpServersRaw,
         rosVersion: rosVersion,
         isComplete: true,
         avgCpuLoad: avgCpuLoad,
@@ -1908,7 +1940,37 @@ class MikrotikDiscoveryService {
           if (onProgress != null) onProgress(item.stage, i + 1, commands.length + 1);
 
           final words = parseCliToBinaryWords(item.command);
-          if (words.isEmpty) continue;
+          if (words.isEmpty) {
+            // An unparseable command was NEVER sent — silence is not success.
+            executedStages.add(ExecutedStageLogModel(
+              stage: item.stage,
+              command: item.command,
+              status: 'UNKNOWN',
+              error: 'تعذر تحويل الأمر إلى صيغة RouterOS API — لم يُرسل أي أمر لهذا الإعداد.',
+              timestamp: DateTime.now().toIso8601String(),
+            ));
+            await binClient?.close();
+            return ProvisionApplyResult(
+              success: false,
+              deviceId: host,
+              deviceName: host,
+              backupFilename: backupFilename,
+              executedStages: executedStages,
+              failedStage: item.stage,
+              failureReason: 'تعذر إرسال الأمر [${item.command}] لتعذر تحويله إلى صيغة الراوتر.',
+              recoveryInstructions: 'تم أخذ نسخة احتياطية باسم [$backupFilename].',
+              verification: const ProvisionVerificationResultModel(
+                internetReachable: false,
+                wanConfigured: false,
+                defaultRouteActive: false,
+                hotspotOperational: false,
+                securityPoliciesVerified: false,
+                pingPacketsReceived: 0,
+                overallStatus: 'VERIFICATION_FAILED',
+                diagnosticsMessage: 'توقفت العملية قبل إتمام البرمجة — لم يُرسل الأمر كامل الإعدادات.',
+              ),
+            );
+          }
 
           bool success = false;
           String? lastErrorMsg;
@@ -1950,119 +2012,142 @@ class MikrotikDiscoveryService {
               executedStages.add(ExecutedStageLogModel(
                 stage: item.stage,
                 command: item.command,
-                status: 'SUCCESS',
+                // RouterOS accepted the command; the independent verification
+                // pass (STAGE 3) is what turns this into VERIFIED.
+                status: 'COMMAND_ACCEPTED',
                 timestamp: DateTime.now().toIso8601String(),
               ));
               break;
             } catch (e) {
               final errMsg = e.toString().replaceFirst('Exception: ', '');
 
-              // 1. Safe reconciliation if resource already exists (including "pool with such name exists")
+              // 1. "already exists" is NEVER an automatic success: read the
+              //    live object and compare it with the signed plan. Match =>
+              //    SKIPPED_VERIFIED, mismatch => safe supported update (re-read
+              //    to confirm) or a hard failure. No blind acceptance.
               if (errMsg.contains('already exists') ||
                   errMsg.contains('already have') ||
                   errMsg.contains('already has') ||
                   errMsg.contains('with such name exists') ||
                   errMsg.contains('failure: already')) {
-                if (item.stage == 'DHCP_POOL' && item.command.contains('/ip/pool/add')) {
-                  final nameMatch = RegExp(r'=name=([^\s]+)').firstMatch(item.command);
-                  final rangeMatch = RegExp(r'=ranges=([^\s]+)').firstMatch(item.command);
-                  final targetPoolName = nameMatch?.group(1) ?? 'hs-pool-sudafi';
-                  final desiredRange = (rangeMatch?.group(1) ?? '').trim();
+                final exp = expectationForCommand(item.command);
+                final collection = collectionForCommand(item.command);
+                if (exp == null) {
+                  lastErrorMsg =
+                      'أبلغ الراوتر بأن العنصر موجود مسبقاً لكن تعذر تحديد الإعداد المقابل للتحقق منه ($collection). الخطأ الأصلي: $errMsg';
+                  break;
+                }
+                try {
+                  final client = binClient!;
+                  final outcome = await reconcileExistingObject(
+                    collection: collection,
+                    exp: exp,
+                    readRows: (c) => client.sendCommand(['$c/print']),
+                    applySet: (c, id, attrs) =>
+                        client.sendCommand(buildSetCommandWords(c, id, attrs)),
+                    countActiveClients: () async {
+                      final leases = await client
+                          .sendCommand(['/ip/dhcp-server/lease/print']);
+                      final hsActive =
+                          await client.sendCommand(['/ip/hotspot/active/print']);
+                      return leases.length + hsActive.length;
+                    },
+                  );
 
-                  final pools = await binClient!.sendCommand(['/ip/pool/print']);
-                  final existingPool = pools.cast<Map<String, String>?>().firstWhere(
-                        (p) => p?['name'] == targetPoolName,
-                        orElse: () => null,
-                      );
-
-                  if (existingPool == null) {
-                    lastErrorMsg =
-                        'النطاق ($targetPoolName) موجود مسبقاً وتعذر قراءته للتحقق من خصائصه. الخطأ الأصلي: $errMsg';
-                    break;
-                  }
-
-                  final currentRange = (existingPool['ranges'] ?? '').trim();
-                  if (desiredRange.isEmpty || currentRange == desiredRange) {
+                  if (outcome.kind == ReconcileOutcome.matched) {
                     success = true;
                     executedStages.add(ExecutedStageLogModel(
                       stage: item.stage,
                       command: item.command,
-                      status: 'SUCCESS',
-                      error: 'تم استخدام النطاق الموجود مسبقاً ($targetPoolName: $currentRange) لتطابقه مع المطلوب.',
+                      status: 'SKIPPED_VERIFIED',
+                      error: outcome.message,
                       timestamp: DateTime.now().toIso8601String(),
                     ));
                     break;
                   }
-
-                  // Check active DHCP leases & Hotspot sessions before modifying pool
-                  int activeCount = 0;
-                  try {
-                    final leases = await binClient.sendCommand(['/ip/dhcp-server/lease/print']);
-                    final hsActive = await binClient.sendCommand(['/ip/hotspot/active/print']);
-                    activeCount = leases.length + hsActive.length;
-                  } catch (_) {}
-
-                  if (activeCount > 0) {
-                    lastErrorMsg =
-                        'تعارض في IP Pool ($targetPoolName): النطاق الحالي ($currentRange) يختلف عن المطلوب ($desiredRange) ويوجد $activeCount مستخدم/تأجير نشط. تم إيقاف التعديل لحماية المشتركين.';
+                  if (outcome.kind == ReconcileOutcome.updated) {
+                    success = true;
+                    executedStages.add(ExecutedStageLogModel(
+                      stage: item.stage,
+                      command:
+                          buildSetCommand(collection, outcome.id ?? '', outcome.changed),
+                      status: 'VERIFIED',
+                      error: outcome.message,
+                      timestamp: DateTime.now().toIso8601String(),
+                    ));
                     break;
                   }
+                  // notFound / blocked / error are all hard failures.
+                  lastErrorMsg =
+                      '${outcome.message} الخطأ الأصلي: $errMsg';
+                  break;
+                } catch (e) {
+                  lastErrorMsg =
+                      'تعذر التحقق من العنصر الموجود مسبقاً في $collection: ${e.toString().replaceFirst('Exception: ', '')}. الخطأ الأصلي: $errMsg';
+                  break;
+                }
+              }
 
-                  final poolId = existingPool['.id'] ?? targetPoolName;
-                  await binClient.sendCommand([
-                    '/ip/pool/set',
-                    '=.id=$poolId',
-                    '=ranges=$desiredRange',
-                    '=comment=SudaFi Hotspot Pool',
-                  ]);
-                  // Re-read to verify update
-                  final recheckPools = await binClient.sendCommand(['/ip/pool/print']);
-                  final updatedPool = recheckPools.cast<Map<String, String>?>().firstWhere(
-                        (p) => p?['name'] == targetPoolName,
-                        orElse: () => null,
-                      );
-                  if (updatedPool == null || (updatedPool['ranges'] ?? '').trim() != desiredRange) {
-                    lastErrorMsg =
-                        'فشل التحقق بعد تحديث نطاق ($targetPoolName): القيمة الحالية (${updatedPool?['ranges'] ?? '-'}) لا تطابق ($desiredRange).';
-                    break;
-                  }
-
+              // 1b. NTP servers (ROS7): "duplicate address" is accepted ONLY after the
+              //     live /system/ntp/client/servers table proves the exact address exists.
+              //     notFound / readFailed stay hard failures (no false success claims).
+              if (isNtpServersAddCommand(item.command) && isDuplicateAddressError(errMsg)) {
+                final ntpAddress = extractAddressAttribute(item.command) ?? '';
+                final ntpVerdict = await verifyNtpServerOnRouter(() async {
+                  final rows =
+                      await binClient!.sendCommand(['/system/ntp/client/servers/print']);
+                  return rows.map((r) => Map<String, dynamic>.from(r)).toList();
+                }, ntpAddress);
+                if (ntpVerdict == NtpDuplicateVerification.verifiedExisting) {
                   success = true;
                   executedStages.add(ExecutedStageLogModel(
                     stage: item.stage,
-                    command: '/ip/pool/set =.id=$poolId =ranges=$desiredRange',
-                    status: 'SUCCESS',
-                    error: 'تم تحديث النطاق الموجود ($targetPoolName) من ($currentRange) إلى ($desiredRange) والتحقق منه.',
+                    command: item.command,
+                    status: 'SKIPPED_VERIFIED',
+                    error: 'الخادم ($ntpAddress) موجود فعلياً على الراوتر — تم التحقق من الجدول بدل تكرار الإضافة.',
                     timestamp: DateTime.now().toIso8601String(),
                   ));
                   break;
                 }
-
-                success = true;
-                executedStages.add(ExecutedStageLogModel(
-                  stage: item.stage,
-                  command: item.command,
-                  status: 'SUCCESS',
-                  timestamp: DateTime.now().toIso8601String(),
-                ));
+                lastErrorMsg =
+                    ntpDuplicateFailureMessage(ntpVerdict, ntpAddress, errMsg);
                 break;
               }
 
-              // 2. Success on remove if item is already deleted or not found
+              // 2. Removal: the object must be ABSENT, and that is only accepted
+              //    after the router itself says so AND a live read confirms it.
               if (item.command.contains('/remove') &&
                   (errMsg.contains('no such item') ||
                       errMsg.contains('not found') ||
                       errMsg.contains('no item') ||
                       errMsg.contains('failure: no such') ||
                       (errMsg.contains('cannot remove') && errMsg.contains('not found')))) {
-                success = true;
-                executedStages.add(ExecutedStageLogModel(
-                  stage: item.stage,
-                  command: item.command,
-                  status: 'SUCCESS',
-                  timestamp: DateTime.now().toIso8601String(),
-                ));
-                break;
+                final collection = collectionForCommand(item.command);
+                try {
+                  final rows = await binClient!.sendCommand(['$collection/print']);
+                  final targetId = parseProvisionCommand(item.command).attrs['.id'];
+                  final stillThere = targetId == null || targetId.isEmpty
+                      ? false
+                      : rows.any((r) => r['.id'] == targetId || r['name'] == targetId);
+                  if (stillThere) {
+                    lastErrorMsg =
+                        'أفاد الراوتر بعدم وجود العنصر لكنه لا يزال ظاهراً عند القراءة الفعلية من $collection.';
+                    break;
+                  }
+                  success = true;
+                  executedStages.add(ExecutedStageLogModel(
+                    stage: item.stage,
+                    command: item.command,
+                    status: 'SKIPPED_VERIFIED',
+                    error: 'العنصر غير موجود فعلياً على الراوتر (الحالة المطلوبة بعد الإزالة) — تم التأكيد بالقراءة الفعلية.',
+                    timestamp: DateTime.now().toIso8601String(),
+                  ));
+                  break;
+                } catch (e) {
+                  lastErrorMsg =
+                      'تعذر التحقق من إزالة العنصر من $collection: ${e.toString().replaceFirst('Exception: ', '')}.';
+                  break;
+                }
               }
 
               lastErrorMsg = errMsg;
@@ -2124,81 +2209,82 @@ class MikrotikDiscoveryService {
           }
         }
 
-        // STAGE 3: Independent Live Verification via Binary API
+        // STAGE 3: Independent Live Verification via Binary API.
+        // Every assertion is derived from the signed plan and compared against
+        // a fresh read of the router. Nothing is assumed, nothing is defaulted.
         if (onProgress != null) onProgress('VERIFICATION', commands.length + 1, commands.length + 1);
-        bool wanConfigured = false;
-        bool defaultRouteActive = false;
-        bool hotspotOperational = false;
-        bool securityPoliciesVerified = false;
-        bool bridgeConfigured = false;
-        bool internetReachable = false;
-        bool poolAndDhcpVerified = false;
 
-        try {
-          final activeClient = binClient;
-          if (activeClient != null) {
-            final bridges = await activeClient.sendCommand(['/interface/bridge/print']);
-            final ips = await activeClient.sendCommand(['/ip/address/print']);
-            final pools = await activeClient.sendCommand(['/ip/pool/print']);
-            final dhcpServers = await activeClient.sendCommand(['/ip/dhcp-server/print']);
-            final dhcpNetworks = await activeClient.sendCommand(['/ip/dhcp-server/network/print']);
-            final hs = await activeClient.sendCommand(['/ip/hotspot/print']);
-            final hsProfiles = await activeClient.sendCommand(['/ip/hotspot/profile/print']);
-            final nats = await activeClient.sendCommand(['/ip/firewall/nat/print']);
-            final routes = await activeClient.sendCommand(['/ip/route/print']);
-            final dhcpClients = await activeClient.sendCommand(['/ip/dhcp-client/print']);
+        final expectations = extractPlanExpectations(commands);
+        final collections = collectionsForExpectations(expectations);
+        final liveRows = <String, List<Map<String, String>>>{};
+        final readErrors = <String, String>{};
 
-            bridgeConfigured = bridges.any((b) =>
-                (b['name'] ?? '').contains('hotspot') ||
-                (b['name'] ?? '').contains('bridge') ||
-                (b['comment'] ?? '').contains('SudaFi'));
+        final activeClient = binClient;
+        if (activeClient == null) {
+          return ProvisionApplyResult(
+            success: false,
+            deviceId: host,
+            deviceName: host,
+            backupFilename: backupFilename,
+            executedStages: executedStages,
+            failedStage: 'VERIFICATION',
+            failureReason: 'فقدان الاتصال بالراوتر بعد التنفيذ — تعذر التحقق من الحالة الفعلية.',
+            recoveryInstructions: 'تم أخذ نسخة احتياطية باسم [$backupFilename].',
+            verification: const ProvisionVerificationResultModel(
+              internetReachable: false,
+              wanConfigured: false,
+              defaultRouteActive: false,
+              hotspotOperational: false,
+              securityPoliciesVerified: false,
+              pingPacketsReceived: 0,
+              overallStatus: 'VERIFICATION_FAILED',
+              diagnosticsMessage: 'لم يتم التحقق: تعذر الاتصال بالراوتر بعد البرمجة.',
+            ),
+          );
+        }
 
-            final hasPool = pools.any((p) => (p['name'] ?? '') == 'hs-pool-sudafi' || pools.isNotEmpty);
-            final hasDhcpServer = dhcpServers.any((d) => d['disabled'] != 'true');
-            final hasDhcpNet = dhcpNetworks.isNotEmpty;
-            poolAndDhcpVerified = hasPool && hasDhcpServer && hasDhcpNet;
-
-            wanConfigured = ips.isNotEmpty || dhcpClients.any((d) => d['disabled'] != 'true');
-
-            defaultRouteActive = routes.any((r) =>
-                (r['dst-address'] == '0.0.0.0/0' || r['dst-address'] == '0.0.0.0') &&
-                r['disabled'] != 'true');
-
-            hotspotOperational = hs.any((h) => h['disabled'] != 'true') && hsProfiles.isNotEmpty;
-
-            securityPoliciesVerified = nats.any((n) =>
-                n['action'] == 'masquerade' && n['disabled'] != 'true');
-
-            internetReachable = defaultRouteActive && wanConfigured;
+        for (final collection in collections) {
+          try {
+            liveRows[collection] =
+                await activeClient.sendCommand(['$collection/print']);
+          } catch (e) {
+            // A failed read is a hard UNKNOWN — it is never swallowed.
+            readErrors[collection] = e.toString().replaceFirst('Exception: ', '');
           }
-        } catch (_) {}
+        }
 
-        final bool is100PercentVerified =
-            bridgeConfigured && poolAndDhcpVerified && hotspotOperational && securityPoliciesVerified;
-        final String overallStatus = is100PercentVerified
-            ? 'VERIFIED_READY'
-            : (hotspotOperational ? 'DEGRADED' : 'VERIFICATION_FAILED');
+        final ping = await _performLocalPing(activeClient, expectations);
+
+        final outcome = evaluatePlanVerification(
+          commands: commands,
+          liveRows: liveRows,
+          readErrors: readErrors,
+          ping: ping,
+        );
+        final verification = outcome.toVerificationModel();
+
+        if (outcome.canDeclareFullSuccess) {
+          return ProvisionApplyResult(
+            success: true,
+            deviceId: host,
+            deviceName: host,
+            backupFilename: backupFilename,
+            executedStages: executedStages,
+            verification: verification,
+          );
+        }
 
         return ProvisionApplyResult(
-          success: is100PercentVerified,
+          success: false,
           deviceId: host,
           deviceName: host,
           backupFilename: backupFilename,
           executedStages: executedStages,
-          verification: ProvisionVerificationResultModel(
-            internetReachable: internetReachable,
-            wanConfigured: wanConfigured,
-            defaultRouteActive: defaultRouteActive,
-            hotspotOperational: hotspotOperational,
-            securityPoliciesVerified: securityPoliciesVerified,
-            pingPacketsReceived: internetReachable ? 1 : 0,
-            overallStatus: overallStatus,
-            diagnosticsMessage: is100PercentVerified
-                ? 'تم تطبيق وبرمجة الراوتر بنجاح والتحقق الميداني 100% من الجسر وخادم الهوتسبوت وقواعد NAT.'
-                : (hotspotOperational
-                    ? 'تم إنشاء خادم الهوتسبوت لكن بعض قواعد الجسر أو جدار الحماية لم يتم تأكيدها 100%.'
-                    : 'فشل التحقق الميداني المستقل: لم تنعكس الإعدادات الجديدة على الراوتر.'),
-          ),
+          failedStage: 'VERIFICATION',
+          failureReason: outcome.diagnosticsMessage,
+          recoveryInstructions:
+              'تم أخذ نسخة احتياطية باسم [$backupFilename]. راجع قائمة الإعدادات غير المتحقق منها قبل إعادة المحاولة.',
+          verification: verification,
         );
       } finally {
         await binClient?.close();
@@ -2330,6 +2416,64 @@ class MikrotikDiscoveryService {
       );
     }
 
+    // Shared REST readers/writers so the REST path applies exactly the same
+    // verification & reconciliation rules as the Binary path.
+    Future<List<Map<String, String>>> readRestRows(String collection) async {
+      final res = await sendRest('GET', collection);
+      final code = res['statusCode'];
+      if (code is! int || code < 200 || code >= 300) {
+        throw Exception('HTTP $code ${res['raw'] ?? ''}');
+      }
+      return normalizeList(res['body']).map(restRowToStrings).toList();
+    }
+
+    Future<void> applyRestSet(
+        String collection, String id, Map<String, String> attrs) async {
+      final body = <String, dynamic>{...attrs, 'numbers': id};
+      final res = await sendRest('POST', '$collection/set', body: body);
+      final code = res['statusCode'];
+      if (code is! int || code < 200 || code >= 300) {
+        throw Exception('HTTP $code ${res['raw'] ?? ''}');
+      }
+    }
+
+    Future<int> countActiveRestClients() async {
+      var n = 0;
+      n += (await readRestRows('/ip/dhcp-server/lease')).length;
+      n += (await readRestRows('/ip/hotspot/active')).length;
+      return n;
+    }
+
+    ProvisionApplyResult abortRest(String stage, String command, String reason) {
+      executedStages.add(ExecutedStageLogModel(
+        stage: stage,
+        command: command,
+        status: 'FAILED',
+        error: reason,
+        timestamp: DateTime.now().toIso8601String(),
+      ));
+      return ProvisionApplyResult(
+        success: false,
+        deviceId: host,
+        deviceName: host,
+        backupFilename: backupFilename,
+        executedStages: executedStages,
+        failedStage: stage,
+        failureReason: reason,
+        recoveryInstructions: 'تم أخذ نسخة احتياطية باسم [$backupFilename].',
+        verification: const ProvisionVerificationResultModel(
+          internetReachable: false,
+          wanConfigured: false,
+          defaultRouteActive: false,
+          hotspotOperational: false,
+          securityPoliciesVerified: false,
+          pingPacketsReceived: 0,
+          overallStatus: 'PARTIALLY_VERIFIED',
+          diagnosticsMessage: 'توقف الإعداد عند مرحلة غير مكتملة.',
+        ),
+      );
+    }
+
     // STAGE 2: REST Commands
     for (int i = 0; i < commands.length; i++) {
       final item = commands[i];
@@ -2355,34 +2499,144 @@ class MikrotikDiscoveryService {
         final rawStr = cmdRes['raw']?.toString() ?? '';
 
         if (statusCode >= 200 && statusCode < 300) {
+          // HTTP 2xx only proves the command was accepted — STAGE 3 proves it
+          // was actually applied.
           executedStages.add(ExecutedStageLogModel(
             stage: item.stage,
             command: item.command,
-            status: 'SUCCESS',
+            status: 'COMMAND_ACCEPTED',
             timestamp: DateTime.now().toIso8601String(),
           ));
         } else if (rawStr.contains('already exists') ||
             rawStr.contains('already have') ||
             rawStr.contains('already has') ||
             rawStr.contains('failure: already')) {
-          executedStages.add(ExecutedStageLogModel(
-            stage: item.stage,
-            command: item.command,
-            status: 'SUCCESS',
-            timestamp: DateTime.now().toIso8601String(),
-          ));
+          // NEVER an automatic success: read, compare, update & re-read.
+          final exp = expectationForCommand(item.command);
+          final collection = collectionForCommand(item.command);
+          if (exp == null) {
+            return abortRest(
+              item.stage,
+              item.command,
+              'أبلغ الراوتر أن العنصر موجود مسبقاً لكن تعذر تحديد الإعداد المقابل للتحقق منه ($collection). الخطأ الأصلي: $rawStr',
+            );
+          }
+          final outcome = await reconcileExistingObject(
+            collection: collection,
+            exp: exp,
+            readRows: readRestRows,
+            applySet: applyRestSet,
+            countActiveClients: countActiveRestClients,
+          );
+          if (outcome.kind == ReconcileOutcome.matched) {
+            executedStages.add(ExecutedStageLogModel(
+              stage: item.stage,
+              command: item.command,
+              status: 'SKIPPED_VERIFIED',
+              error: outcome.message,
+              timestamp: DateTime.now().toIso8601String(),
+            ));
+          } else if (outcome.kind == ReconcileOutcome.updated) {
+            executedStages.add(ExecutedStageLogModel(
+              stage: item.stage,
+              command: buildSetCommand(
+                  collection, outcome.id ?? '', outcome.changed),
+              status: 'VERIFIED',
+              error: outcome.message,
+              timestamp: DateTime.now().toIso8601String(),
+            ));
+          } else {
+            return abortRest(item.stage, item.command,
+                '${outcome.message} الخطأ الأصلي: $rawStr');
+          }
         } else if (item.command.contains('/remove') &&
             (statusCode == 404 ||
                 rawStr.contains('no such item') ||
                 rawStr.contains('not found') ||
                 rawStr.contains('no item') ||
                 rawStr.contains('failure: no such'))) {
-          executedStages.add(ExecutedStageLogModel(
-            stage: item.stage,
-            command: item.command,
-            status: 'SUCCESS',
-            timestamp: DateTime.now().toIso8601String(),
-          ));
+          // Absence must be confirmed by a live read, not inferred.
+          final collection = collectionForCommand(item.command);
+          try {
+            final rows = await readRestRows(collection);
+            final targetId =
+                parseProvisionCommand(item.command).attrs['.id'];
+            final stillThere = targetId == null || targetId.isEmpty
+                ? false
+                : rows.any((r) => r['.id'] == targetId || r['name'] == targetId);
+            if (stillThere) {
+              return abortRest(
+                item.stage,
+                item.command,
+                'أفاد الراوتر بعدم وجود العنصر لكنه لا يزال ظاهراً عند القراءة الفعلية من $collection.',
+              );
+            }
+            executedStages.add(ExecutedStageLogModel(
+              stage: item.stage,
+              command: item.command,
+              status: 'SKIPPED_VERIFIED',
+              error:
+                  'العنصر غير موجود فعلياً على الراوتر (الحالة المطلوبة بعد الإزالة) — تم التأكيد بالقراءة الفعلية.',
+              timestamp: DateTime.now().toIso8601String(),
+            ));
+          } catch (e) {
+            return abortRest(
+              item.stage,
+              item.command,
+              'تعذر التحقق من إزالة العنصر من $collection: ${e.toString().replaceFirst('Exception: ', '')}.',
+            );
+          }
+        } else if (isNtpServersAddCommand(item.command) && isDuplicateAddressError(rawStr)) {
+          // NTP servers (ROS7): "duplicate address" is accepted ONLY after the live
+          // /system/ntp/client/servers table proves the exact address exists.
+          final ntpAddress = extractAddressAttribute(item.command) ?? '';
+          final ntpVerdict = await verifyNtpServerOnRouter(() async {
+            final verifyRes = await sendRest('GET', '/system/ntp/client/servers');
+            final code = verifyRes['statusCode'];
+            if (code is! int || code < 200 || code >= 300) {
+              throw Exception('HTTP $code');
+            }
+            return normalizeList(verifyRes['body']);
+          }, ntpAddress);
+
+          if (ntpVerdict == NtpDuplicateVerification.verifiedExisting) {
+            executedStages.add(ExecutedStageLogModel(
+              stage: item.stage,
+              command: item.command,
+              status: 'SKIPPED_VERIFIED',
+              error: 'الخادم ($ntpAddress) موجود فعلياً على الراوتر — تم التحقق من الجدول بدل تكرار الإضافة.',
+              timestamp: DateTime.now().toIso8601String(),
+            ));
+          } else {
+            final ntpMsg = ntpDuplicateFailureMessage(ntpVerdict, ntpAddress, rawStr);
+            executedStages.add(ExecutedStageLogModel(
+              stage: item.stage,
+              command: item.command,
+              status: 'FAILED',
+              error: ntpMsg,
+              timestamp: DateTime.now().toIso8601String(),
+            ));
+            return ProvisionApplyResult(
+              success: false,
+              deviceId: host,
+              deviceName: host,
+              backupFilename: backupFilename,
+              executedStages: executedStages,
+              failedStage: item.stage,
+              failureReason: 'تعذر تطبيق الأمر [${item.command}]: $ntpMsg',
+              recoveryInstructions: 'تم أخذ نسخة احتياطية باسم [$backupFilename].',
+              verification: const ProvisionVerificationResultModel(
+                internetReachable: false,
+                wanConfigured: false,
+                defaultRouteActive: false,
+                hotspotOperational: false,
+                securityPoliciesVerified: false,
+                pingPacketsReceived: 0,
+                overallStatus: 'PARTIALLY_VERIFIED',
+                diagnosticsMessage: 'توقف الإعداد عند مرحلة غير مكتملة.',
+              ),
+            );
+          }
         } else {
           executedStages.add(ExecutedStageLogModel(
             stage: item.stage,
@@ -2444,83 +2698,111 @@ class MikrotikDiscoveryService {
       }
     }
 
-    // STAGE 3: REST Verification
+    // STAGE 3: REST Verification — identical rules to the Binary path:
+    // read the live state, compare it with the signed plan, and never claim a
+    // success that was not proven.
     if (onProgress != null) onProgress('VERIFICATION', commands.length + 1, commands.length + 1);
-    bool wanConfigured = false;
-    bool defaultRouteActive = false;
-    bool hotspotOperational = false;
-    bool securityPoliciesVerified = false;
-    bool internetReachable = false;
-    bool bridgeConfigured = false;
 
-    try {
-      final resBridges = await sendRest('GET', '/interface/bridge');
-      final resIps = await sendRest('GET', '/ip/address');
-      final resDhcp = await sendRest('GET', '/ip/dhcp-client');
-      final resRoutes = await sendRest('GET', '/ip/route');
-      final resHs = await sendRest('GET', '/ip/hotspot');
-      final resNat = await sendRest('GET', '/ip/firewall/nat');
+    final expectations = extractPlanExpectations(commands);
+    final collections = collectionsForExpectations(expectations);
+    final liveRows = <String, List<Map<String, String>>>{};
+    final readErrors = <String, String>{};
 
-      List<dynamic> asList(dynamic body) =>
-          body is List ? body : (body is Map ? [body] : const []);
+    for (final collection in collections) {
+      try {
+        liveRows[collection] = await readRestRows(collection);
+      } catch (e) {
+        // A failed read is a hard UNKNOWN — it is never swallowed.
+        readErrors[collection] = e.toString().replaceFirst('Exception: ', '');
+      }
+    }
 
-      final bridges = asList(resBridges['body']);
-      final ips = asList(resIps['body']);
-      final dhcps = asList(resDhcp['body']);
-      final routes = asList(resRoutes['body']);
-      final hotspots = asList(resHs['body']);
-      final nats = asList(resNat['body']);
-
-      bridgeConfigured = bridges.any((b) =>
-          b is Map &&
-          ((b['name'] ?? '').toString().contains('hotspot') ||
-              (b['comment'] ?? '').toString().contains('SudaFi')));
-
-      wanConfigured = ips.isNotEmpty ||
-          dhcps.any((d) => d is Map && d['disabled'] != 'true' && d['disabled'] != true);
-
-      defaultRouteActive = routes.any(
-        (r) =>
-            r is Map &&
-            (r['dst-address'] == '0.0.0.0/0' || r['dst-address'] == '0.0.0.0') &&
-            r['disabled'] != 'true' &&
-            r['disabled'] != true,
+    // The REST API exposes no /ping endpoint, so reachability is UNKNOWN
+    // unless a real ping can actually be executed.
+    late final ProvisionPingOutcome ping;
+    final pingTarget = derivePingTarget(expectations);
+    if (pingTarget == null) {
+      ping = ProvisionPingOutcome.unknown(
+        'لا يحتوي الخطة على هدف IPv4 صالح (بوابة مسار افتراضي أو عنوان WAN) لفحص الاتصال.',
       );
-      hotspotOperational = hotspots.any(
-        (h) => h is Map && h['disabled'] != 'true' && h['disabled'] != true,
-      );
-      securityPoliciesVerified = nats.any(
-        (n) => n is Map && n['action'] == 'masquerade' && n['disabled'] != 'true' && n['disabled'] != true,
-      );
-      internetReachable = defaultRouteActive && wanConfigured;
-    } catch (_) {}
+    } else {
+      try {
+        final res = await sendRest('GET', '/ping');
+        final code = res['statusCode'];
+        if (code is! int || code < 200 || code >= 300) {
+          ping = ProvisionPingOutcome.unknown(
+            'الراوتر لا يتيح فحص Ping عبر REST (HTTP $code) — لم يتم التحقق من الاتصال الخارجي.',
+          );
+        } else {
+          ping = interpretPingRows(
+              normalizeList(res['body']).map(restRowToStrings).toList());
+        }
+      } catch (e) {
+        ping = ProvisionPingOutcome.unknown(
+          'تعذر تنفيذ فحص Ping إلى $pingTarget عبر REST: ${e.toString().replaceFirst('Exception: ', '')}',
+        );
+      }
+    }
 
-    final bool is100PercentVerified = bridgeConfigured && hotspotOperational && securityPoliciesVerified;
-    final overallStatus = is100PercentVerified
-        ? 'VERIFIED_READY'
-        : (hotspotOperational ? 'DEGRADED' : 'VERIFICATION_FAILED');
+    final outcome = evaluatePlanVerification(
+      commands: commands,
+      liveRows: liveRows,
+      readErrors: readErrors,
+      ping: ping,
+    );
+    final verification = outcome.toVerificationModel();
+
+    if (outcome.canDeclareFullSuccess) {
+      return ProvisionApplyResult(
+        success: true,
+        deviceId: host,
+        deviceName: host,
+        backupFilename: backupFilename,
+        executedStages: executedStages,
+        verification: verification,
+      );
+    }
 
     return ProvisionApplyResult(
-      success: is100PercentVerified,
+      success: false,
       deviceId: host,
       deviceName: host,
       backupFilename: backupFilename,
       executedStages: executedStages,
-      verification: ProvisionVerificationResultModel(
-        internetReachable: internetReachable,
-        wanConfigured: wanConfigured,
-        defaultRouteActive: defaultRouteActive,
-        hotspotOperational: hotspotOperational,
-        securityPoliciesVerified: securityPoliciesVerified,
-        pingPacketsReceived: internetReachable ? 1 : 0,
-        overallStatus: overallStatus,
-        diagnosticsMessage: is100PercentVerified
-            ? 'تم تطبيق وبرمجة الراوتر بنجاح والتحقق الفعلي 100% من الجسر وخادم الهوتسبوت وقواعد NAT.'
-            : (hotspotOperational
-                ? 'تم إنشاء خادم الهوتسبوت لكن بعض قواعد الجسر أو جدار الحماية لم يتم تأكيدها 100%.'
-                : 'فشل التحقق المستقل على الراوتر: تعذر إثبات جاهزية الهوتسبوت أو واجهة WAN.'),
-      ),
+      failedStage: 'VERIFICATION',
+      failureReason: outcome.diagnosticsMessage,
+      recoveryInstructions:
+          'تم أخذ نسخة احتياطية باسم [$backupFilename]. راجع قائمة الإعدادات غير المتحقق منها قبل إعادة المحاولة.',
+      verification: verification,
     );
+  }
+
+  /// Real `/ping` executed on the router itself. Returns UNKNOWN (never a
+  /// success) when no IPv4 target can be derived from the plan or when the
+  /// ping command could not be executed.
+  Future<ProvisionPingOutcome> _performLocalPing(
+    _LocalMikrotikBinaryApiClient client,
+    List<PlanExpectation> expectations,
+  ) async {
+    final target = derivePingTarget(expectations);
+
+    if (target == null) {
+      return ProvisionPingOutcome.unknown(
+        'لا يحتوي الخطة على هدف IPv4 صالح (بوابة مسار افتراضي أو عنوان WAN) لفحص الاتصال.',
+      );
+    }
+
+    try {
+      final rows = await client.sendCommand(
+        ['/ping', '=address=$target', '=count=3', '=timeout=2s'],
+        timeout: const Duration(seconds: 25),
+      );
+      return interpretPingRows(rows);
+    } catch (e) {
+      return ProvisionPingOutcome.unknown(
+        'تعذر تنفيذ فحص Ping إلى $target: ${e.toString().replaceFirst('Exception: ', '')}',
+      );
+    }
   }
 
   bool _isPrivateIpv4(String ip) {
@@ -2834,6 +3116,7 @@ class MikrotikDiscoveryService {
     String? applyToProfile,
     int apiPort = 8728,
     bool useSsl = false,
+    bool overwriteConfirmed = false,
   }) async {
     final client = _LocalMikrotikBinaryApiClient(
       host: host,
@@ -2850,6 +3133,132 @@ class MikrotikDiscoveryService {
           ? 'flash/$directoryName'
           : directoryName;
       final stagingDir = '$targetDir-staging';
+
+      // P1: service-level overwrite protection (mirrors API & Agent). Existing
+      // staging files are detected from the router's own file listing; the
+      // caller must pass an explicit user confirmation, and dismissing the
+      // confirmation dialog is never treated as consent.
+      final existingInStaging = fileList.where((f) {
+        final n = f['name'] ?? '';
+        return n.startsWith('$stagingDir/');
+      }).length;
+      if (existingInStaging > 0 && !overwriteConfirmed) {
+        throw PortalPublishException(
+          code: 'OVERWRITE_CONFIRMATION_REQUIRED',
+          message:
+              'المجلد المرحلي ($stagingDir) يحتوي بالفعل على $existingInStaging ملفات سابقة. يلزم تأكيد الاستبدال للمتابعة بأمان.',
+          directory: stagingDir,
+          existingFilesCount: existingInStaging,
+        );
+      }
+
+      // 1. Unified target-profile resolution (mirrors API & Agent paths):
+      //    requested -> active-server -> canonical('Mikrotik' | 'default' | first)
+      //    -> none (hard failure: publishing without activation = false success).
+      //    Exactly ONE profile is targeted — the same single-profile policy as
+      //    API and Agent; Flutter never updates several profiles while the
+      //    other paths update one. Resolution and the override gate run BEFORE
+      //    any upload so a rejected publish never writes a single file.
+      final servers = await client.sendCommand(['/ip/hotspot/print']);
+      final profs = await client.sendCommand(['/ip/hotspot/profile/print']);
+
+      final String? requestedProfileName =
+          (applyToProfile != null && applyToProfile.trim().isNotEmpty) ? applyToProfile.trim() : null;
+      String? requestedProfileNote;
+      String profileResolution = 'none';
+      Map<String, String>? targetProfile;
+
+      if (requestedProfileName != null) {
+        final match = profs.where((p) => p['name'] == requestedProfileName).firstOrNull;
+        if (match != null) {
+          targetProfile = match;
+          profileResolution = 'requested';
+        } else {
+          requestedProfileNote =
+              'تنبيه: البروفايل المطلوب ($requestedProfileName) غير موجود على الراوتر؛ تم استخدام بروفايل مكتشف بدلاً منه بشكل صريح.';
+        }
+      }
+
+      // No explicit (matching) target: discover the profile bound to a running
+      // hotspot server.
+      if (targetProfile == null) {
+        for (final srv in servers) {
+          final pName = srv['profile'];
+          if (pName == null || pName.isEmpty) continue;
+          final match = profs.where((p) => p['name'] == pName).firstOrNull;
+          if (match != null) {
+            targetProfile = match;
+            profileResolution = 'active-server';
+            break;
+          }
+        }
+      }
+
+      // Deterministic canonical fallback (only when nothing above matched)
+      if (targetProfile == null) {
+        final canonical = profs.where((p) => p['name'] == 'Mikrotik').firstOrNull ??
+            profs.where((p) => p['name'] == 'default').firstOrNull ??
+            profs.firstOrNull;
+        if (canonical != null && canonical['name'] != null) {
+          targetProfile = canonical;
+          profileResolution = 'canonical';
+        }
+      }
+
+      if (targetProfile == null || targetProfile['.id'] == null || targetProfile['name'] == null) {
+        throw PortalPublishException(
+          code: 'NO_HOTSPOT_PROFILE',
+          message:
+              'فشل في مرحلة تحديد البروفايل: لم يتم العثور على أي Hotspot Profile على الراوتر — لم يتم تغيير html-directory ولن يُعلَّم النشر كناجح.',
+        );
+      }
+
+      final targetProfileId = targetProfile['.id']!;
+      final targetProfileName = targetProfile['name']!;
+      final originalHtmlDirectory = targetProfile['html-directory'] ?? 'hotspot';
+      final originalHtmlDirectoryOverride = (targetProfile['html-directory-override'] ?? '').trim();
+
+      // html-directory-override gate (P0): RouterOS serves the login pages from
+      // html-directory-override when it is set AND its directory exists —
+      // changing html-directory alone would then be a false success. The
+      // override is a user setting: it is never cleared or changed silently,
+      // so an active override is a hard rejection with an explicit message.
+      // The file listing is read directly from the router before any write; if
+      // it is unavailable this method has already failed, so absence can be
+      // proven before proceeding.
+      if (originalHtmlDirectoryOverride.isNotEmpty) {
+        final overrideDir = originalHtmlDirectoryOverride;
+        final overrideExists = fileList.any((f) {
+          final n = f['name'] ?? '';
+          return n == overrideDir || n.startsWith('$overrideDir/');
+        });
+        if (overrideExists) {
+          throw PortalPublishException(
+            code: 'HTML_DIRECTORY_OVERRIDE_ACTIVE',
+            message:
+                'لا يمكن النشر بأمان: البروفايل ($targetProfileName) يستخدم html-directory-override=($overrideDir) وهو مجلد موجود، لذا Hotspot يخدم صفحات الدخول منه ولا يكفي تغيير html-directory. لم يتم تغيير أي إعدادات وتجاوز الدليل (override) بقي كما هو. أزل أو افرغ html-directory-override يدوياً من الراوتر ثم أعد النشر.',
+            profileName: targetProfileName,
+            htmlDirectoryOverride: overrideDir,
+          );
+        }
+      }
+
+      // Stage [validation]: central size budget in UTF-8 BYTES (never chars).
+      // Reject text files above the protective RouterOS content ceiling BEFORE
+      // upload so they can never be silently truncated. No auto-trimming.
+      for (final rawFile in files) {
+        if (rawFile is! Map) continue;
+        final file = Map<String, dynamic>.from(rawFile);
+        final encoding = file['encoding']?.toString();
+        if (encoding == 'base64') continue;
+        final contentStr = file['content']?.toString() ?? '';
+        final actualBytes = utf8.encode(contentStr).length;
+        if (actualBytes > portalTextFileBudgetBytes) {
+          throw Exception(
+            'فشل في مرحلة فحص الحجم قبل الرفع: الملف "${file['name']}" ($actualBytes بايت UTF-8) يتجاوز الميزانية الآمنة ($portalTextFileBudgetBytes بايت). تم إيقاف العملية لمنع الاقتطاع الصامت — يرجى تقليل محتوى الملف ثم إعادة المحاولة.',
+          );
+        }
+      }
 
       final filesWritten = <String>[];
       final expectedSizes = <String, int>{};
@@ -2916,90 +3325,171 @@ class MikrotikDiscoveryService {
         filesWritten.add(fName);
       }
 
-      // Post-upload verification: verify all files exist in stagingDir with non-truncated size
+      // Post-upload verification — fail-closed (P1): the file MUST exist at
+      // its FULL path inside the staging directory (a root file with the same
+      // basename never satisfies the check), RouterOS MUST return a `size`
+      // attribute (missing size = failed verification, not a pass), and the
+      // reported size MUST equal the exact byte length that was sent. No
+      // content fingerprint is claimed: this RouterOS interface does not
+      // expose one.
       final postFileList = await client.sendCommand(['/file/print']);
+      final postHasSize = <String, bool>{};
       final postSizes = <String, int>{};
       for (final f in postFileList) {
         final name = f['name'] ?? '';
-        final size = int.tryParse(f['size'] ?? '0') ?? 0;
-        if (name.isNotEmpty) postSizes[name] = size;
+        if (name.isEmpty) continue;
+        postHasSize[name] = f.containsKey('size');
+        postSizes[name] = int.tryParse(f['size'] ?? '') ?? 0;
       }
 
       final filesVerified = <String>[];
+      int? loginHtmlVerifiedBytes;
       for (final fName in filesWritten) {
         final fullPath = '$stagingDir/$fName';
-        final actualSize = postSizes[fullPath] ?? postSizes[fName];
-        final expectedLen = expectedSizes[fName] ?? 0;
-        if (actualSize == null || actualSize <= 0 || (expectedLen > 0 && actualSize < expectedLen)) {
-          throw Exception(
-            'فشل التحقق من ملف ($fName) بعد الرفع: الحجم الفعلي ($actualSize) أقل من المتوقع ($expectedLen بايت). لم يتم تفعيل البروفايل.',
+        if (!postHasSize.containsKey(fullPath)) {
+          throw PortalPublishException(
+            code: 'PORTAL_FILE_NOT_FOUND_IN_TARGET_DIR',
+            message:
+                'فشل التحقق من ملف ($fName): لم يتم العثور عليه داخل المجلد المستهدف ($fullPath) بعد الرفع — لا يُقبل الوجود في مسار آخر. لم يتم تفعيل البروفايل ولن يُعلَّم النشر كناجح.',
           );
+        }
+        if (postHasSize[fullPath] != true) {
+          throw PortalPublishException(
+            code: 'PORTAL_FILE_SIZE_MISSING',
+            message:
+                'فشل التحقق من ملف ($fName): لم يرجع RouterOS حقل size للملف ($fullPath) — رُفض التحقق (fail-closed: الوجود وحده ليس دليلاً على سلامة المحتوى). لم يتم تفعيل البروفايل ولن يُعلَّم النشر كناجح.',
+          );
+        }
+        final actualSize = postSizes[fullPath]!;
+        final expectedLen = expectedSizes[fName] ?? 0;
+        if (actualSize != expectedLen) {
+          throw PortalPublishException(
+            code: 'PORTAL_FILE_SIZE_MISMATCH',
+            message:
+                'فشل التحقق من ملف ($fName) بعد الرفع: الحجم الفعلي ($actualSize) لا يطابق المتوقع ($expectedLen بايت). لم يتم تفعيل البروفايل ولن يُعلَّم النشر كناجح.',
+          );
+        }
+        if (fName.toLowerCase().endsWith('login.html')) {
+          loginHtmlVerifiedBytes = actualSize;
         }
         filesVerified.add(fName);
       }
 
-      // 1. Query active hotspot servers and profile definitions
-      final servers = await client.sendCommand(['/ip/hotspot/print']);
-      final profs = await client.sendCommand(['/ip/hotspot/profile/print']);
+      // 2. Atomic html-directory switch on the resolved profile with READ-BACK
+      //    verification and a VERIFIED rollback on failure (P0): after the
+      //    switch we re-read BOTH html-directory and html-directory-override
+      //    and confirm the directory Hotspot will actually serve from. On any
+      //    failure we restore the original value, READ IT BACK and compare —
+      //    a rollback is never "successful" merely because the set command was
+      //    sent, and a restore failure is never swallowed by an empty catch.
+      String? profileUpdated;
+      bool profileSwitchVerified = false;
+      String? profileUpdatedHtmlDirectory;
+      bool rollbackAttempted = false;
+      bool rollbackVerified = false;
+      String? rollbackReadBack;
+      String? rollbackError;
 
-      final Set<String> targetProfileNames = {};
-      if (applyToProfile != null && applyToProfile.trim().isNotEmpty) {
-        final match = profs.where((p) => p['name'] == applyToProfile.trim()).firstOrNull;
-        if (match != null) {
-          targetProfileNames.add(match['name']!);
+      try {
+        await client.sendCommand([
+          '/ip/hotspot/profile/set',
+          '=.id=$targetProfileId',
+          '=html-directory=$stagingDir',
+        ]);
+
+        // Read-after-write: re-read the profile and confirm both values.
+        final profsAfter = await client.sendCommand(['/ip/hotspot/profile/print']);
+        final rec = profsAfter.where((x) => x['.id'] == targetProfileId).firstOrNull;
+        final readBack = rec?['html-directory'];
+        final readBackOverride = (rec?['html-directory-override'] ?? '').trim();
+        // The directory Hotspot will ACTUALLY serve from: an existing
+        // html-directory-override always wins over html-directory.
+        final overrideActiveNow = readBackOverride.isNotEmpty &&
+            postFileList.any((f) {
+              final n = f['name'] ?? '';
+              return n == readBackOverride || n.startsWith('$readBackOverride/');
+            });
+        final servedDirectory = overrideActiveNow ? readBackOverride : readBack;
+        if (readBack != stagingDir || servedDirectory != stagingDir) {
+          throw Exception(
+            'read-back mismatch: html-directory="${readBack ?? 'غير متاح'}", html-directory-override="${readBackOverride.isEmpty ? 'فارغ' : readBackOverride}", المجلد الفعلي الذي سيقدمه Hotspot="${servedDirectory ?? 'غير متاح'}" بدلاً من "$stagingDir"',
+          );
         }
-      }
 
-      // If no explicit match, discover profiles bound to running hotspot servers
-      if (targetProfileNames.isEmpty) {
-        for (final srv in servers) {
-          final pName = srv['profile'];
-          if (pName != null && pName.isNotEmpty) {
-            targetProfileNames.add(pName);
+        profileUpdated = targetProfileName;
+        profileSwitchVerified = true;
+        profileUpdatedHtmlDirectory = readBack;
+      } catch (switchErr) {
+        rollbackAttempted = true;
+        try {
+          await client.sendCommand([
+            '/ip/hotspot/profile/set',
+            '=.id=$targetProfileId',
+            '=html-directory=$originalHtmlDirectory',
+          ]);
+          final rbRows = await client.sendCommand(['/ip/hotspot/profile/print']);
+          final rbRec = rbRows.where((x) => x['.id'] == targetProfileId).firstOrNull;
+          rollbackReadBack = rbRec?['html-directory'];
+          rollbackVerified = rollbackReadBack == originalHtmlDirectory;
+          if (!rollbackVerified) {
+            rollbackError =
+                'القراءة بعد الاستعادة "${rollbackReadBack ?? 'غير متاح'}" لا تطابق القيمة الأصلية "$originalHtmlDirectory"';
           }
+        } catch (restoreErr) {
+          rollbackVerified = false;
+          rollbackError = restoreErr.toString();
+        }
+        final rollbackMessage = rollbackVerified
+            ? 'تمت استعادة الإعداد الأصلي ($originalHtmlDirectory) والتحقق منها بالقراءة بعد الاستعادة.'
+            : 'تنبيه: تعذر إثبات استعادة الإعداد الأصلي ($originalHtmlDirectory) — ${rollbackError ?? 'لم تتطابق القراءة بعد الاستعادة'} — قد يبقى الراوتر على إعداد غير متوقع (rollbackVerified=false).';
+        throw PortalPublishException(
+          code: 'PROFILE_SWITCH_FAILED',
+          message:
+              'فشل في مرحلة تبديل أو التحقق للبروفايل ($targetProfileName): $switchErr. $rollbackMessage',
+          profileName: targetProfileName,
+          originalHtmlDirectory: originalHtmlDirectory,
+          rollbackAttempted: rollbackAttempted,
+          rollbackVerified: rollbackVerified,
+          rollbackReadBackHtmlDirectory: rollbackReadBack,
+        );
+      }
+
+      int? loginHtmlExpectedBytes;
+      for (final rawFile in files) {
+        if (rawFile is! Map) continue;
+        final file = Map<String, dynamic>.from(rawFile);
+        final fName = file['name']?.toString() ?? '';
+        if (fName.toLowerCase().endsWith('login.html')) {
+          final encoding = file['encoding']?.toString();
+          final contentStr = file['content']?.toString() ?? '';
+          loginHtmlExpectedBytes = encoding == 'base64'
+              ? base64Decode(contentStr).length
+              : utf8.encode(contentStr).length;
+          break;
         }
       }
-
-      // Always include 'Mikrotik' canonical reference profile if present on router
-      if (profs.any((p) => p['name'] == 'Mikrotik')) {
-        targetProfileNames.add('Mikrotik');
-      }
-
-      // Always include 'default' profile
-      if (profs.any((p) => p['name'] == 'default')) {
-        targetProfileNames.add('default');
-      }
-
-      final List<String> updatedProfiles = [];
-      for (final pName in targetProfileNames) {
-        final match = profs.where((p) => p['name'] == pName).firstOrNull;
-        if (match != null && match['.id'] != null) {
-          try {
-            await client.sendCommand([
-              '/ip/hotspot/profile/set',
-              '=.id=${match['.id']}',
-              '=html-directory=$stagingDir',
-            ]);
-            updatedProfiles.add(pName);
-          } catch (_) {
-            // Keep going for remaining profiles
-          }
-        }
-      }
-
-      final primaryProfile = updatedProfiles.firstWhere(
-        (name) => name != 'default',
-        orElse: () => updatedProfiles.firstOrNull ?? 'الافتراضي',
-      );
 
       return {
         'success': true,
         'stagingDirectory': stagingDir,
         'filesWritten': filesWritten,
-        'profileUpdated': primaryProfile,
-        'allProfilesUpdated': updatedProfiles,
+        'filesVerified': filesVerified,
+        'profileUpdated': profileUpdated,
+        'allProfilesUpdated': [profileUpdated],
+        'profileSwitchVerified': profileSwitchVerified,
+        'profileUpdatedHtmlDirectory': profileUpdatedHtmlDirectory,
+        'profileResolution': profileResolution,
+        if (requestedProfileNote != null) 'profileResolutionNote': requestedProfileNote,
+        if (loginHtmlExpectedBytes != null) 'loginHtmlExpectedBytes': loginHtmlExpectedBytes,
+        if (loginHtmlVerifiedBytes != null) 'loginHtmlVerifiedBytes': loginHtmlVerifiedBytes,
+        'originalHtmlDirectory': originalHtmlDirectory,
+        'originalHtmlDirectoryOverride': originalHtmlDirectoryOverride,
+        // Success path: nothing needed to be restored, and no restore is
+        // claimed without a post-restore read-back.
+        'rollbackAttempted': false,
+        'rollbackVerified': false,
         'message':
-            'تم نشر ${filesWritten.length} ملف بنجاح في ($stagingDir) وتفعيل البروفايل النشط ($primaryProfile).',
+            'تم نشر ${filesVerified.length} ملف والتحقق من أحجامها بالكامل في ($stagingDir)، وتم التحقق بقراءة القيمتين (html-directory و html-directory-override) بعد التغيير للتأكد أن المجلد الذي سيقدمه Hotspot هو ($stagingDir) للبروفايل ($profileUpdated)${requestedProfileNote != null ? '. $requestedProfileNote' : ''}.',
       };
     } finally {
       await client.close();
@@ -3075,9 +3565,54 @@ class MikrotikDiscoveryService {
   }
 }
 
+/// Structured failure for local portal publishing so callers can distinguish
+/// overwrite confirmation, override rejection, size verification and
+/// verified-rollback outcomes instead of swallowing them behind a generic
+/// message. [toString] returns the human-readable Arabic message so existing
+/// snackbars keep working.
+class PortalPublishException implements Exception {
+  PortalPublishException({
+    required this.code,
+    required this.message,
+    this.directory,
+    this.existingFilesCount,
+    this.profileName,
+    this.htmlDirectoryOverride,
+    this.originalHtmlDirectory,
+    this.rollbackAttempted,
+    this.rollbackVerified,
+    this.rollbackReadBackHtmlDirectory,
+  });
+
+  final String code;
+  final String message;
+  final String? directory;
+  final int? existingFilesCount;
+  final String? profileName;
+  final String? htmlDirectoryOverride;
+  final String? originalHtmlDirectory;
+  final bool? rollbackAttempted;
+  final bool? rollbackVerified;
+  final String? rollbackReadBackHtmlDirectory;
+
+  @override
+  String toString() => message;
+}
+
 class _LocalBinaryAuthException implements Exception {
   final String message;
   _LocalBinaryAuthException(this.message);
+  @override
+  String toString() => message;
+}
+
+/// Raised when RouterOS terminates the session with a `!fatal` frame.
+///
+/// `!fatal` means the session/connection is dead: it is a hard failure and is
+/// NEVER treated as a successful empty reply.
+class _LocalBinaryFatalException implements Exception {
+  final String message;
+  _LocalBinaryFatalException(this.message);
   @override
   String toString() => message;
 }
@@ -3241,8 +3776,21 @@ class _LocalMikrotikBinaryApiClient {
           if (maxReplies != null && reCount >= maxReplies) {
             if (!doneCompleter.isCompleted) doneCompleter.complete();
           }
-        } else if (tag == '!done' || tag == '!fatal') {
+        } else if (tag == '!done') {
           if (!doneCompleter.isCompleted) doneCompleter.complete();
+        } else if (tag == '!fatal') {
+          // `!fatal` = RouterOS killed the session. This is a connection/
+          // execution failure — never a successful empty reply.
+          var fatalMessage = 'أبلغ RouterOS بخطأ قاتل (!fatal) وأغلق الجلسة.';
+          for (final w in sentence) {
+            if (w.startsWith('=message=')) {
+              fatalMessage = w.substring('=message='.length);
+              break;
+            }
+          }
+          if (!doneCompleter.isCompleted) {
+            doneCompleter.completeError(_LocalBinaryFatalException(fatalMessage));
+          }
         }
       },
       onError: (err) {

@@ -187,11 +187,13 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
         bundle = HotspotPortalValidator.processZipArchive(
           zipFilename: file.name,
           zipBytes: bytes,
+          loginMethod: _loginMethod,
         );
       } else {
         bundle = HotspotPortalValidator.processSingleHtml(
           filename: file.name,
           bytes: bytes,
+          loginMethod: _loginMethod,
         );
       }
 
@@ -334,16 +336,38 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
         }
 
         final discovery = ref.read(mikrotikDiscoveryServiceProvider);
-        final localRes = await discovery.publishPortalLocally(
-          host: selectedRouter.host,
-          username: selectedRouter.username.isNotEmpty ? selectedRouter.username : 'admin',
-          password: sessionPassword!,
-          files: files,
-          directoryName: 'hotspot',
-          applyToProfile: 'hsprof1',
-          apiPort: selectedRouter.apiPort,
-          useSsl: selectedRouter.useSsl,
-        );
+        Map<String, dynamic> localRes;
+        try {
+          localRes = await discovery.publishPortalLocally(
+            host: selectedRouter.host,
+            username: selectedRouter.username.isNotEmpty ? selectedRouter.username : 'admin',
+            password: sessionPassword!,
+            files: files,
+            directoryName: 'hotspot',
+            applyToProfile: 'hsprof1',
+            apiPort: selectedRouter.apiPort,
+            useSsl: selectedRouter.useSsl,
+            overwriteConfirmed: forceOverwrite,
+          );
+        } on PortalPublishException catch (ex) {
+          // Explicit consent is mandatory: when the service reports existing
+          // staging files, ask the user. Dismissing the dialog is NOT consent,
+          // and nothing is overwritten without a positive answer.
+          if (ex.code == 'OVERWRITE_CONFIRMATION_REQUIRED' && !forceOverwrite) {
+            setState(() {
+              _isPublishing = false;
+              _isInspecting = false;
+            });
+            final confirmed = await _showOverwriteWarningDialog(
+              routerName: selectedRouter.name,
+              directoryName: ex.directory ?? 'hotspot-staging',
+              existingFilesCount: ex.existingFilesCount ?? 0,
+            );
+            if (!confirmed) return;
+            return _deployPortalToRouter(isReadyMade: isReadyMade, forceOverwrite: true);
+          }
+          rethrow;
+        }
 
         msg = localRes['message']?.toString() ??
             'تم رفع ملفات الصفحة بنجاح إلى الراوتر محلياً وتفعيل البروفايل.';
@@ -373,14 +397,20 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
       }
     } catch (e) {
       if (mounted) {
-        final details = parseApiError(
-          e,
-          fallback: 'فشل رفع صفحة الهوتسبوت',
-          networkMessage: 'تعذر الاتصال بالخادم لنشر صفحة الهوتسبوت — يرجى التأكد من توفر اتصال بالإنترنت',
-        );
+        // Portal publish failures (override rejection, size verification,
+        // verified rollback) must reach the user with their real details —
+        // never collapsed into a generic message that hides the cause.
+        final String message = e is PortalPublishException
+            ? e.message
+            : parseApiError(
+                e,
+                fallback: 'فشل رفع صفحة الهوتسبوت',
+                networkMessage:
+                    'تعذر الاتصال بالخادم لنشر صفحة الهوتسبوت — يرجى التأكد من توفر اتصال بالإنترنت',
+              ).message;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(details.message),
+            content: Text(message),
             backgroundColor: const Color(0xFFEF4444),
           ),
         );

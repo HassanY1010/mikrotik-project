@@ -6,6 +6,7 @@ import '../../../core/models/models.dart';
 import '../../../core/models/router_provisioning_models.dart';
 import '../../../core/providers.dart';
 import '../../../core/services/mikrotik_discovery_service.dart';
+import '../../../core/services/provisioning_verification.dart';
 import '../../../core/services/router_provisioning_service.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/whatsapp_helper.dart';
@@ -1117,14 +1118,13 @@ class _RouterSetupScreenState extends ConsumerState<RouterSetupScreen> {
       // Plan Token & Cryptographic Freshness Validation
       if (_preview?.planToken != null) {
         final token = _preview!.planToken!;
-        final now = DateTime.now().toUtc();
-        final exp = DateTime.tryParse(token['expiresAt']?.toString() ?? '');
-        if (exp != null && now.isAfter(exp)) {
-          throw Exception('انتهت صلاحية خطة المعاينة المعتمدة (تجاوزت 30 دقيقة). يرجى إعادة فحص المعاينة.');
-        }
-        if (token['deviceId'] != null && token['deviceId'] != _selectedDeviceId) {
-          throw Exception('هذه الخطة تم توقيعها لجهاز راوتر آخر ولا يمكن تطبيقها على هذا الراوتر.');
-        }
+        // Expiry + device identity + signed-host binding: a signed plan may
+        // only execute against the exact router (device + address) it targets.
+        assertPlanTokenAllowsExecution(
+          planToken: token,
+          targetDeviceId: _selectedDeviceId ?? '',
+          targetHost: host,
+        );
 
         final canonical = token['canonicalPayload']?.toString();
         final sigHex = token['signature']?.toString();
@@ -3827,16 +3827,61 @@ class _RouterSetupScreenState extends ConsumerState<RouterSetupScreen> {
   Widget _buildProvisionResultDetails(ProvisionApplyResult res) {
     final verif = res.verification;
     final isSuccess = res.success;
+    // Partial = commands ran but the live-state verification did not fully
+    // match the signed plan. It is shown as a warning, never as success.
+    final isPartial = !isSuccess && verif.overallStatus == 'PARTIALLY_VERIFIED';
+
+    // ---- Tri-state derivation from the per-setting live checks ----
+    List<ProvisionCheckModel> checksWhere(bool Function(ProvisionCheckModel) test) =>
+        verif.checks.where(test).toList();
+
+    String groupState(List<ProvisionCheckModel> matching) {
+      if (matching.isEmpty) return 'UNKNOWN';
+      if (matching.every((c) => c.isVerified)) return 'VERIFIED';
+      if (matching.any((c) => c.isFailed)) return 'FAILED';
+      return 'UNKNOWN';
+    }
+
+    String? bridgeName;
+    for (final c in verif.checks) {
+      if (c.key.startsWith('BRIDGE:')) {
+        bridgeName = c.key.substring('BRIDGE:'.length);
+        break;
+      }
+    }
+
+    final wanChecks = checksWhere((c) =>
+        c.key.startsWith('DHCP_CLIENT:') ||
+        c.key.startsWith('PPPOE_CLIENT:') ||
+        (c.key.startsWith('IP_ADDRESS:') &&
+            c.key.substring('IP_ADDRESS:'.length) != bridgeName));
+    final routeChecks = checksWhere((c) => c.key == 'DEFAULT_ROUTE');
+    final hsChecks = checksWhere((c) => c.key.startsWith('HOTSPOT_'));
+    final secChecks = checksWhere((c) =>
+        c.key.startsWith('NAT:') ||
+        c.key.startsWith('MANGLE:') ||
+        c.key.startsWith('FILTER:'));
+
+    final pingState = verif.pingStatus;
+    final wanState = groupState(wanChecks);
+    final routeState = groupState(routeChecks);
+    final hsState = groupState(hsChecks);
+    final secState = groupState(secChecks);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _buildResultBanner(
           isSuccess: isSuccess,
-          title: isSuccess ? 'تمت برمجة وتشغيل الراوتر بنجاح!' : 'فشل تنفيذ البرمجة جزئياً',
+          isWarning: isPartial,
+          title: isSuccess
+              ? 'تمت برمجة الراوتر والتحقق الفعلي من حالتها!'
+              : (isPartial
+                  ? 'اكتمل تنفيذ الأوامر لكن التحقق من الحالة الفعلية غير مكتمل'
+                  : 'فشل تنفيذ البرمجة أو التحقق منها'),
           message: isSuccess
-            ? 'تم تطبيق إعدادات الشبكة وخادم الهوتسبوت بالكامل وربط الراوتر بالنظام.'
-            : (res.failureReason ?? 'حدث خطأ أثناء تطبيق الأوامر على الراوتر.'),
+              ? 'تمت قراءة الحالة الفعلية للراوتر ومطابقتها للخطة الموقّعة — ${verif.diagnosticsMessage}'
+              : (res.failureReason ?? verif.diagnosticsMessage),
         ),
         const SizedBox(height: 14),
 
@@ -4008,23 +4053,47 @@ class _RouterSetupScreenState extends ConsumerState<RouterSetupScreen> {
             ),
             child: Column(
               children: res.executedStages.map((stage) {
-                final isStageOk = stage.status == 'SUCCESS';
-                final isStageSkipped = stage.status == 'SKIPPED';
+                final status = stage.status;
+                final isVerified = status == 'VERIFIED' ||
+                    status == 'SKIPPED_VERIFIED' ||
+                    status == 'SUCCESS';
+                final isAcceptedOnly = status == 'COMMAND_ACCEPTED' ||
+                    status == 'COMMAND_SENT' ||
+                    status == 'SKIPPED';
+                final isUnknown = status == 'UNKNOWN';
+                final IconData icon;
+                final Color color;
+                if (isVerified) {
+                  icon = Icons.check_circle_outline;
+                  color = Colors.green;
+                } else if (isAcceptedOnly) {
+                  icon = Icons.hourglass_bottom;
+                  color = Colors.blueGrey;
+                } else if (isUnknown) {
+                  icon = Icons.help_outline;
+                  color = Colors.orange;
+                } else {
+                  icon = Icons.highlight_off;
+                  color = Colors.red;
+                }
+                final statusLabel = status == 'SKIPPED_VERIFIED'
+                    ? 'متحقق (موجود مسبقاً)'
+                    : status == 'VERIFIED'
+                        ? 'متحقق'
+                        : status == 'COMMAND_ACCEPTED'
+                            ? 'مقبول — لم يُتحقق بعد'
+                            : status == 'COMMAND_SENT'
+                                ? 'أُرسل فقط'
+                                : status == 'UNKNOWN'
+                                    ? 'لم يتم التحقق'
+                                    : status;
                 return Padding(
                   padding: const EdgeInsets.symmetric(vertical: 4),
                   child: Row(
                     children: [
                       Icon(
-                        isStageOk
-                            ? Icons.check_circle_outline
-                            : isStageSkipped
-                                ? Icons.remove_circle_outline
-                                : Icons.highlight_off,
-                        color: isStageOk
-                            ? Colors.green
-                            : isStageSkipped
-                                ? Colors.grey
-                                : Colors.red,
+                        icon,
+                        color: color,
                         size: 16,
                       ),
                       const SizedBox(width: 8),
@@ -4046,21 +4115,20 @@ class _RouterSetupScreenState extends ConsumerState<RouterSetupScreen> {
                             if (stage.error != null)
                               Text(
                                 stage.error!,
-                                style: const TextStyle(fontSize: 9, color: Colors.red),
+                                style: TextStyle(
+                                  fontSize: 9,
+                                  color: isVerified ? Colors.green : Colors.red,
+                                ),
                               ),
                           ],
                         ),
                       ),
                       Text(
-                        stage.status,
+                        statusLabel,
                         style: TextStyle(
                           fontSize: 9,
                           fontWeight: FontWeight.bold,
-                          color: isStageOk
-                              ? Colors.green
-                              : isStageSkipped
-                                  ? Colors.grey
-                                  : Colors.red,
+                          color: color,
                         ),
                       ),
                     ],
@@ -4089,43 +4157,140 @@ class _RouterSetupScreenState extends ConsumerState<RouterSetupScreen> {
           child: Column(
             children: [
               _buildVerifItem(
-                title: 'حالة وصول الإنترنت الخارجي',
-                isOk: verif.internetReachable,
-                details: verif.internetReachable
-                    ? 'استجاب فحص Ping بنجاح'
-                    : 'تعذر وصول الإنترنت عبر منفذ WAN (تحقق من كابل المودم والاشتراك)',
+                title: 'حالة وصول الإنترنت الخارجي (Ping)',
+                isOk: pingState == 'VERIFIED',
+                isUnknown: pingState == 'UNKNOWN',
+                details: pingState == 'VERIFIED'
+                    ? 'استجاب فحص Ping فعلياً من الراوتر (${verif.pingDetail})'
+                    : pingState == 'FAILED'
+                        ? 'فشل فحص Ping: ${verif.pingDetail}'
+                        : 'لم يتم التحقق من الاتصال الخارجي: ${verif.pingDetail}',
               ),
               const Divider(height: 16),
               _buildVerifItem(
                 title: 'تكوين منفذ الإنترنت (WAN)',
-                isOk: verif.wanConfigured,
-                details: verif.wanConfigured
-                    ? 'تم تعيين عنوان IP صالح لمنفذ WAN'
-                    : 'لم يحصل المنفذ على عنوان IP (تأكد من توصيل كيبل الإنترنت في المنفذ المختار)',
+                isOk: wanState == 'VERIFIED',
+                isUnknown: wanState == 'UNKNOWN',
+                details: wanState == 'VERIFIED'
+                    ? 'تم التحقق فعلياً من إعداد WAN المخطط على الراوتر'
+                    : wanState == 'FAILED'
+                        ? 'إعداد WAN المخطط غير مطابق للحالة الفعلية على الراوتر'
+                        : wanChecks.isEmpty
+                            ? 'لا يحتوي هذا التخطيط على إعدادات WAN للتحقق منها'
+                            : 'لم يتم التحقق من حالة WAN (تعذر قراءتها)',
               ),
               const Divider(height: 16),
               _buildVerifItem(
                 title: 'المسار الافتراضي (Default Route)',
-                isOk: verif.defaultRouteActive,
-                details: verif.defaultRouteActive ? 'مسار 0.0.0.0/0 مفعل ونشط' : 'المسار غير متوفر',
+                isOk: routeState == 'VERIFIED',
+                isUnknown: routeState == 'UNKNOWN',
+                details: routeState == 'VERIFIED'
+                    ? 'تم التحقق فعلياً من المسار 0.0.0.0/0 وحالته على الراوتر'
+                    : routeState == 'FAILED'
+                        ? 'المسار الافتراضي غير موجود أو معطّل في القراءة الفعلية'
+                        : 'لا يحتوي التخطيط على مسار افتراضي أو تعذر التحقق منه',
               ),
               const Divider(height: 16),
               _buildVerifItem(
                 title: 'خادم الهوتسبوت (Hotspot Server)',
-                isOk: verif.hotspotOperational,
-                details: verif.hotspotOperational ? 'الخادم يعمل وجاهز لاستقبال المشتركين' : 'خادم الهوتسبوت معطل',
+                isOk: hsState == 'VERIFIED',
+                isUnknown: hsState == 'UNKNOWN',
+                details: hsState == 'VERIFIED'
+                    ? 'تم التحقق فعلياً من الخادم والبروفايل والإعدادات المخططة'
+                    : hsState == 'FAILED'
+                        ? 'إعدادات الهوتسبوت المخططة غير مطابقة للحالة الفعلية'
+                        : 'لا يحتوي التخطيط على إعدادات هوتسبوت أو تعذر التحقق منها',
               ),
               const Divider(height: 16),
               _buildVerifItem(
                 title: 'سياسات الحماية ومكافحة مشاركة الإنترنت',
-                isOk: verif.securityPoliciesVerified,
-                details: verif.securityPoliciesVerified
-                    ? 'تم تطبيق قواعد TTL Lock وعزل المنافذ وحماية منافذ الإدارة وتوجيه DNS'
-                    : 'لم تكتمل جميع سياسات الحماية',
+                isOk: secState == 'VERIFIED',
+                isUnknown: secState == 'UNKNOWN',
+                details: secState == 'VERIFIED'
+                    ? 'تم التحقق فعلياً من جميع قواعد الحماية المخططة (وليس مجرد masquerade)'
+                    : secState == 'FAILED'
+                        ? 'بعض قواعد الحماية المخططة غير مطابقة أو مفقودة على الراوتر'
+                        : 'لا يحتوي التخطيط على قواعد حماية أو تعذر التحقق منها',
               ),
             ],
           ),
         ),
+
+        // Per-setting verification breakdown (what was actually read)
+        if (verif.checks.isNotEmpty) ...[
+          const SizedBox(height: 14),
+          Text(
+            'تفاصيل التحقق من كل إعداد (قراءة فعلية من الراوتر):',
+            style: TextStyle(
+              color: context.textPrimary,
+              fontWeight: FontWeight.bold,
+              fontSize: 13,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: context.bgCard,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: context.borderColor),
+            ),
+            child: Column(
+              children: verif.checks.map((c) {
+                final IconData icon;
+                final Color color;
+                if (c.isVerified) {
+                  icon = Icons.check_circle_outline;
+                  color = Colors.green;
+                } else if (c.isFailed) {
+                  icon = Icons.cancel_outlined;
+                  color = Colors.red;
+                } else {
+                  icon = Icons.help_outline;
+                  color = Colors.orange;
+                }
+                final stateLabel = c.isVerified
+                    ? 'متحقق'
+                    : c.isFailed
+                        ? 'غير مطابق'
+                        : 'لم يتم التحقق';
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(icon, color: color, size: 16),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '${c.label} — $stateLabel',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                                color: color,
+                              ),
+                            ),
+                            if (c.detail.isNotEmpty)
+                              Text(
+                                c.detail,
+                                style: TextStyle(
+                                  fontSize: 9,
+                                  color: context.textSecondary,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+        ],
         const SizedBox(height: 20),
 
         // Next Steps Section (Post-Provisioning Action Hub)
@@ -4278,12 +4443,25 @@ class _RouterSetupScreenState extends ConsumerState<RouterSetupScreen> {
     required String title,
     required bool isOk,
     required String details,
+    bool isUnknown = false,
   }) {
+    final IconData icon;
+    final Color color;
+    if (isUnknown) {
+      icon = Icons.help_outline;
+      color = Colors.orange;
+    } else if (isOk) {
+      icon = Icons.check_circle;
+      color = Colors.green;
+    } else {
+      icon = Icons.cancel;
+      color = Colors.red;
+    }
     return Row(
       children: [
         Icon(
-          isOk ? Icons.check_circle : Icons.cancel,
-          color: isOk ? Colors.green : Colors.red,
+          icon,
+          color: color,
           size: 18,
         ),
         const SizedBox(width: 8),
@@ -5056,13 +5234,19 @@ class _RouterSetupScreenState extends ConsumerState<RouterSetupScreen> {
     required String message,
     int? latencyMs,
     Map<String, dynamic>? metrics,
+    bool isWarning = false,
   }) {
+    final accent = isSuccess
+        ? Colors.green
+        : isWarning
+            ? Colors.orange
+            : Colors.red;
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: isSuccess ? Colors.green.withValues(alpha: 0.12) : Colors.red.withValues(alpha: 0.12),
+        color: accent.withValues(alpha: 0.12),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: isSuccess ? Colors.green : Colors.red),
+        border: Border.all(color: accent),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -5070,8 +5254,12 @@ class _RouterSetupScreenState extends ConsumerState<RouterSetupScreen> {
           Row(
             children: [
               Icon(
-                isSuccess ? Icons.check_circle : Icons.error_outline,
-                color: isSuccess ? Colors.green : Colors.red,
+                isSuccess
+                    ? Icons.check_circle
+                    : isWarning
+                        ? Icons.warning_amber_outlined
+                        : Icons.error_outline,
+                color: accent,
                 size: 20,
               ),
               const SizedBox(width: 8),
@@ -5079,7 +5267,11 @@ class _RouterSetupScreenState extends ConsumerState<RouterSetupScreen> {
                 child: Text(
                   title,
                   style: TextStyle(
-                    color: isSuccess ? Colors.greenAccent : Colors.redAccent,
+                    color: isSuccess
+                        ? Colors.greenAccent
+                        : isWarning
+                            ? Colors.orangeAccent
+                            : Colors.redAccent,
                     fontWeight: FontWeight.bold,
                     fontSize: 13,
                   ),

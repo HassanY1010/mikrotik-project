@@ -28,17 +28,49 @@ export class PortalCompilerService {
 
   /**
    * Sanitizes custom CSS to prevent CSS injection, external script loading, or expressions.
+   * Also neutralizes declarations that would hide the core authentication UI
+   * (username/password inputs, their labels/groups, the form, the card or the
+   * submit button) when the rule selector targets those elements or a
+   * blanket selector (div/body/html/*). Hiding declarations in rules that only
+   * target decorative elements are left untouched.
    */
   sanitizeCss(css?: string | null): string {
     if (!css) return '';
-    return css
+    const cleaned = css
       .replace(/expression\s*\(.*?\)/gi, '')
       .replace(/javascript\s*:/gi, '')
       .replace(/behavior\s*:/gi, '')
       .replace(/@import\s+url\([^)]+\);?/gi, '')
-      .replace(/<\/?style>/gi, '')
+      .replace(/<\/?\s*style[^>]*>/gi, '')
       .trim();
+
+    // Selector tokens that can reach authentication elements (existing classes
+    // on the generated page, auth ids, ancestor/blanket element selectors).
+    const authSelectorToken =
+      /(^|[\s,>+~(.])(?:\*|html|body|div|form|input|button|label|\.fi|\.fg|\.fl|\.card|\.btn|#username|#password|#submitBtn)(?=[\s,:.\[#{+>~)]|$)/i;
+    const hidingDeclaration =
+      /(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?![.\d])|height\s*:\s*0(?![.\d])|max-height\s*:\s*0|width\s*:\s*0(?![.\d]))\s*(?:!important)?\s*;?/gi;
+
+    return cleaned.replace(/([^{}]+)\{([^{}]*)\}/g, (_rule, selector: string, body: string) => {
+      if (authSelectorToken.test(selector)) {
+        body = body.replace(hidingDeclaration, '');
+      }
+      return `${selector}{${body}}`;
+    });
   }
+
+  /**
+   * Defensive CSS guard appended AFTER user customCss so that custom styling
+   * cannot hide the core authentication fields (username/password groups,
+   * labels, inputs, form and submit button) via display:none / visibility /
+   * opacity tricks that survive sanitization (e.g. escaped selectors).
+   * Equal-specificity rules from customCss lose to this guard because it is
+   * emitted later in the stylesheet; both use !important. Inputs with
+   * type="hidden" (voucher-mode password carrier) carry no class and are
+   * intentionally NOT targeted so they stay hidden.
+   */
+  private readonly authFieldCssGuard =
+    '.card,.fg,.fl,.fi,#username,#submitBtn,form[name=login]{display:block!important;visibility:visible!important;opacity:1!important}';
 
   /**
    * Compiles the production MikroTik login.html or safe browser preview.
@@ -81,7 +113,7 @@ export class PortalCompilerService {
         : `<div class="fg"><label class="fl" for="username">اسم المستخدم أو كود الكرت</label><input class="fi" id="username" name="username" type="text" placeholder="أدخل الحساب أو الكرت" required autofocus autocomplete="off" autocapitalize="none"></div><div class="fg"><label class="fl" for="password">كلمة المرور (اتركها فارغة للكروت)</label><input class="fi" id="password" name="password" type="password" placeholder="كلمة المرور"></div>`;
 
     // Compact self-contained HTML (< 3.8KB) to fit RouterOS /file/set 4KB limit safely while supporting both CHAP & PAP
-    return `<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>${networkName}</title><style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:system-ui,sans-serif;background:${backgroundColor};color:${textColor};min-height:100vh;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:16px}.card{background:${cardColor};border-radius:16px;width:100%;max-width:400px;padding:24px 20px;border:1px solid rgba(128,128,128,.25);border-top:4px solid ${primaryColor}}.hd{text-align:center;margin-bottom:16px}.logo{max-width:72px;max-height:72px;margin-bottom:8px;border-radius:12px}.badge{display:inline-block;padding:4px 12px;background:rgba(128,128,128,.12);border-radius:50px;font-size:13px;font-weight:600;color:${primaryColor};margin-bottom:6px}.ttl{font-size:20px;font-weight:700;color:${textColor};margin-bottom:4px}.sub,.sup,.ft{font-size:12px;color:${textColor};opacity:.75;text-align:center}.err{background:rgba(239,68,68,.15);border:1px solid #ef4444;color:#ef4444;padding:10px;border-radius:10px;margin-bottom:12px;font-size:13px;text-align:center}.fg{margin-bottom:12px}.fl{display:block;font-size:13px;font-weight:600;margin-bottom:5px;color:${textColor}}.fi{display:block;width:100%;padding:12px;background:rgba(128,128,128,.14);border:1.5px solid rgba(128,128,128,.35);border-radius:10px;color:${textColor};font-size:16px;text-align:center}.fi:focus{outline:none;border-color:${primaryColor}}.btn{width:100%;padding:13px;background:${primaryColor};border:none;border-radius:10px;color:#fff;font-size:16px;font-weight:700;cursor:pointer;margin-top:6px}.sup{margin-top:14px;padding-top:10px;border-top:1px solid rgba(128,128,128,.2)}.ph{color:${accentColor};font-weight:600;direction:ltr;display:inline-block}.ft{margin-top:14px;font-size:11px;opacity:.6}${customCss}</style></head><body>${chapForm}<div class="card"><div class="hd">${config.logoUrl ? `<img class="logo" src="${this.sanitizeText(config.logoUrl)}" alt="Logo">` : ''}<div><span class="badge">${networkName}</span></div><h1 class="ttl">${title}</h1><p class="sub">${subtitle}</p></div>${errorBlock}<form name="login" action="${formAction}" method="post" onsubmit="return doLogin()"><input type="hidden" name="dst" value="${dstValue}"><input type="hidden" name="popup" value="true">${fieldsHtml}<button type="submit" class="btn" id="submitBtn">تسجيل الدخول والاتصال</button></form>${(contactPhone || termsText) ? `<div class="sup">${contactPhone ? `<div>خدمة العملاء: <span class="ph">${contactPhone}</span></div>` : ''}${termsText ? `<div>${termsText}</div>` : ''}</div>` : ''}</div><div class="ft">${footerText}</div><script src="md5.js"></script><script>function doLogin(){var u=document.getElementById('username'),p=document.getElementById('password'),b=document.getElementById('submitBtn');if(!u)return true;var uv=u.value.trim(),pv=p?p.value:'';if(${isVoucherOnly}){pv=uv;if(p)p.value=uv}else if(${isBoth}&&(!pv||pv.trim()==='')){pv=uv;if(p)p.value=uv}if(b){b.disabled=true;b.innerText='جاري الاتصال...'}var cid=${chapIdExpr},cch=${chapChalExpr};if(cid&&cch&&document.sendin&&typeof hexMD5==='function'){document.sendin.username.value=uv;document.sendin.password.value=hexMD5(cid+pv+cch);document.sendin.submit();return false}return true}</script></body></html>`;
+    return `<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>${networkName}</title><style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:system-ui,sans-serif;background:${backgroundColor};color:${textColor};min-height:100vh;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:16px}.card{background:${cardColor};border-radius:16px;width:100%;max-width:400px;padding:24px 20px;border:1px solid rgba(128,128,128,.25);border-top:4px solid ${primaryColor}}.hd{text-align:center;margin-bottom:16px}.logo{max-width:72px;max-height:72px;margin-bottom:8px;border-radius:12px}.badge{display:inline-block;padding:4px 12px;background:rgba(128,128,128,.12);border-radius:50px;font-size:13px;font-weight:600;color:${primaryColor};margin-bottom:6px}.ttl{font-size:20px;font-weight:700;color:${textColor};margin-bottom:4px}.sub,.sup,.ft{font-size:12px;color:${textColor};opacity:.75;text-align:center}.err{background:rgba(239,68,68,.15);border:1px solid #ef4444;color:#ef4444;padding:10px;border-radius:10px;margin-bottom:12px;font-size:13px;text-align:center}.fg{margin-bottom:12px}.fl{display:block;font-size:13px;font-weight:600;margin-bottom:5px;color:${textColor}}.fi{display:block;width:100%;padding:12px;background:rgba(128,128,128,.14);border:1.5px solid rgba(128,128,128,.35);border-radius:10px;color:${textColor};font-size:16px;text-align:center}.fi:focus{outline:none;border-color:${primaryColor}}.btn{width:100%;padding:13px;background:${primaryColor};border:none;border-radius:10px;color:#fff;font-size:16px;font-weight:700;cursor:pointer;margin-top:6px}.sup{margin-top:14px;padding-top:10px;border-top:1px solid rgba(128,128,128,.2)}.ph{color:${accentColor};font-weight:600;direction:ltr;display:inline-block}.ft{margin-top:14px;font-size:11px;opacity:.6}${customCss}${this.authFieldCssGuard}</style></head><body>${chapForm}<div class="card"><div class="hd">${config.logoUrl ? `<img class="logo" src="${this.sanitizeText(config.logoUrl)}" alt="Logo">` : ''}<div><span class="badge">${networkName}</span></div><h1 class="ttl">${title}</h1><p class="sub">${subtitle}</p></div>${errorBlock}<form name="login" action="${formAction}" method="post" onsubmit="return doLogin()"><input type="hidden" name="dst" value="${dstValue}"><input type="hidden" name="popup" value="true">${fieldsHtml}<button type="submit" class="btn" id="submitBtn">تسجيل الدخول والاتصال</button></form>${(contactPhone || termsText) ? `<div class="sup">${contactPhone ? `<div>خدمة العملاء: <span class="ph">${contactPhone}</span></div>` : ''}${termsText ? `<div>${termsText}</div>` : ''}</div>` : ''}</div><div class="ft">${footerText}</div><script src="md5.js"></script><script>function doLogin(){var u=document.getElementById('username'),p=document.getElementById('password'),b=document.getElementById('submitBtn');if(!u)return true;var uv=u.value.trim(),pv=p?p.value:'';if(${isVoucherOnly}){pv=uv;if(p)p.value=uv}else if(${isBoth}&&(!pv||pv.trim()==='')){pv=uv;if(p)p.value=uv}if(b){b.disabled=true;b.innerText='جاري الاتصال...'}var cid=${chapIdExpr},cch=${chapChalExpr};if(cid&&cch&&document.sendin&&typeof hexMD5==='function'){document.sendin.username.value=uv;document.sendin.password.value=hexMD5(cid+pv+cch);document.sendin.submit();return false}return true}</script></body></html>`;
   }
 
   /**

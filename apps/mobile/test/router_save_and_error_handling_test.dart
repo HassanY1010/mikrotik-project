@@ -580,7 +580,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(fakeDiscovery.executePlanCalls, 1);
-      expect(find.text('فشل تنفيذ البرمجة جزئياً'), findsOneWidget);
+      expect(find.text('فشل تنفيذ البرمجة أو التحقق منها'), findsOneWidget);
       expect(find.text('إعادة فحص الراوتر وتكرار المحاولة'), findsOneWidget);
 
       // Pressing السابق from failed Step 6 must clear stale _applyResult so التالي returns to confirmation card

@@ -63,6 +63,13 @@ class ImportedPortalBundle {
 }
 
 class HotspotPortalValidator {
+  /// Mirrors `PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES` (packages/shared-types):
+  /// protective ceiling for text portal files (UTF-8 bytes). Bundles containing
+  /// text files above it are rejected because RouterOS would silently truncate
+  /// them — the exact failure mode that hides the username field. Binary files
+  /// are exempt (they rely on post-upload byte-size verification).
+  static const int portalTextFileBudgetBytes = 4096;
+
   static const Set<String> forbiddenExtensions = {
     '.exe',
     '.bat',
@@ -98,6 +105,7 @@ class HotspotPortalValidator {
   static ImportedPortalBundle processSingleHtml({
     required String filename,
     required Uint8List bytes,
+    String loginMethod = 'BOTH',
   }) {
     final cleanName = filename.split('/').last.split('\\').last;
     final htmlContent = utf8.decode(bytes, allowMalformed: true);
@@ -111,7 +119,7 @@ class HotspotPortalValidator {
       sizeBytes: bytes.length,
     );
 
-    final report = validateBundle([fileItem]);
+    final report = validateBundle([fileItem], loginMethod: loginMethod);
 
     return ImportedPortalBundle(
       bundleName: cleanName,
@@ -127,6 +135,7 @@ class HotspotPortalValidator {
   static ImportedPortalBundle processZipArchive({
     required String zipFilename,
     required Uint8List zipBytes,
+    String loginMethod = 'BOTH',
   }) {
     final cleanZipName = zipFilename.split('/').last.split('\\').last;
     final List<PortalFileItem> extractedFiles = [];
@@ -228,7 +237,7 @@ class HotspotPortalValidator {
       }
     }
 
-    final report = validateBundle(normalizedFiles, preErrors: extractionErrors);
+    final report = validateBundle(normalizedFiles, preErrors: extractionErrors, loginMethod: loginMethod);
 
     String? mainContent;
     if (report.mainHtmlPath != null) {
@@ -253,6 +262,7 @@ class HotspotPortalValidator {
   static PortalValidationReport validateBundle(
     List<PortalFileItem> files, {
     List<String> preErrors = const [],
+    String loginMethod = 'BOTH',
   }) {
     final List<String> errors = List.from(preErrors);
     final List<String> warnings = [];
@@ -312,6 +322,18 @@ class HotspotPortalValidator {
 
     final mainHtmlPath = mainHtmlFile.path;
     final htmlContent = mainHtmlFile.content;
+
+    // Reject text files above the protective RouterOS content budget (UTF-8
+    // bytes): they would be silently truncated on upload — the exact failure
+    // mode that cuts the login form off. No auto-trimming, explicit rejection.
+    for (final f in files) {
+      if (f.isBinary) continue;
+      if (f.sizeBytes > portalTextFileBudgetBytes) {
+        errors.add(
+          'الملف "${f.path}" (${f.sizeBytes} بايت) يتجاوز الميزانية الآمنة ($portalTextFileBudgetBytes بايت) لملفات صفحة MikroTik. رُفضت الحزمة لمنع الاقتطاع الصامت على الراوتر — قلّل حجم الملف وأعد المحاولة.',
+        );
+      }
+    }
 
     // Create normalized set of available file paths in bundle
     final availablePaths = files.map((f) => f.path.toLowerCase()).toSet();
@@ -409,8 +431,21 @@ class HotspotPortalValidator {
       );
     }
 
+    // Reject bundles whose main login page cannot collect credentials:
+    // - the username field is mandatory for EVERY login method;
+    // - the password field is mandatory for USER_PASS / BOTH (VOUCHER pages
+    //   may legitimately carry only the PIN field).
     if (!hasUsername) {
-      warnings.add('لم يتم العثور على حقل إدخال اسم المستخدم/الكرت (name="username").');
+      errors.add(
+        'ملف الصفحة الرئيسي ($mainHtmlPath) لا يحتوي على حقل إدخال اسم المستخدم/الكرت (name="username"). رُفضت الحزمة لأن صفحة الدخول لن تتمكن من إرسال بيانات المشترك إلى الراوتر.',
+      );
+    }
+
+    final requiresPassword = loginMethod == 'USER_PASS' || loginMethod == 'BOTH';
+    if (requiresPassword && !hasPassword) {
+      errors.add(
+        'نوع تسجيل الدخول المحدد ($loginMethod) يتطلب حقل كلمة المرور (name="password") لكنه غير موجود في ($mainHtmlPath). رُفضت الحزمة — أضف حقل كلمة المرور، أو اختر وضع VOUCHER إن كانت الصفحة للكروت فقط.',
+      );
     }
 
     if (!hasError) {

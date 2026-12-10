@@ -290,14 +290,40 @@ export class RouterOs7Adapter extends BaseRouterOsAdapter {
       const servers = config.system.ntpServers?.length
         ? config.system.ntpServers
         : CANONICAL_DEFAULTS.NTP_SERVERS;
+      // Idempotent NTP planning: never re-add a server that already exists on the router
+      // (RouterOS 7 rejects duplicates with "failure: duplicate address").
+      // - Known table (discovery.ntpServers is an array):
+      //     present & active  -> emit nothing (already configured)
+      //     present & disabled + valid .id -> emit `set ... =disabled=no` (repair, not add)
+      //     absent            -> emit `add`
+      // - UNKNOWN table (read failed / snapshot without NTP data): emit `add` anyway so NTP
+      //   still gets configured, but the executor may only treat a `duplicate address`
+      //   failure as success after it re-reads the table and finds this exact address.
+      const knownNtpRows = discovery.ntpServers;
       for (const srv of servers) {
+        const existing = knownNtpRows?.find((r) => r.address === srv);
+        if (knownNtpRows && existing) {
+          if (existing.disabled === true && existing.id && isValidRouterOsId(existing.id)) {
+            cmds.push(
+              this.makeCmd(
+                order++,
+                'SCHEDULER_MONITORING',
+                `تفعيل خادم التوقيت NTP المعطّل الموجود مسبقاً (${srv})`,
+                ['/system/ntp/client/servers/set', `=.id=${existing.id}`, '=disabled=no'],
+                { idempotent: true, checkExistingStrategy: 'ntp-server address match', createdResourceType: 'ntp-server' },
+              ),
+            );
+          }
+          // Already present and active (or not addressable by .id): never emit a duplicate `add`.
+          continue;
+        }
         cmds.push(
           this.makeCmd(
             order++,
             'SCHEDULER_MONITORING',
             `إضافة خادم التوقيت NTP (${srv}) في جدول ROS 7`,
             ['/system/ntp/client/servers/add', `=address=${srv}`],
-            { createdResourceType: 'ntp-server' },
+            { idempotent: true, checkExistingStrategy: 'ntp-server address match', createdResourceType: 'ntp-server' },
           ),
         );
       }

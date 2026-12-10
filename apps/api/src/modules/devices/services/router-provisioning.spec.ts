@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConflictException, NotFoundException, BadRequestException, BadGatewayException } from '@nestjs/common';
 import { RouterProvisioningService } from './router-provisioning.service';
+import { FakeRouterOs } from './router-provisioning-fake-router';
 import { PrismaService } from '../../../core/database/prisma.service';
 import { MikrotikClientFactory } from '../../../core/mikrotik/mikrotik-client.factory';
 import { EncryptionService } from '../../../core/security/encryption.service';
@@ -326,6 +327,20 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
       mockMikrotikClient.listHotspotServers.mockResolvedValue([
         { name: 'hs-sudafi', interface: 'bridge-hotspot', disabled: false, invalid: false },
       ]);
+      // Live RouterOS simulation: every print/add/set is served by FakeRouterOs,
+      // so STAGE 3 verification reads back exactly what STAGE 2 wrote.
+      const fakeRouter = new FakeRouterOs();
+      mockMikrotikClient.runRawCommand = jest.fn(fakeRouter.runRawCommand);
+      mockMikrotikClient.listMangleRules = jest.fn().mockResolvedValue([
+        { chain: 'postrouting', action: 'change-ttl', comment: 'SudaFi_Anti_Tethering_TTL', disabled: false },
+      ]);
+      mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([
+        { chain: 'input', action: 'drop', comment: 'SudaFi_Drop_Subscriber_Admin_Ports', disabled: false },
+      ]);
+      mockMikrotikClient.executeCommand = jest.fn().mockResolvedValue([
+        { type: '!re', attributes: { name: 'hotspot/login.html', size: '4096' } },
+        { type: '!re', attributes: { name: 'hotspot/alogin.html', size: '1024' } },
+      ]);
 
       const result = await service.apply('tenant-001', 'dev-001', applyDto, 'user-01');
 
@@ -354,6 +369,11 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
           }),
         }),
       );
+
+      // Restore the baseline mock state expected by the tests that follow.
+      mockMikrotikClient.listMangleRules = jest.fn().mockResolvedValue([]);
+      mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([]);
+      mockMikrotikClient.executeCommand = jest.fn().mockResolvedValue([]);
     });
 
     it('should abort safely if pre-backup fails (preventing unbacked changes)', async () => {
@@ -386,10 +406,26 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
 
     it('should adapt idempotently if resources already exist', async () => {
       mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
-      // Bridge already exists error from RouterOS
-      mockMikrotikClient.runRawCommand.mockRejectedValueOnce(
-        new Error('failure: already have bridge with this name'),
-      );
+      // The bridge already exists on the router: RouterOS rejects the add with
+      // "already have bridge with this name" even though discovery missed it.
+      // The engine must read the live object and compare it with the plan —
+      // never treat "already exists" as an automatic success.
+      const fakeRouter = new FakeRouterOs({
+        seed: {
+          '/interface/bridge': [{ name: 'bridge-hotspot', comment: 'SudaFi Hotspot Bridge' }],
+        },
+      });
+      mockMikrotikClient.runRawCommand = jest.fn(fakeRouter.runRawCommand);
+      mockMikrotikClient.listMangleRules = jest.fn().mockResolvedValue([
+        { chain: 'postrouting', action: 'change-ttl', comment: 'SudaFi_Anti_Tethering_TTL', disabled: false },
+      ]);
+      mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([
+        { chain: 'input', action: 'drop', comment: 'SudaFi_Drop_Subscriber_Admin_Ports', disabled: false },
+      ]);
+      mockMikrotikClient.executeCommand = jest.fn().mockResolvedValue([
+        { type: '!re', attributes: { name: 'hotspot/login.html', size: '4096' } },
+        { type: '!re', attributes: { name: 'hotspot/alogin.html', size: '1024' } },
+      ]);
       mockMikrotikClient.listHotspotServers.mockResolvedValue([
         { name: 'hs-sudafi', interface: 'bridge-hotspot', disabled: false, invalid: false },
       ]);
@@ -398,8 +434,15 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
 
       expect(result.success).toBe(true);
       const bridgeStage = result.executedStages.find((s) => s.stage === 'BRIDGE_SETUP');
-      expect(bridgeStage?.status).toBe('SUCCESS');
-      expect(bridgeStage?.error).toContain('Notice: Existing entry adapted');
+      // The live object matched the plan, so the stage is SKIPPED_VERIFIED —
+      // never a blind SUCCESS for a command that was rejected by RouterOS.
+      expect(bridgeStage?.status).toBe('SKIPPED_VERIFIED');
+      expect(bridgeStage?.error).toContain('مطابقة للخطة');
+
+      // Restore the baseline mock state expected by the tests that follow.
+      mockMikrotikClient.listMangleRules = jest.fn().mockResolvedValue([]);
+      mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([]);
+      mockMikrotikClient.executeCommand = jest.fn().mockResolvedValue([]);
     });
   });
 
@@ -416,6 +459,16 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
       mockMikrotikClient.listHotspotServers.mockResolvedValue([
         { name: 'hs-sudafi', interface: 'bridge-hotspot', disabled: false, invalid: false },
       ]);
+      // Live router simulation so every plan assertion except the failed ping
+      // is proven by an actual read-back.
+      const fakeRouter = new FakeRouterOs();
+      mockMikrotikClient.runRawCommand = jest.fn(fakeRouter.runRawCommand);
+      mockMikrotikClient.listMangleRules = jest.fn().mockResolvedValue([
+        { chain: 'postrouting', action: 'change-ttl', comment: 'SudaFi_Anti_Tethering_TTL', disabled: false },
+      ]);
+      mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([
+        { chain: 'input', action: 'drop', comment: 'SudaFi_Drop_Subscriber_Admin_Ports', disabled: false },
+      ]);
 
       const applyDto: ProvisionApplyDto = {
         template: 'CUSTOM',
@@ -430,7 +483,13 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
       expect(result.verification.overallStatus).toBe('PARTIALLY_VERIFIED');
       expect(result.verification.internetReachable).toBe(false);
       expect(result.verification.hotspotOperational).toBe(true);
-      expect(result.verification.diagnosticsMessage).toContain('تعذر الوصول إلى الإنترنت');
+      expect(result.verification.diagnosticsMessage).toContain(
+        'تعذر إعلان نجاح كامل: فحص الاتصال الخارجي (Ping) فشل',
+      );
+
+      // Restore the baseline mock state expected by the tests that follow.
+      mockMikrotikClient.listMangleRules = jest.fn().mockResolvedValue([]);
+      mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([]);
     });
   });
 
@@ -649,6 +708,9 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
       mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([
         { chain: 'input', action: 'drop', comment: 'SudaFi_Drop_Subscriber_Admin_Ports', disabled: false },
       ]);
+      // Live router simulation: verification must read back what was written.
+      const fakeRouter = new FakeRouterOs();
+      mockMikrotikClient.runRawCommand = jest.fn(fakeRouter.runRawCommand);
 
       const applyDto: ProvisionApplyDto = {
         template: 'CUSTOM',
@@ -789,6 +851,10 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
       ]);
       mockMikrotikClient.listMangleRules = jest.fn().mockResolvedValue([]);
       mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([]);
+      // Live router simulation: every other plan assertion is proven by a
+      // read-back — only the security policies stay unproven.
+      const fakeRouter = new FakeRouterOs();
+      mockMikrotikClient.runRawCommand = jest.fn(fakeRouter.runRawCommand);
 
       const applyDto: ProvisionApplyDto = {
         template: 'CUSTOM',
@@ -805,7 +871,9 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
       // Crucial requirement: NEVER VERIFIED_READY when essential security checks cannot be confirmed
       expect(result.verification.securityPoliciesVerified).toBe(false);
       expect(result.verification.overallStatus).toBe('PARTIALLY_VERIFIED');
-      expect(result.verification.diagnosticsMessage).toContain('لم يتم التأكد من اكتمال تطبيق كافة سياسات الأمان');
+      expect(result.verification.diagnosticsMessage).toContain(
+        'تعذر إعلان نجاح كامل: سياسات الحماية (TTL Lock وعزل منافذ الإدارة) (غير مطابق)',
+      );
     });
 
     it('should verify packet flow direction: anti-tethering matches only downstream bridge and leaves WAN upstream untouched', async () => {
@@ -959,11 +1027,35 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
         .fn()
         .mockResolvedValueOnce([]) // Profile not yet detected in initial preview
         .mockResolvedValue([{ name: 'hsp-sudafi', rateLimit: '2M/5M', sharedUsers: 1 }]); // Detected upon already exists
-      mockMikrotikClient.runRawCommand.mockImplementation(async (words: string[]) => {
-        if (words[0] === '/ip/hotspot/user/profile/add') {
-          throw new Error('failure: already have user profile with this name');
-        }
+      // The profile already exists on the live router: the fake rejects the
+      // add exactly like RouterOS ("already have user profile with this name")
+      // and holds the matching row that STAGE 3 must read back.
+      const fakeRouter = new FakeRouterOs({
+        seed: {
+          '/ip/hotspot/user/profile': [
+            {
+              name: 'hsp-sudafi',
+              'rate-limit': '2M/5M',
+              'shared-users': '1',
+              'keepalive-timeout': '2m',
+              'status-autorefresh': '1m',
+              'transparent-proxy': 'no',
+              'mac-cookie-timeout': '1d',
+            },
+          ],
+        },
       });
+      mockMikrotikClient.runRawCommand = jest.fn(fakeRouter.runRawCommand);
+      mockMikrotikClient.listMangleRules = jest.fn().mockResolvedValue([
+        { chain: 'postrouting', action: 'change-ttl', comment: 'SudaFi_Anti_Tethering_TTL', disabled: false },
+      ]);
+      mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([
+        { chain: 'input', action: 'drop', comment: 'SudaFi_Drop_Subscriber_Admin_Ports', disabled: false },
+      ]);
+      mockMikrotikClient.executeCommand = jest.fn().mockResolvedValue([
+        { type: '!re', attributes: { name: 'hotspot/login.html', size: '4096' } },
+        { type: '!re', attributes: { name: 'hotspot/alogin.html', size: '1024' } },
+      ]);
 
       const applyDto: ProvisionApplyDto = {
         template: 'CUSTOM',
@@ -982,8 +1074,15 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
       const stageLog = result.executedStages.find(
         (s) => s.stage === 'HOTSPOT_PROFILE' && s.command?.includes('/user/profile') && s.command?.includes('hsp-sudafi'),
       );
-      expect(stageLog?.status).toBe('SUCCESS');
+      // The rejected add was reconciled against a live read: the stage is
+      // SKIPPED_VERIFIED, never a blind SUCCESS.
+      expect(stageLog?.status).toBe('SKIPPED_VERIFIED');
       expect(stageLog?.error).toContain('تطابقت خصائصه وسرعته الفعلية');
+
+      // Restore the baseline mock state expected by the tests that follow.
+      mockMikrotikClient.listMangleRules = jest.fn().mockResolvedValue([]);
+      mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([]);
+      mockMikrotikClient.executeCommand = jest.fn().mockResolvedValue([]);
     });
 
     it('should safely update existing profile when already exists error occurs with different rateLimit', async () => {
@@ -993,12 +1092,41 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
         .mockResolvedValueOnce([]) // Not in initial discovery
         .mockResolvedValueOnce([{ name: 'hsp-sudafi', rateLimit: '512k/512k', sharedUsers: 1, id: '*P1' }]) // Found with old speed
         .mockResolvedValue([{ name: 'hsp-sudafi', rateLimit: '2M/5M', sharedUsers: 1, id: '*P1' }]); // Re-verified with new speed
-      mockMikrotikClient.updateHotspotProfile = jest.fn().mockResolvedValue(undefined);
-      mockMikrotikClient.runRawCommand.mockImplementation(async (words: string[]) => {
-        if (words[0] === '/ip/hotspot/user/profile/add') {
-          throw new Error('failure: already have user profile with this name');
-        }
+      // The profile exists on the live router with the OLD speed: the fake
+      // rejects the add like RouterOS and stores the 512k row. The typed
+      // update must be written back into the simulated router so STAGE 3 can
+      // read the new speed from an actual print.
+      const fakeRouter = new FakeRouterOs({
+        seed: {
+          '/ip/hotspot/user/profile': [
+            {
+              name: 'hsp-sudafi',
+              'rate-limit': '512k/512k',
+              'shared-users': '1',
+              'keepalive-timeout': '2m',
+              'status-autorefresh': '1m',
+              'transparent-proxy': 'no',
+              'mac-cookie-timeout': '1d',
+            },
+          ],
+        },
       });
+      mockMikrotikClient.runRawCommand = jest.fn(fakeRouter.runRawCommand);
+      mockMikrotikClient.updateHotspotProfile = jest.fn(
+        async (name: string, attrs: Record<string, unknown>) => {
+          fakeRouter.applyTypedUpdate('/ip/hotspot/user/profile', name, attrs);
+        },
+      );
+      mockMikrotikClient.listMangleRules = jest.fn().mockResolvedValue([
+        { chain: 'postrouting', action: 'change-ttl', comment: 'SudaFi_Anti_Tethering_TTL', disabled: false },
+      ]);
+      mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([
+        { chain: 'input', action: 'drop', comment: 'SudaFi_Drop_Subscriber_Admin_Ports', disabled: false },
+      ]);
+      mockMikrotikClient.executeCommand = jest.fn().mockResolvedValue([
+        { type: '!re', attributes: { name: 'hotspot/login.html', size: '4096' } },
+        { type: '!re', attributes: { name: 'hotspot/alogin.html', size: '1024' } },
+      ]);
 
       const applyDto: ProvisionApplyDto = {
         template: 'CUSTOM',
@@ -1015,6 +1143,12 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
 
       expect(result.success).toBe(true);
       expect(mockMikrotikClient.updateHotspotProfile).toHaveBeenCalledWith('hsp-sudafi', { rateLimit: '2M/5M' });
+
+      // Restore the baseline mock state expected by the tests that follow.
+      mockMikrotikClient.updateHotspotProfile = jest.fn().mockResolvedValue(undefined);
+      mockMikrotikClient.listMangleRules = jest.fn().mockResolvedValue([]);
+      mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([]);
+      mockMikrotikClient.executeCommand = jest.fn().mockResolvedValue([]);
     });
 
     it('should halt provisioning and fail if already exists occurs and profile cannot be verified', async () => {
@@ -1049,6 +1183,25 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
       mockMikrotikClient.listHotspotProfiles = jest.fn().mockResolvedValue([
         { name: 'hsp-sudafi', rateLimit: '1M/1M' }, // Does not match 2M/5M
       ]);
+      // Live router simulation: the profile row exists with the OLD speed so
+      // the plan issues a `set` — while the typed read still reports 1M/1M,
+      // proving the speed check reads the real router instead of assuming.
+      const fakeRouter = new FakeRouterOs({
+        seed: {
+          '/ip/hotspot/user/profile': [{ name: 'hsp-sudafi', 'rate-limit': '1M/1M' }],
+        },
+      });
+      mockMikrotikClient.runRawCommand = jest.fn(fakeRouter.runRawCommand);
+      mockMikrotikClient.listMangleRules = jest.fn().mockResolvedValue([
+        { chain: 'postrouting', action: 'change-ttl', comment: 'SudaFi_Anti_Tethering_TTL', disabled: false },
+      ]);
+      mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([
+        { chain: 'input', action: 'drop', comment: 'SudaFi_Drop_Subscriber_Admin_Ports', disabled: false },
+      ]);
+      mockMikrotikClient.executeCommand = jest.fn().mockResolvedValue([
+        { type: '!re', attributes: { name: 'hotspot/login.html', size: '4096' } },
+        { type: '!re', attributes: { name: 'hotspot/alogin.html', size: '1024' } },
+      ]);
 
       const applyDto: ProvisionApplyDto = {
         template: 'CUSTOM',
@@ -1065,7 +1218,14 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
 
       expect(result.verification.profileSpeedVerified).toBe(false);
       expect(result.verification.overallStatus).toBe('PARTIALLY_VERIFIED');
-      expect(result.verification.diagnosticsMessage).toContain('سرعة البروفايل على الراوتر لا تطابق');
+      expect(result.verification.diagnosticsMessage).toContain(
+        'تعذر إعلان نجاح كامل: سرعة بروفايل الهوتسبوت (غير مطابق)',
+      );
+
+      // Restore the baseline mock state expected by the tests that follow.
+      mockMikrotikClient.listMangleRules = jest.fn().mockResolvedValue([]);
+      mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([]);
+      mockMikrotikClient.executeCommand = jest.fn().mockResolvedValue([]);
     });
   });
 
@@ -1131,6 +1291,9 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
       mockMikrotikClient.listHotspotServers = jest.fn().mockResolvedValue([
         { name: 'hs-sudafi', interface: 'bridge-hotspot', disabled: false, invalid: false },
       ]);
+      // Live router simulation: verification must read back what was written.
+      const fakeRouter = new FakeRouterOs();
+      mockMikrotikClient.runRawCommand = jest.fn(fakeRouter.runRawCommand);
 
       const applyDto: ProvisionApplyDto = {
         template: 'CUSTOM',

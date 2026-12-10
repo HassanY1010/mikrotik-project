@@ -193,6 +193,7 @@ export class MikrotikProvisioningService {
     deviceId: string,
     liveSnapshotHash: string,
     rebuiltPlan: ReturnType<ConfigurationPlannerService['buildPlan']>,
+    liveHost: string,
   ): Promise<string> {
     if (!dto.planToken || typeof dto.planToken !== 'object' || Array.isArray(dto.planToken)) {
       throw new BadRequestException({
@@ -237,6 +238,18 @@ export class MikrotikProvisioningService {
       });
     }
 
+    // Identity binding: the signed plan must target the very router address we
+    // are about to execute against. A plan signed for another host (or a host
+    // changed after signing) must never be replayed here.
+    const tokenHost = typeof token.host === 'string' ? token.host.trim() : '';
+    const normalizedLiveHost = (liveHost || '').trim();
+    if (tokenHost && normalizedLiveHost && tokenHost !== normalizedLiveHost) {
+      throw new BadRequestException({
+        code: 'PLAN_HOST_MISMATCH',
+        message: `الخطة الموقعة موجّهة للعنوان (${tokenHost}) بينما الجهاز المستهدف هو (${normalizedLiveHost})؛ يرجى إعادة توليد المعاينة لهذا الجهاز.`,
+      });
+    }
+
     if (typeof token.planHash === 'string' && token.planHash.trim() !== rebuiltPlan.planHash) {
       throw new BadRequestException({
         code: 'PLAN_DRIFT_DETECTED',
@@ -273,6 +286,7 @@ export class MikrotikProvisioningService {
     const { canonicalPayload: expectedCanonical } = this.planSigningService.buildCanonicalPayload({
       tenantId,
       deviceId,
+      host: normalizedLiveHost,
       sessionId,
       nonce,
       fencingToken: '0',
@@ -363,6 +377,7 @@ export class MikrotikProvisioningService {
       deviceId,
       liveDiscovery.snapshotHash,
       plan,
+      liveDiscovery.device.host,
     );
     (dto as unknown as Record<string, unknown>)._planNonceId = consumedNonce;
 

@@ -12,6 +12,7 @@ import { EncryptionService } from '../../core/security/encryption.service';
 import { MikrotikClientFactory } from '../../core/mikrotik/mikrotik-client.factory';
 import { SalesService } from '../sales/services/sales.service';
 import { CardsService } from '../cards/services/cards.service';
+import { AgentTelemetryStore } from '../agent/agent-telemetry.store';
 
 describe('Stage 2 Hardening: Device Connectivity, Protected Telemetry & Sales Decoupling', () => {
   let devicesService: DevicesService;
@@ -57,6 +58,7 @@ describe('Stage 2 Hardening: Device Connectivity, Protected Telemetry & Sales De
   beforeEach(async () => {
     DevicesService.clearChannelState(deviceId);
     DevicesService.clearChannelState('public-device-1');
+    AgentTelemetryStore.clear();
 
     prisma = {
       subscription: { findFirst: jest.fn() },
@@ -109,6 +111,10 @@ describe('Stage 2 Hardening: Device Connectivity, Protected Telemetry & Sales De
     }).compile();
 
     devicesService = module.get<DevicesService>(DevicesService);
+  });
+
+  afterEach(() => {
+    AgentTelemetryStore.clear();
   });
 
   describe('Protected local-telemetry endpoint enforcement', () => {
@@ -575,6 +581,26 @@ describe('Stage 2 Hardening: Device Connectivity, Protected Telemetry & Sales De
         where: { id: 'card-1' },
         data: { status: CardStatus.DISABLED },
       });
+    });
+  });
+
+  describe('Agent CPU telemetry → Flutter cloud diagnostics path (AgentTelemetryStore)', () => {
+    it('getDiagnostics serves the newest agent sample as isLive:true with matching cpuLoad', async () => {
+      prisma.mikroTikDevice.findFirst.mockResolvedValue(makeDeviceRecord());
+
+      // Two samples ingested by the Agent: the NEWEST (seq 2, cpuLoad 47) must win
+      AgentTelemetryStore.ingestBatch(deviceId, tenantId, 'agent-live-1', [
+        { seq: 1, cpuLoad: 12, sampledAtMs: Date.now() - 4000 },
+        { seq: 2, cpuLoad: 47, sampledAtMs: Date.now() },
+      ]);
+
+      expect(AgentTelemetryStore.hasActiveAgent(deviceId)).toBe(true);
+
+      const diag = await devicesService.getDiagnostics(tenantId, deviceId);
+
+      expect(diag.isLive).toBe(true);
+      expect(diag.connectivityState).toBe('ONLINE');
+      expect(diag.cpuLoad).toBe(47);
     });
   });
 });

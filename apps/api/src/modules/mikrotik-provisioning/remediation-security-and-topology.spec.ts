@@ -197,6 +197,11 @@ function createStatefulRouterClient(options?: {
   bridgePorts?: any[];
   vlans?: any[];
   interfaces?: any[];
+  ntpServers?: Array<{ id: string; address: string; disabled?: boolean }>;
+  ntpReadFails?: boolean;
+  /** Only the discovery read fails; execution-time verification reads still work. */
+  ntpDiscoveryReadFails?: boolean;
+  ntpAddFailsWith?: string;
 }) {
   let idSeq = 200;
   let disconnectTriggered = false;
@@ -218,6 +223,18 @@ function createStatefulRouterClient(options?: {
   let identityName = 'Initial-Lab';
   const routerFiles: Array<{ name: string; size?: number; type?: string }> = [];
   const createdByPath = new Map<string, Array<Record<string, string>>>();
+  // Pre-seeded ROS7 `/system/ntp/client/servers` rows (state lives in createdByPath so
+  // /print, /add duplicate detection and /set all observe the same table).
+  if ((options?.ntpServers ?? []).length > 0) {
+    createdByPath.set(
+      '/system/ntp/client/servers',
+      options!.ntpServers!.map((s) => {
+        const row: Record<string, string> = { '.id': s.id, address: s.address };
+        if (s.disabled !== undefined) row.disabled = s.disabled ? 'yes' : 'no';
+        return row;
+      }),
+    );
+  }
 
   const client: any = {
     connect: jest.fn().mockResolvedValue(undefined),
@@ -300,6 +317,20 @@ function createStatefulRouterClient(options?: {
     listHotspotProfiles: jest.fn().mockResolvedValue([]),
     listQueueTypes: jest.fn().mockResolvedValue([]),
     listSchedulers: jest.fn().mockResolvedValue([]),
+    listNtpServers: jest.fn().mockImplementation(() => {
+      // ntpDiscoveryReadFails models "discovery could not read the table":
+      // it only fails until execution starts, so execution-time verification
+      // reads (and post-run assertions) still observe the real table.
+      if (options?.ntpReadFails || (options?.ntpDiscoveryReadFails && !executionPhase)) {
+        return Promise.reject(new Error('failure: permission denied (NTP read blocked)'));
+      }
+      const rows = (createdByPath.get('/system/ntp/client/servers') ?? []).map((r) => ({
+        id: r['.id'],
+        address: r['address'] ?? '',
+        disabled: r.disabled === undefined ? undefined : r.disabled === 'yes',
+      }));
+      return Promise.resolve(rows);
+    }),
     listBackups: jest.fn().mockImplementation(() => Promise.resolve(routerFiles.filter((f) => f.name.endsWith('.backup')))),
     listFiles: jest.fn().mockImplementation(() => Promise.resolve([...routerFiles])),
     createBackup: jest.fn().mockImplementation((name: string) => {
@@ -337,6 +368,9 @@ function createStatefulRouterClient(options?: {
         if (basePath === '/system/identity') {
           return Promise.resolve([{ type: '!re', attributes: { name: identityName } }, { type: '!done', attributes: {} }]);
         }
+        if (basePath === '/system/ntp/client/servers' && options?.ntpReadFails) {
+          return Promise.reject(new Error('failure: permission denied (NTP read blocked)'));
+        }
         const rows = createdByPath.get(basePath) || [];
         return Promise.resolve([
           ...rows.map((r) => ({ type: '!re', attributes: r })),
@@ -354,8 +388,27 @@ function createStatefulRouterClient(options?: {
         return Promise.resolve([{ type: '!done', attributes: {} }]);
       }
 
+      if (cmd.endsWith('/set')) {
+        const basePath = cmd.replace(/\/set$/, '');
+        if (basePath === '/system/ntp/client/servers') {
+          const arr = createdByPath.get(basePath) || [];
+          const row = arr.find((r) => r['.id'] === attrs['.id']);
+          if (row && attrs.disabled !== undefined) row.disabled = attrs.disabled;
+          return Promise.resolve([{ type: '!done', attributes: {} }]);
+        }
+      }
+
       if (cmd.endsWith('/add')) {
         const basePath = cmd.replace(/\/add$/, '');
+        if (basePath === '/system/ntp/client/servers') {
+          if (options?.ntpAddFailsWith) {
+            return Promise.reject(new Error(options.ntpAddFailsWith));
+          }
+          const existingNtp = createdByPath.get(basePath) || [];
+          if (existingNtp.some((r) => r['address'] === attrs.address)) {
+            return Promise.reject(new Error('failure: duplicate address'));
+          }
+        }
         const ret = `*${idSeq++}`;
         const row = { '.id': ret, ...attrs };
         const arr = createdByPath.get(basePath) || [];
@@ -919,3 +972,156 @@ describe('Remediation Regression Suite: Security, Rollback, Execution Locks, Bac
     });
   });
 });
+
+describe('NTP Duplicate Address: execution-time verification on the ROS7 servers table', () => {
+  const user = { id: 'u1', email: 'a@b.c', role: 'TENANT_ADMIN', tenantId: 'tenant-1' } as any;
+  const ntpAdds = (h: { executedWords: string[][] }) =>
+    h.executedWords.filter((w) => w[0] === '/system/ntp/client/servers/add');
+  const ntpSets = (h: { executedWords: string[][] }) =>
+    h.executedWords.filter((w) => w[0] === '/system/ntp/client/servers/set');
+  const applyWithFreshPreview = async (h: ReturnType<typeof makeHarness>) => {
+    const preview = await h.facade.buildPreview('tenant-1', 'dev-1', makePreviewDto(), user);
+    const op = await h.facade.applyProvisioning(
+      'tenant-1',
+      'dev-1',
+      makeApplyDto(preview.planToken),
+      user,
+      { asyncExecution: false },
+    );
+    return op;
+  };
+
+  it('case 1 - absent server: added exactly once and visible on a re-read of the table', async () => {
+    const h = makeHarness();
+    const op = await applyWithFreshPreview(h);
+
+    expect(op.status).toBe('COMPLETED');
+    expect(ntpAdds(h).map((w) => w[1])).toEqual([
+      '=address=time.google.com',
+      '=address=196.192.32.7',
+    ]);
+    // Final-state verification: read the table again, both rows really exist
+    const rows = await h.client.listNtpServers();
+    expect(rows.map((r: any) => r.address).sort()).toEqual(['196.192.32.7', 'time.google.com']);
+  });
+
+  it('case 2 - server present and active: no add attempt at all for it', async () => {
+    const h = makeHarness({
+      ntpServers: [{ id: '*a1', address: 'time.google.com', disabled: false }],
+    });
+    const op = await applyWithFreshPreview(h);
+
+    expect(op.status).toBe('COMPLETED');
+    const addresses = ntpAdds(h).map((w) => w[1]);
+    expect(addresses).not.toContain('=address=time.google.com');
+    expect(addresses).toContain('=address=196.192.32.7');
+    expect(ntpSets(h)).toHaveLength(0);
+    // The untouched server keeps its original identity (no delete/replace)
+    const rows = await h.client.listNtpServers();
+    expect(rows.find((r: any) => r.address === 'time.google.com')?.id).toBe('*a1');
+  });
+
+  it('case 3 - server present but disabled: repaired with set (=disabled=no), never re-added', async () => {
+    const h = makeHarness({
+      ntpServers: [{ id: '*a1', address: 'time.google.com', disabled: true }],
+    });
+    const op = await applyWithFreshPreview(h);
+
+    expect(op.status).toBe('COMPLETED');
+    expect(ntpSets(h)).toEqual([
+      ['/system/ntp/client/servers/set', '=.id=*a1', '=disabled=no'],
+    ]);
+    expect(ntpAdds(h).map((w) => w[1])).not.toContain('=address=time.google.com');
+    // Re-read proves the server is now active and was not replaced
+    const rows = await h.client.listNtpServers();
+    const row = rows.find((r: any) => r.address === 'time.google.com');
+    expect(row?.disabled).toBe(false);
+    expect(row?.id).toBe('*a1');
+  });
+
+  it('case 4 - executing the whole provisioning twice: second run emits no add and no Duplicate Address', async () => {
+    const h = makeHarness();
+    const op1 = await applyWithFreshPreview(h);
+    expect(op1.status).toBe('COMPLETED');
+    expect(ntpAdds(h)).toHaveLength(2);
+
+    // Force a fresh discovery read for run 2 (a stale cache would hide the new rows)
+    h.discoverySvc.clearCache('tenant-1', 'dev-1');
+    const op2 = await applyWithFreshPreview(h);
+    expect(op2.status).toBe('COMPLETED');
+    expect(ntpAdds(h)).toHaveLength(2); // unchanged: run 2 planned zero NTP adds
+    expect(ntpSets(h)).toHaveLength(0);
+    expect(op2.failureReason ?? '').not.toContain('duplicate address');
+  });
+
+  it('case 4b - router state changed after the preview: apply is blocked by plan drift before any NTP add runs', async () => {
+    const h = makeHarness();
+    const preview = await h.facade.buildPreview('tenant-1', 'dev-1', makePreviewDto(), user);
+    // The router gains time.google.com after the plan was signed (stale plan scenario)
+    await h.client.runRawCommand(['/system/ntp/client/servers/add', '=address=time.google.com']);
+
+    await expect(
+      h.facade.applyProvisioning(
+        'tenant-1',
+        'dev-1',
+        makeApplyDto(preview.planToken),
+        user,
+        { asyncExecution: false },
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // Only the seeding call reached the router: the stale plan was never executed
+    expect(ntpAdds(h)).toHaveLength(1);
+    const rows = await h.client.listNtpServers();
+    expect(rows.filter((r: any) => r.address === 'time.google.com')).toHaveLength(1);
+  });
+
+  it('case 4c - discovery read failed but verification read works: duplicate accepted only after live verification', async () => {
+    const h = makeHarness({
+      ntpDiscoveryReadFails: true,
+      ntpServers: [{ id: '*a1', address: 'time.google.com', disabled: false }],
+    });
+    const op = await applyWithFreshPreview(h);
+
+    // UNKNOWN state made the plan emit the add; the duplicate was then reconciled
+    // through a real /print of the servers table instead of being blindly accepted.
+    expect(op.status).toBe('COMPLETED');
+    expect(op.failureReason ?? '').not.toContain('duplicate address');
+    expect(
+      h.executedWords.some((w) => w[0] === '/system/ntp/client/servers/print'),
+    ).toBe(true);
+    const rows = await h.client.listNtpServers();
+    expect(rows.filter((r: any) => r.address === 'time.google.com')).toHaveLength(1);
+  });
+
+  it('case 5 - NTP read failure: duplicate address is NOT accepted as success', async () => {
+    const h = makeHarness({
+      ntpReadFails: true,
+      ntpServers: [{ id: '*a1', address: 'time.google.com', disabled: false }],
+    });
+    const preview = await h.facade.buildPreview('tenant-1', 'dev-1', makePreviewDto(), user);
+    expect(preview.planToken).toBeDefined();
+
+    const op = await h.facade.applyProvisioning(
+      'tenant-1',
+      'dev-1',
+      makeApplyDto(preview.planToken),
+      user,
+      { asyncExecution: false },
+    );
+
+    expect(['FAILED', 'ROLLED_BACK']).toContain(op.status);
+    expect(op.failureReason).toContain('duplicate address');
+    expect(op.failureReason).toContain('لم يُعتبر نجاحاً');
+  });
+
+  it('case 6 - genuine add failure (permission): the real RouterOS error is surfaced', async () => {
+    const h = makeHarness({ ntpAddFailsWith: 'failure: not permitted (need write)' });
+    const op = await applyWithFreshPreview(h);
+
+    expect(['FAILED', 'ROLLED_BACK']).toContain(op.status);
+    expect(op.failureReason).toContain('not permitted');
+    expect(op.failureReason).not.toContain('duplicate address');
+  });
+});
+

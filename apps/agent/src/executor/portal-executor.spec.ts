@@ -83,4 +83,57 @@ describe('Hotspot Portal Command Executor (Task 5.1)', () => {
     expect(res.status).toBe('FAILED');
     expect(res.errorMessage).toContain('Invalid directory name');
   });
+
+  it('should forward overwriteConfirmed so re-publishing existing staging files succeeds only with consent', async () => {
+    const basePayload = {
+      directoryName: 'hotspot-repub',
+      files: [{ name: 'login.html', content: '<html><body><input name="username"></body></html>' }],
+      applyToProfile: 'hsprof1',
+    };
+    const makeCommand = (overwriteConfirmed: boolean, id: string): CommandItem => ({
+      id,
+      operationId: `op-${id}`,
+      type: AgentCommandType.HOTSPOT_PORTAL_PUBLISH,
+      payload: { ...basePayload, overwriteConfirmed },
+      expiresAt: new Date(Date.now() + 60000).toISOString(),
+      attempts: 0,
+    });
+
+    // First publish: staging is empty -> succeeds regardless of the flag
+    const first = await executor.execute(makeCommand(false, 'cmd-repub-1'));
+    expect(first.status).toBe('COMPLETED');
+
+    // Second publish without explicit consent -> worker refuses to overwrite
+    const second = await executor.execute(makeCommand(false, 'cmd-repub-2'));
+    expect(second.status).toBe('FAILED');
+    expect(second.errorMessage).toContain('Overwrite confirmation required');
+
+    // Third publish WITH overwriteConfirmed forwarded through the executor -> succeeds
+    const third = await executor.execute(makeCommand(true, 'cmd-repub-3'));
+    expect(third.status).toBe('COMPLETED');
+    expect(third.result!.published).toBe(true);
+    expect(third.result!.profileSwitchVerified).toBe(true);
+  });
+
+  it('should reject text files above the central size budget before touching the router', async () => {
+    const command: CommandItem = {
+      id: 'cmd-portal-budget',
+      operationId: 'op-portal-budget',
+      type: AgentCommandType.HOTSPOT_PORTAL_PUBLISH,
+      payload: {
+        directoryName: 'hotspot',
+        files: [
+          { name: 'login.html', content: '<html><body><input name="username"></body></html>' },
+          { name: 'big.css', content: `/* ${'x'.repeat(5000)} */` },
+        ],
+      },
+      expiresAt: new Date(Date.now() + 60000).toISOString(),
+      attempts: 0,
+    };
+
+    const res = await executor.execute(command);
+
+    expect(res.status).toBe('FAILED');
+    expect(res.errorMessage).toContain('exceeding the 4096-byte portal file budget');
+  });
 });

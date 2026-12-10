@@ -14,6 +14,13 @@ import type { IMikrotikClient } from '../../../core/mikrotik/interfaces/mikrotik
 import { isValidRouterOsId } from '../../../core/security/snapshot-integrity.util';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { DevicesService } from '../../devices/devices.service';
+import {
+  buildOutcome,
+  extractPlanExpectations,
+  plansConnectivity,
+  type PlanCheck,
+  type PingOutcome,
+} from '../../devices/services/provisioning-verification';
 import type { StartAutoProvisioningDto } from '../dto/auto-provisioning.dto';
 import type { AutoProvisioningPlan, PlannedCommandSpec } from '../interfaces/auto-provisioning.interface';
 import { maskExecutionWords } from '../utils/secret-redactor.util';
@@ -39,6 +46,16 @@ const READONLY_ROUTEROS_ATTRS = new Set([
   'slave',
   'inactive',
 ]);
+
+/** `overallStatus` values a LOCAL client verification report may declare. */
+const LOCAL_VERIFICATION_STATUSES = new Set([
+  'VERIFIED_READY',
+  'PARTIALLY_VERIFIED',
+  'VERIFICATION_FAILED',
+]);
+
+/** Check states allowed inside a LOCAL client verification report. */
+const LOCAL_CHECK_STATES = new Set(['VERIFIED', 'FAILED', 'UNKNOWN']);
 
 interface TrackedCreatedResource {
   order: number;
@@ -555,6 +572,40 @@ export class CommandExecutorService implements OnModuleInit {
               continue;
             }
 
+            // RouterOS `failure: duplicate address` is NEVER accepted as success on its own:
+            // it must be confirmed by re-reading the target table on the router.
+            if (/duplicate address/i.test(errMsg) && cmd.idempotent) {
+              const verdict = await this.verifyDuplicateAddressResolved(client, cmd);
+              if (verdict === 'VERIFIED') {
+                skippedCount++;
+                if (cmdLogId) {
+                  await this.loggerService.markCommandFinished(
+                    cmdLogId,
+                    'SKIPPED',
+                    dur,
+                    'ALREADY_EXISTS_VERIFIED',
+                    `${errMsg} — تم التحقق الفعلي من وجود العنصر على الراوتر.`,
+                  );
+                }
+                continue;
+              }
+              failedCount++;
+              stageError =
+                verdict === 'NOT_FOUND'
+                  ? `فشل تنفيذ [${cmd.commandMasked}]: تلقيت الخطأ "duplicate address" لكن التحقق الفعلي من الراوتر لم يجد العنصر المطلوب — لم يُعتبر نجاحاً. الخطأ الأصلي: ${errMsg}`
+                  : `فشل تنفيذ [${cmd.commandMasked}]: تلقيت الخطأ "duplicate address" وتعذر التحقق من حالة الراوتر (فشلت القراءة) — لم يُعتبر نجاحاً. الخطأ الأصلي: ${errMsg}`;
+              if (cmdLogId) {
+                await this.loggerService.markCommandFinished(
+                  cmdLogId,
+                  'FAILED',
+                  dur,
+                  undefined,
+                  stageError,
+                );
+              }
+              break;
+            }
+
             failedCount++;
             stageError = errMsg;
             if (cmdLogId) {
@@ -730,6 +781,145 @@ export class CommandExecutorService implements OnModuleInit {
     }
   }
 
+  /**
+   * Strictly parses the `checks` array of a LOCAL client verification report.
+   * Returns `null` for anything missing, empty or structurally invalid — an
+   * invalid report is never treated as success.
+   */
+  private parseLocalChecks(raw: unknown): PlanCheck[] | null {
+    if (!Array.isArray(raw) || raw.length === 0) return null;
+    const checks: PlanCheck[] = [];
+    for (const item of raw) {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) return null;
+      const c = item as Record<string, unknown>;
+      const key = c.key;
+      const state = c.state;
+      if (typeof key !== 'string' || key.length === 0) return null;
+      if (typeof state !== 'string' || !LOCAL_CHECK_STATES.has(state)) return null;
+      if (c.label !== undefined && typeof c.label !== 'string') return null;
+      if (c.detail !== undefined && typeof c.detail !== 'string') return null;
+      if (c.required !== undefined && typeof c.required !== 'boolean') return null;
+      checks.push({
+        key,
+        label: typeof c.label === 'string' && c.label.length > 0 ? c.label : key,
+        state: state as PlanCheck['state'],
+        detail: typeof c.detail === 'string' ? c.detail : '',
+        // Fail-closed: an omitted `required` flag counts as required.
+        required: c.required !== false,
+      });
+    }
+    return checks;
+  }
+
+  /**
+   * Fail-closed evaluation of the LOCAL client verification report.
+   *
+   * `clientRes.success === true` is NEVER sufficient on its own: the report
+   * must be explicit (present and an object), structurally valid (known
+   * `overallStatus`, non-empty `checks` with valid states, known `pingStatus`)
+   * and complete, and the shared plan-verification gate — `buildOutcome` from
+   * `devices/services/provisioning-verification.ts`, the exact same gate used
+   * by the CLOUD execution path and by the Flutter client — must re-confirm
+   * full success from the reported checks. Anything else is NOT a full
+   * success, so `VERIFIED_READY` is never returned for it.
+   */
+  private evaluateLocalVerification(
+    clientRes: Record<string, any>,
+    plan: AutoProvisioningPlan,
+  ): { fullSuccess: boolean; reason: string; verification: Record<string, any> } {
+    const raw = clientRes.verification;
+    const failureNote = clientRes.failureReason ? String(clientRes.failureReason) : undefined;
+
+    const failClosed = (reason: string) => ({
+      fullSuccess: false,
+      reason,
+      verification: {
+        internetReachable: false,
+        wanConfigured: false,
+        defaultRouteActive: false,
+        hotspotOperational: false,
+        securityPoliciesVerified: false,
+        pingPacketsReceived: 0,
+        overallStatus: 'VERIFICATION_FAILED',
+        diagnosticsMessage: failureNote || reason,
+        checks: [],
+        pingStatus: 'UNKNOWN',
+      } as Record<string, any>,
+    });
+
+    // 1) The report must be explicit: present and a plain object.
+    if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) {
+      return failClosed(
+        'لم يتم استلام تقرير تحقق صريح من التنفيذ المحلي (الحقل verification غائب أو ليس كائناً)؛ لا يمكن إعلان نجاح كامل.',
+      );
+    }
+
+    const declared = raw as Record<string, unknown>;
+    const declaredStatus = typeof declared.overallStatus === 'string' ? declared.overallStatus : '';
+
+    // 2) Structural validity: a known status, a non-empty `checks` list whose
+    //    entries all carry valid states, and a known ping state.
+    const checks = this.parseLocalChecks(declared.checks);
+    const pingState =
+      declared.pingStatus === undefined
+        ? 'UNKNOWN'
+        : typeof declared.pingStatus === 'string' && LOCAL_CHECK_STATES.has(declared.pingStatus)
+          ? declared.pingStatus
+          : null;
+
+    if (!LOCAL_VERIFICATION_STATUSES.has(declaredStatus) || checks === null || pingState === null) {
+      return failClosed(
+        'تقرير التحقق الوارد من التنفيذ المحلي غير صالح البنية (overallStatus أو checks أو pingStatus ناقصة/غير صالحة)؛ لا يمكن إعلان نجاح كامل.',
+      );
+    }
+
+    // 3) Re-confirm with the shared gate — the client's own declaration is
+    //    never trusted by itself.
+    const ping: PingOutcome = {
+      state: pingState as PingOutcome['state'],
+      packetsReceived:
+        typeof declared.pingPacketsReceived === 'number' ? declared.pingPacketsReceived : 0,
+      packetsSent: typeof declared.pingPacketsSent === 'number' ? declared.pingPacketsSent : 0,
+      detail: typeof declared.pingDetail === 'string' ? declared.pingDetail : '',
+    };
+    const planCommands = plan.stages.flatMap((stage) =>
+      stage.commands.map((cmd) => ({ command: cmd.executionWords.join(' ') })),
+    );
+    const pingRequired = plansConnectivity(extractPlanExpectations(planCommands));
+    const outcome = buildOutcome(checks, ping, pingRequired);
+
+    const fullSuccess =
+      clientRes.success === true &&
+      declaredStatus === 'VERIFIED_READY' &&
+      outcome.canDeclareFullSuccess;
+
+    // The server never reports VERIFIED_READY unless it declares full success.
+    const overallStatus = fullSuccess
+      ? 'VERIFIED_READY'
+      : outcome.overallStatus === 'VERIFIED_READY'
+        ? 'PARTIALLY_VERIFIED'
+        : outcome.overallStatus;
+
+    const reason = fullSuccess
+      ? ''
+      : declaredStatus !== 'VERIFIED_READY'
+        ? `حالة التحقق المعلنة (${declaredStatus}) لا تسمح بإعلان نجاح كامل بعد التنفيذ المحلي.`
+        : `تعذر إعلان نجاح كامل بعد التنفيذ المحلي: ${outcome.diagnosticsMessage}`;
+
+    return {
+      fullSuccess,
+      reason,
+      verification: {
+        ...declared,
+        overallStatus,
+        diagnosticsMessage:
+          typeof declared.diagnosticsMessage === 'string' && declared.diagnosticsMessage.length > 0
+            ? declared.diagnosticsMessage
+            : outcome.diagnosticsMessage,
+      },
+    };
+  }
+
   private async handleLocalExecutionResult(params: {
     operationId: string;
     startMs: number;
@@ -758,14 +948,17 @@ export class CommandExecutorService implements OnModuleInit {
     const isSuccess = clientRes.success === true;
     const failureReason = clientRes.failureReason ? String(clientRes.failureReason) : undefined;
     const executedStages = Array.isArray(clientRes.executedStages) ? clientRes.executedStages : [];
-    const verification = clientRes.verification || {
-      overallStatus: isSuccess ? 'VERIFIED_READY' : 'VERIFICATION_FAILED',
-      diagnosticsMessage: failureReason || (isSuccess ? 'تم تطبيق البرمجة بنجاح محلياً.' : 'فشل التطبيق محلياً.'),
-    };
+
+    // Fail-closed LOCAL gate: a `success: true` flag alone can NEVER produce
+    // VERIFIED_READY, COMPLETED or ONLINE — the report must be explicit,
+    // structurally valid and complete, and re-confirmed by the shared gate.
+    const verdict = this.evaluateLocalVerification(clientRes, plan);
+    const verification = verdict.verification;
 
     try {
       if (isSuccess) {
-        // Mark all steps in the plan as COMPLETED
+        // Record the client-reported execution only. Steps and command logs
+        // mirror the CLOUD path: they describe execution, never readiness.
         for (const [stageName, stepId] of stepIdByStage.entries()) {
           const executed = executedStages.find((s: any) => s.stage === stageName);
           await this.prisma.provisioningStep
@@ -792,7 +985,9 @@ export class CommandExecutorService implements OnModuleInit {
             })
             .catch(() => {});
         }
+      }
 
+      if (verdict.fullSuccess) {
         await this.prisma.provisioningOperation.update({
           where: { id: operationId },
           data: {
@@ -837,6 +1032,29 @@ export class CommandExecutorService implements OnModuleInit {
             },
           })
           .catch(() => {});
+      } else if (isSuccess) {
+        // The client reported that the commands were executed, but the
+        // verification report is missing, structurally invalid or incomplete.
+        // Fail-closed: the operation is FAILED, the device is never promoted
+        // to ONLINE, VERIFIED_READY is never persisted, and the state cache is
+        // not cleared (the router state was not proven).
+        await this.prisma.provisioningOperation.update({
+          where: { id: operationId },
+          data: {
+            status: 'FAILED',
+            failureReason: verdict.reason,
+            verificationResult: verification as any,
+            succeededCommands: plan.totalPlannedCommands,
+            failedCommands: 0,
+            skippedCommands: 0,
+            completedAt: new Date(),
+            durationMs: Math.max(Date.now() - startMs, 1),
+          },
+        });
+
+        this.logger.warn(
+          `LOCAL verification gate blocked success for operation ${operationId}: ${verdict.reason}`,
+        );
       } else {
         const failedStageName = clientRes.failedStage || 'EXECUTION';
         const stepId = stepIdByStage.get(failedStageName);
@@ -1086,6 +1304,38 @@ export class CommandExecutorService implements OnModuleInit {
       }
     } catch {}
     return undefined;
+  }
+
+  /**
+   * Re-reads the target table after a RouterOS `failure: duplicate address` error and
+   * reports whether the exact target of the failed `/add` really exists on the router:
+   *  - 'VERIFIED'  -> row found: the duplicate is genuine, the desired state already holds
+   *  - 'NOT_FOUND' -> table readable but row absent: a real failure, must not be success
+   *  - 'UNKNOWN'   -> table unreadable (or command not address-verifiable): must not be success
+   */
+  private async verifyDuplicateAddressResolved(
+    client: IMikrotikClient,
+    cmd: PlannedCommandSpec,
+  ): Promise<'VERIFIED' | 'NOT_FOUND' | 'UNKNOWN'> {
+    const cmdPath = cmd.executionWords[0] || '';
+    if (!cmdPath.endsWith('/add') || typeof client.runRawCommand !== 'function') {
+      return 'UNKNOWN';
+    }
+    const basePath = cmdPath.replace(/\/add$/, '');
+    const attrs = new Map<string, string>();
+    for (const w of cmd.executionWords.slice(1)) {
+      if (!w.startsWith('=')) continue;
+      const idx = w.indexOf('=', 1);
+      if (idx > 1) attrs.set(w.slice(1, idx), w.slice(idx + 1));
+    }
+    const address = attrs.get('address');
+    if (!address) return 'UNKNOWN';
+    try {
+      const rows = this.normalizeRawPrintRows(await client.runRawCommand([`${basePath}/print`]));
+      return rows.some((row) => row.address === address) ? 'VERIFIED' : 'NOT_FOUND';
+    } catch {
+      return 'UNKNOWN';
+    }
   }
 
   private async executeSingleCommandWithTimeoutAndSafeRetry(

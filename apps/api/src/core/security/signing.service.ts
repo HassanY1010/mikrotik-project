@@ -5,6 +5,13 @@ import * as crypto from 'crypto';
 export interface PlanSignPayload {
   tenantId: string;
   deviceId: string;
+  /**
+   * Target router address/host this plan was composed for. It is part of the
+   * canonical payload so a signature produced for one device cannot be
+   * replayed against another host. Optional to keep already-issued tokens
+   * verifiable; when absent it contributes the stable marker `none`.
+   */
+  host?: string;
   sessionId?: string;
   nonce?: string;
   fencingToken?: string;
@@ -82,6 +89,10 @@ export class PlanSigningService {
       'SUDAFI-PLAN-V1',
       payload.tenantId,
       payload.deviceId,
+      // Router address this plan was signed for. `none` keeps previously
+      // issued tokens structurally valid, but any host provided here is
+      // covered by the Ed25519 signature and must match at apply time.
+      (payload.host || '').trim() || 'none',
       payload.sessionId || 'session-default',
       payload.nonce || 'none',
       payload.fencingToken || '0',

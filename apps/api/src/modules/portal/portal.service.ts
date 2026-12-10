@@ -25,6 +25,7 @@ import {
   AgentCommandType,
   HotspotPortalFile,
   HotspotInspectionResult,
+  PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES,
 } from '@mikrotik-saas/shared-types';
 
 @Injectable()
@@ -432,9 +433,17 @@ export class PortalService {
     files?: HotspotPortalFile[];
     requiresLocalExecution?: boolean;
     profileUpdated?: string;
+    profileSwitchVerified?: boolean;
+    profileUpdatedHtmlDirectory?: string;
+    profileResolution?: 'requested' | 'active-server' | 'canonical' | 'none';
+    loginHtmlExpectedBytes?: number;
+    loginHtmlVerifiedBytes?: number;
     originalProfileName?: string;
     originalHtmlDirectory?: string;
+    originalHtmlDirectoryOverride?: string;
     rollbackSupported?: boolean;
+    rollbackAttempted?: boolean;
+    rollbackVerified?: boolean;
     message: string;
   }> {
     // 1. Strict Tenant Device Ownership Check
@@ -576,6 +585,29 @@ export class PortalService {
       filesToWrite = bundle.files;
     }
 
+    // 2b. Central size budget gate (UTF-8 BYTES, never characters): reject any
+    // text file above the protective RouterOS content ceiling BEFORE upload so
+    // it can never be silently truncated. Binary (base64) files are exempt and
+    // rely on post-upload byte-size verification instead. No auto-trimming.
+    for (const f of filesToWrite) {
+      if (f.encoding === 'base64') continue;
+      const actualBytes = Buffer.byteLength(f.content ?? '', 'utf8');
+      if (actualBytes > PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES) {
+        throw new BadRequestException({
+          code: 'PORTAL_FILE_SIZE_EXCEEDED',
+          message: `حجم الملف "${f.name}" (${actualBytes} بايت UTF-8) يتجاوز الميزانية الآمنة (${PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES} بايت) المسموحة لرفع ملفات الصفحة إلى RouterOS. لم يتم الرفع لمنع الاقتطاع الصامت — يرجى تقليل المحتوى (مثل customCss) والمحاولة مجدداً.`,
+          fileName: f.name,
+          actualBytes,
+          allowedBytes: PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES,
+        });
+      }
+    }
+
+    const loginHtmlFile = filesToWrite.find((f) => f.name.toLowerCase().endsWith('login.html'));
+    const loginHtmlExpectedBytes = loginHtmlFile
+      ? Buffer.byteLength(loginHtmlFile.content ?? '', 'utf8')
+      : undefined;
+
     const baseDir = dto.directoryName?.trim() || 'hotspot';
     if (!/^[a-zA-Z0-9_-]+$/.test(baseDir)) {
       throw new BadRequestException('اسم مجلد الراوتر يجب أن يكون حروف وأرقام إنجليزية بدون مسافات أو رموز خاصة');
@@ -599,6 +631,7 @@ export class PortalService {
         filesCount: filesToWrite.length,
         files: filesToWrite,
         requiresLocalExecution: true,
+        loginHtmlExpectedBytes,
         message:
           'تم تجهيز ملفات الصفحة بنجاح. الراوتر متصل محلياً؛ سيتم رفع الملفات مباشرة من الهاتف عبر الشبكة المحلية.',
       };
@@ -613,10 +646,12 @@ export class PortalService {
         // 3a. Flash Storage & Directory Discovery
         let hasFlash = false;
         let allFileRecs: any[] = [];
+        let initialFileListOk = false;
         try {
           const existingFilesRes = await client.executeCommand(['/file/print']);
           allFileRecs = existingFilesRes.filter((r: any) => r.type === '!re');
           hasFlash = allFileRecs.some((r: any) => (r.attributes['name'] ?? '').startsWith('flash/'));
+          initialFileListOk = true;
         } catch {
           // Non-fatal, assume standard filesystem
         }
@@ -639,10 +674,15 @@ export class PortalService {
           });
         }
 
-        // 3c. Capture and Preserve Exact Original Profile Configuration
+        // 3c. Unified target-profile resolution (mirrored in Agent & Flutter paths):
+        //     requested -> active-server -> canonical('Mikrotik' | 'default' | first) -> none.
+        //     'none' is a hard failure: publishing without activating a profile would
+        //     be a false success (files uploaded but never served).
         let originalProfileName: string | undefined;
         let originalHtmlDirectory: string | undefined;
+        let originalHtmlDirectoryOverride = '';
         let targetProfileId: string | undefined;
+        let profileResolution: 'requested' | 'active-server' | 'canonical' | 'none' = 'none';
 
         try {
           const profRes = await client.executeCommand(['/ip/hotspot/profile/print']);
@@ -662,27 +702,70 @@ export class PortalService {
             if (match) {
               originalProfileName = match.attributes['name'];
               originalHtmlDirectory = match.attributes['html-directory'] ?? 'hotspot';
+              originalHtmlDirectoryOverride = (match.attributes['html-directory-override'] ?? '').trim();
               targetProfileId = match.attributes['.id'];
+              profileResolution = 'requested';
+            } else {
+              this.logger.warn(
+                `applyToProfile "${dto.applyToProfile}" not found on router ${device.name}; falling back to deterministic discovery.`,
+              );
             }
           }
-          
+
           if (!targetProfileId && activeServerProfileName) {
             const activeMatch = profRecs.find((r: any) => r.attributes['name'] === activeServerProfileName);
             if (activeMatch) {
               originalProfileName = activeMatch.attributes['name'];
               originalHtmlDirectory = activeMatch.attributes['html-directory'] ?? 'hotspot';
+              originalHtmlDirectoryOverride = (activeMatch.attributes['html-directory-override'] ?? '').trim();
               targetProfileId = activeMatch.attributes['.id'];
+              profileResolution = 'active-server';
             }
           }
 
           if (!targetProfileId && profRecs.length > 0) {
-            const canonicalMatch = profRecs.find((r: any) => r.attributes['name'] === 'Mikrotik') || profRecs[0];
+            const canonicalMatch =
+              profRecs.find((r: any) => r.attributes['name'] === 'Mikrotik') ||
+              profRecs.find((r: any) => r.attributes['name'] === 'default') ||
+              profRecs[0];
             originalProfileName = canonicalMatch.attributes['name'];
             originalHtmlDirectory = canonicalMatch.attributes['html-directory'] ?? 'hotspot';
+            originalHtmlDirectoryOverride = (canonicalMatch.attributes['html-directory-override'] ?? '').trim();
             targetProfileId = canonicalMatch.attributes['.id'];
+            profileResolution = 'canonical';
           }
         } catch (profErr) {
           this.logger.warn(`Could not read original hotspot profiles: ${profErr}`);
+        }
+
+        if (!targetProfileId || !originalProfileName) {
+          throw new BadGatewayException(
+            `تعذر تحديد أي Hotspot Profile على الراوتر (${device.name}) — لم يتم تغيير html-directory ولن يُعلَّم النشر كناجح. تأكد من وجود إعداد Hotspot على الراوتر ثم أعد المحاولة.`,
+          );
+        }
+
+        // 3c-2. html-directory-override gate (P0): RouterOS serves the login
+        // pages from html-directory-override when it is set AND its directory
+        // exists — changing html-directory alone would then be a false success.
+        // The override is a user setting: we never clear or change it silently,
+        // so an active override is a hard rejection with an explicit message.
+        // If the file listing is unavailable we cannot prove the override
+        // directory is absent, so we fail closed rather than risk a false success.
+        if (originalHtmlDirectoryOverride) {
+          const overrideExists =
+            !initialFileListOk ||
+            allFileRecs.some((r: any) => {
+              const n = r.attributes['name'] ?? '';
+              return n === originalHtmlDirectoryOverride || n.startsWith(`${originalHtmlDirectoryOverride}/`);
+            });
+          if (overrideExists) {
+            throw new ConflictException({
+              code: 'HTML_DIRECTORY_OVERRIDE_ACTIVE',
+              message: `لا يمكن النشر بأمان: البروفايل (${originalProfileName}) يستخدم html-directory-override=(${originalHtmlDirectoryOverride}) وهو مجلد موجود، لذا Hotspot يخدم صفحات الدخول منه ولا يكفي تغيير html-directory. لم يتم تغيير أي إعدادات وتجاوز الدليل (override) بقي كما هو. أزل أو افرغ html-directory-override يدوياً من الراوتر ثم أعد النشر.`,
+              profileName: originalProfileName,
+              htmlDirectoryOverride: originalHtmlDirectoryOverride,
+            });
+          }
         }
 
         // 3d. Upload Files to Staging Directory (Lossless Binary Support)
@@ -729,8 +812,15 @@ export class PortalService {
           filesWritten.push(file.name);
         }
 
-        // 3e. Comprehensive Post-upload Verification in Staging
+        // 3e. Comprehensive Post-upload Verification in Staging.
+        // Fail-closed rules (P1): the file MUST exist at its full path inside
+        // the target staging directory (never a basename fallback — a root file
+        // with the same name must not satisfy the check), RouterOS MUST return
+        // a `size` attribute (missing size = failed verification, not a pass),
+        // and the reported size MUST equal the exact UTF-8 byte length sent.
         const filesVerified: string[] = [];
+        let loginHtmlVerifiedBytes: number | undefined;
+        let postFileNames: string[] = [];
         try {
           const postFileRes = await client.executeCommand(['/file/print']);
           const postRecs = postFileRes.filter((r: any) => r.type === '!re');
@@ -741,27 +831,58 @@ export class PortalService {
             const fSize = parseInt(pr.attributes['size'] ?? '0', 10);
             postFilesMap.set(fName, { size: fSize, hasSizeAttr });
           }
+          postFileNames = Array.from(postFilesMap.keys());
 
           for (const file of filesToWrite) {
             const fullStagingPath = `${stagingDir}/${file.name}`;
-            const entry = postFilesMap.get(fullStagingPath) ?? postFilesMap.get(file.name);
-            if (!entry) continue;
-            if (entry.hasSizeAttr) {
-              const expectedBytes =
-                file.encoding === 'base64'
-                  ? Buffer.from(file.content ?? '', 'base64').length
-                  : Buffer.byteLength(file.content ?? '', 'utf8');
-              if (entry.size <= 0 || (expectedBytes > 0 && entry.size < expectedBytes)) {
+            const entry = postFilesMap.get(fullStagingPath);
+            if (!entry) {
+              throw new BadGatewayException({
+                code: 'PORTAL_FILE_NOT_FOUND_IN_TARGET_DIR',
+                message: `الملف (${file.name}) لم يتم العثور عليه داخل المجلد المستهدف (${fullStagingPath}) بعد الرفع — رُفض التحقق (لا يُقبل الوجود في مسار آخر). لم يتم تغيير html-directory ولن يُعلَّم النشر كناجح.`,
+              });
+            }
+            if (!entry.hasSizeAttr) {
+              throw new BadGatewayException({
+                code: 'PORTAL_FILE_SIZE_MISSING',
+                message: `لم يرجع RouterOS حقل size للملف (${fullStagingPath}) — رُفض التحقق (fail-closed: الوجود وحده ليس دليلاً على سلامة المحتوى). لم يتم تغيير html-directory ولن يُعلَّم النشر كناجح.`,
+              });
+            }
+            const expectedBytes =
+              file.encoding === 'base64'
+                ? Buffer.from(file.content ?? '', 'base64').length
+                : Buffer.byteLength(file.content ?? '', 'utf8');
+            if (entry.size !== expectedBytes) {
+              if (entry.size < expectedBytes) {
                 throw new BadGatewayException(
                   `الملف (${file.name}) رُفع بحجم ناقص على الراوتر (${entry.size} من أصل ${expectedBytes} بايت). تم إلغاء تفعيل البروفايل لضمان سلامة صفحة الدخول.`,
                 );
               }
+              throw new BadGatewayException(
+                `الملف (${file.name}) رُفع بحجم غير مطابق على الراوتر (${entry.size} بدل ${expectedBytes} بايت). تم إلغاء تفعيل البروفايل لضمان سلامة صفحة الدخول.`,
+              );
+            }
+            if (file.name.toLowerCase().endsWith('login.html')) {
+              loginHtmlVerifiedBytes = entry.size;
             }
             filesVerified.push(file.name);
           }
+
+          // No false success: every uploaded file must have been found and
+          // verified on the router before the profile is allowed to switch.
+          if (filesVerified.length < filesToWrite.length) {
+            throw new BadGatewayException(
+              `التحقق المرحلي غير مكتمل: تم التحقق من ${filesVerified.length} من أصل ${filesToWrite.length} ملفات. لم يتم تغيير html-directory ولن يُعلَّم النشر كناجح.`,
+            );
+          }
         } catch (verifErr) {
           if (verifErr instanceof BadGatewayException) throw verifErr;
-          filesVerified.push(...filesWritten);
+          // Fail-closed: an unexpected verification error (e.g. the file listing
+          // itself failed) must never be treated as a successful verification.
+          throw new BadGatewayException({
+            code: 'PORTAL_VERIFY_FAILED',
+            message: `فشل التحقق من الملفات المرفوعة على الراوتر: ${verifErr instanceof Error ? verifErr.message : String(verifErr)}. لم يتم تغيير html-directory ولن يُعلَّم النشر كناجح.`,
+          });
         }
 
         if (filesVerified.length < filesWritten.length) {
@@ -770,8 +891,13 @@ export class PortalService {
           );
         }
 
-        // 3f. Atomic HotSpot Profile Activation (Only after 100% verification)
+        // 3f. Atomic HotSpot Profile Activation with READ-BACK VERIFICATION
+        // (only after 100% file verification; success is never claimed without
+        // re-reading BOTH html-directory and html-directory-override from the
+        // router and confirming the directory Hotspot will actually serve from)
         let profileUpdated: string | undefined;
+        let profileSwitchVerified = false;
+        let profileUpdatedHtmlDirectory: string | undefined;
         if (targetProfileId && originalProfileName) {
           try {
             const setRes = await client.executeCommand([
@@ -783,23 +909,77 @@ export class PortalService {
             if (trap) {
               throw new Error(trap.attributes['message'] ?? 'Trap error on profile set');
             }
+
+            // Read-after-write: re-read the profile and confirm both values.
+            const verifyRes = await client.executeCommand(['/ip/hotspot/profile/print']);
+            const verifyRec = verifyRes
+              .filter((r: any) => r.type === '!re')
+              .find((r: any) => r.attributes['.id'] === targetProfileId);
+            const readBack = verifyRec?.attributes['html-directory'];
+            const readBackOverride = (verifyRec?.attributes['html-directory-override'] ?? '').trim();
+            // The directory Hotspot will ACTUALLY serve from: an existing
+            // html-directory-override always wins over html-directory.
+            const overrideActiveNow =
+              readBackOverride.length > 0 &&
+              postFileNames.some((n) => n === readBackOverride || n.startsWith(`${readBackOverride}/`));
+            const servedDirectory = overrideActiveNow ? readBackOverride : readBack;
+            if (readBack !== stagingDir || servedDirectory !== stagingDir) {
+              throw new Error(
+                `read-back mismatch: html-directory="${readBack ?? 'غير متاح'}", html-directory-override="${readBackOverride || 'فارغ'}", المجلد الفعلي الذي سيقدمه Hotspot="${servedDirectory ?? 'غير متاح'}" بدلاً من "${stagingDir}"`,
+              );
+            }
+
             profileUpdated = originalProfileName;
+            profileSwitchVerified = true;
+            profileUpdatedHtmlDirectory = readBack;
           } catch (switchErr) {
-            // Immediate Rollback Attempt
+            // Verified rollback (P0): restore the ORIGINAL value, then READ IT
+            // BACK and compare. A rollback is never "successful" merely because
+            // the set command was sent, and a restore failure is never hidden
+            // behind an empty catch or a "preserved" claim without proof.
+            let rollbackAttempted = false;
+            let rollbackVerified = false;
+            let rollbackReadBack: string | undefined;
+            let rollbackError: string | undefined;
             if (originalHtmlDirectory) {
+              rollbackAttempted = true;
               try {
-                await client.executeCommand([
+                const restoreRes = await client.executeCommand([
                   '/ip/hotspot/profile/set',
                   `=.id=${targetProfileId}`,
                   `=html-directory=${originalHtmlDirectory}`,
                 ]);
-              } catch {
-                // Ignore rollback secondary error
+                const restoreTrap = restoreRes.find((r: any) => r.type === '!trap');
+                if (restoreTrap) {
+                  throw new Error(restoreTrap.attributes['message'] ?? 'Trap error on rollback set');
+                }
+                const rbRes = await client.executeCommand(['/ip/hotspot/profile/print']);
+                const rbRec = rbRes
+                  .filter((r: any) => r.type === '!re')
+                  .find((r: any) => r.attributes['.id'] === targetProfileId);
+                rollbackReadBack = rbRec?.attributes['html-directory'];
+                rollbackVerified = rollbackReadBack === originalHtmlDirectory;
+                if (!rollbackVerified) {
+                  rollbackError = `القراءة بعد الاستعادة "${rollbackReadBack ?? 'غير متاح'}" لا تطابق القيمة الأصلية "${originalHtmlDirectory}"`;
+                }
+              } catch (restoreErr) {
+                rollbackVerified = false;
+                rollbackError = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
               }
             }
-            throw new BadGatewayException(
-              `فشل تفعيل البروفايل (${originalProfileName}) إلى المجلد الجديد: ${switchErr}. تم إبقاء الإعدادات الأصلية (${originalHtmlDirectory}) دون تغيير.`,
-            );
+            const rollbackMessage = !rollbackAttempted
+              ? 'لم تُحاوَل الاستعادة لعدم توفر قيمة أصلية محفوظة.'
+              : rollbackVerified
+                ? `تمت استعادة الإعداد الأصلي (${originalHtmlDirectory}) والتحقق منها بالقراءة بعد الاستعادة.`
+                : `تنبيه: تعذر إثبات استعادة الإعداد الأصلي (${originalHtmlDirectory}) — ${rollbackError ?? 'لم تتطابق القراءة بعد الاستعادة'} — قد يبقى الراوتر على إعداد غير متوقع (rollbackVerified=false).`;
+            throw new BadGatewayException({
+              code: 'PROFILE_SWITCH_FAILED',
+              message: `فشل تفعيل البروفايل (${originalProfileName}) إلى المجلد الجديد: ${switchErr}. ${rollbackMessage}`,
+              rollbackAttempted,
+              rollbackVerified,
+              originalHtmlDirectory,
+              rollbackReadBackHtmlDirectory: rollbackReadBack,
+            });
           }
         }
 
@@ -809,6 +989,13 @@ export class PortalService {
           template.publishedDeviceId = deviceId;
           store.set(template.id, template);
         }
+
+        const resolutionNote =
+          profileResolution === 'requested'
+            ? ''
+            : profileResolution === 'active-server'
+              ? ` (البروفايل المطلوب غير موجود؛ تم استخدام البروفايل النشط تلقائياً)`
+              : ` (تم استخدام بروفايل مرجعي: ${originalProfileName})`;
 
         return {
           operationId,
@@ -820,10 +1007,21 @@ export class PortalService {
           filesWritten,
           filesVerified,
           profileUpdated,
+          profileSwitchVerified,
+          profileUpdatedHtmlDirectory,
+          profileResolution,
+          loginHtmlExpectedBytes,
+          loginHtmlVerifiedBytes,
           originalProfileName,
           originalHtmlDirectory,
+          originalHtmlDirectoryOverride,
           rollbackSupported: Boolean(originalProfileName && originalHtmlDirectory),
-          message: `تم رفع ${filesWritten.length} ملف مرحلياً والتحقق منها بنسبة 100% في (${stagingDir}) وتفعيل بروفايل (${profileUpdated ?? 'الافتراضي'}). تم حفظ الإعدادات السابقة (${originalHtmlDirectory ?? 'hotspot'}) للتراجع الفوري عند الحاجة.`,
+          // No rollback was needed on the success path (nothing to restore).
+          rollbackAttempted: false,
+          // Only meaningful when rollbackAttempted is true; never claimed
+          // without a post-restore read-back.
+          rollbackVerified: false,
+          message: `تم رفع ${filesWritten.length} ملف مرحلياً والتحقق منها بنسبة 100% في (${stagingDir})، وتم التحقق بقراءة القيمتين (html-directory و html-directory-override) بعد التغيير للتأكد أن المجلد الذي سيقدمه Hotspot هو (${stagingDir}) للبروفايل (${profileUpdated ?? 'غير محدد'})${resolutionNote}. تم حفظ الإعدادات السابقة (${originalHtmlDirectory ?? 'hotspot'}) للتراجع الفوري عند الحاجة.`,
         };
       } catch (directErr) {
         if (
@@ -864,6 +1062,7 @@ export class PortalService {
         status: 'PENDING',
         directoryName: baseDir,
         filesCount: filesToWrite.length,
+        loginHtmlExpectedBytes,
         message: `تم جدولة نشر صفحة الدخول إلى الراوتر (${device.name}) بنجاح. حالة الأمر: قيد الانتظار (PENDING)`,
       };
     } catch (queueErr: any) {

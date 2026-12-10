@@ -7,6 +7,7 @@ import type {
   RouterDhcpClientItem,
   RouterInterfaceItem,
   RouterIpAddressItem,
+  RouterNtpServerItem,
   RouterRouteItem,
   RouterHotspotServerItem,
 } from '../../../core/mikrotik/interfaces/mikrotik-client.interface';
@@ -283,6 +284,32 @@ export class RouterDiscoveryEngineService {
       connectionProtocol: meta.useRest ? 'REST' : 'API',
     });
 
+    // NTP servers table (ROS7 `/system/ntp/client/servers`) — read only after osFamily
+    // is known, because ROS6 has no such table (NOT_APPLICABLE rather than failed).
+    // Any failure marks the state as UNKNOWN (ntpServersReadFailed) so planners can
+    // never mistake "could not read" for "router has no NTP servers".
+    const ntpQueryFn:
+      | (() => Promise<RouterNtpServerItem[]>)
+      | undefined =
+      osFamily === 'ROS7'
+        ? client.listNtpServers
+          ? () => client.listNtpServers!()
+          : () =>
+              Promise.reject(
+                new Error('العميل الحالي لا يدعم استعلام جدول خوادم NTP (ntpServers).'),
+              )
+        : undefined;
+    const ntpServers = ntpQueryFn
+      ? await runTimedQuery<RouterNtpServerItem[] | undefined>(
+          'ntpServers',
+          ntpQueryFn,
+          undefined,
+          false,
+        )
+      : undefined;
+    const ntpServersReadFailed =
+      osFamily === 'ROS7' && failedOptionalQueries.includes('ntpServers');
+
     const deviceMetadata: DiscoveredDeviceMetadata = {
       deviceId: meta.id,
       deviceName: meta.name,
@@ -349,6 +376,8 @@ export class RouterDiscoveryEngineService {
       queueTypes,
       schedulers,
       existingBackups,
+      ntpServers,
+      ntpServersReadFailed,
       discoveryCompleteness: {
         isComplete: failedCoreQueries.length === 0,
         failedCoreQueries,
@@ -430,6 +459,9 @@ export class RouterDiscoveryEngineService {
     const queueTypes = Array.isArray(snapshot.queueTypes) ? snapshot.queueTypes : [];
     const schedulers = Array.isArray(snapshot.schedulers) ? snapshot.schedulers : [];
     const existingBackups = Array.isArray(snapshot.existingBackups) ? snapshot.existingBackups : [];
+    // NTP servers: only present when the client snapshot actually carried them.
+    // A snapshot without the field means UNKNOWN state on ROS7 (never "no servers").
+    const ntpServers = Array.isArray(snapshot.ntpServers) ? snapshot.ntpServers : undefined;
     const identity = snapshot.identity || meta.name;
 
     const { osFamily, majorVersion, minorVersion } = this.capabilityService.parseRouterOsVersion(
@@ -513,6 +545,8 @@ export class RouterDiscoveryEngineService {
       queueTypes,
       schedulers,
       existingBackups,
+      ntpServers,
+      ntpServersReadFailed: capabilities.osFamily === 'ROS7' && ntpServers === undefined,
       discoveryCompleteness: {
         isComplete: true,
         failedCoreQueries: [],

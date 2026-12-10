@@ -447,6 +447,8 @@ export class ConfigurationPlannerService {
     const signedToken = this.planSigningService.signPlan({
       tenantId,
       deviceId: discovery.device.deviceId,
+      // Bind the signed plan to the exact router address it was built for.
+      host: (discovery.device.host || '').trim(),
       sessionId,
       nonce,
       snapshotHash: discovery.snapshotHash,
@@ -490,6 +492,7 @@ export class ConfigurationPlannerService {
       planToken: {
         tenantId,
         deviceId: discovery.device.deviceId,
+        host: (discovery.device.host || '').trim(),
         sessionId,
         nonce,
         planHash: planDigest,

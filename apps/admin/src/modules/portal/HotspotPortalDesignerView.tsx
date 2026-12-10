@@ -348,6 +348,49 @@ export const HotspotPortalDesignerView: React.FC = () => {
     }
   };
 
+  // Detect overwrite-protection conflicts raised either synchronously by the
+  // API (direct path) or asynchronously by the Agent (staging files present).
+  const needsOverwriteConfirmation = (message?: string | null, data?: unknown): boolean => {
+    const payload = data as { code?: string; error?: { code?: string } } | undefined;
+    if (payload?.code === 'OVERWRITE_CONFIRMATION_REQUIRED' || payload?.error?.code === 'OVERWRITE_CONFIRMATION_REQUIRED') {
+      return true;
+    }
+    return Boolean(
+      message &&
+        (/OVERWRITE_CONFIRMATION_REQUIRED/i.test(message) ||
+          /Overwrite confirmation required/i.test(message) ||
+          message.includes('تأكيد الاستبدال')),
+    );
+  };
+
+  const OVERWRITE_CONFIRM_PROMPT =
+    'يوجد ملفات سابقة في مجلد النشر على الراوتر. هل تريد تأكيد استبدالها بالمحتوى الجديد؟';
+
+  // Publish to Router via LAN Agent (optionally with explicit overwrite consent)
+  const dispatchPublish = async (overwriteConfirmed: boolean) => {
+    const res = await apiClient.post<{
+      operationId: string;
+      queuedCommandId: string;
+      status: string;
+      message: string;
+    }>(`/portal/devices/${selectedDeviceId}/publish`, {
+      templateId: templateId || undefined,
+      directoryName: targetDirectory || 'hotspot',
+      applyToProfile: applyToProfile || undefined,
+      overwriteConfirmed: overwriteConfirmed || undefined,
+    });
+
+    const cmdId = res?.queuedCommandId || res?.operationId;
+    setToastMessage({ text: 'تم إرسال أمر النشر إلى طابور الوكيل بنجاح! جاري المتابعة...', type: 'success' });
+
+    // Poll command status
+    if (cmdId) {
+      pollCommandStatus(cmdId, overwriteConfirmed);
+    } else {
+      setIsPublishing(false);
+    }
+  };
+
   // Publish to Router via LAN Agent
   const handlePublishToRouter = async () => {
     if (!selectedDeviceId) {
@@ -362,33 +405,28 @@ export const HotspotPortalDesignerView: React.FC = () => {
       await handleSaveTemplate();
 
       // 2. Dispatch publish command to API -> Agent queue
-      const res = await apiClient.post<{
-        operationId: string;
-        queuedCommandId: string;
-        status: string;
-        message: string;
-      }>(`/portal/devices/${selectedDeviceId}/publish`, {
-        templateId: templateId || undefined,
-        directoryName: targetDirectory || 'hotspot',
-        applyToProfile: applyToProfile || undefined,
-      });
-
-      const cmdId = res?.queuedCommandId || res?.operationId;
-      setToastMessage({ text: 'تم إرسال أمر النشر إلى طابور الوكيل بنجاح! جاري المتابعة...', type: 'success' });
-
-      // Poll command status
-      if (cmdId) {
-        pollCommandStatus(cmdId);
-      } else {
-        setIsPublishing(false);
-      }
+      await dispatchPublish(false);
     } catch (err: any) {
+      // Overwrite protection: ask for explicit consent, then retry once
+      if (
+        needsOverwriteConfirmation(err?.message, err?.data) &&
+        window.confirm(OVERWRITE_CONFIRM_PROMPT)
+      ) {
+        try {
+          await dispatchPublish(true);
+          return;
+        } catch (retryErr: any) {
+          setToastMessage({ text: retryErr.message || 'فشل في نشر التصميم إلى الراوتر', type: 'error' });
+          setIsPublishing(false);
+          return;
+        }
+      }
       setToastMessage({ text: err.message || 'فشل في نشر التصميم إلى الراوتر', type: 'error' });
       setIsPublishing(false);
     }
   };
 
-  const pollCommandStatus = (cmdId: string) => {
+  const pollCommandStatus = (cmdId: string, overwriteConfirmed = false) => {
     let attempts = 0;
     const interval = setInterval(async () => {
       attempts++;
@@ -400,9 +438,25 @@ export const HotspotPortalDesignerView: React.FC = () => {
           if (cmd.status === 'COMPLETED') {
             clearInterval(interval);
             setIsPublishing(false);
-            setToastMessage({ text: 'اكتمل نشر صفحة تسجيل الدخول على الراوتر بنجاح! (COMPLETED)', type: 'success' });
+            const result = cmd.result as Record<string, any> | null | undefined;
+            const successText =
+              result?.message && typeof result.message === 'string'
+                ? result.message
+                : 'اكتمل نشر صفحة تسجيل الدخول على الراوتر بنجاح! (COMPLETED)';
+            setToastMessage({ text: successText, type: 'success' });
           } else if (cmd.status === 'FAILED' || cmd.status === 'EXPIRED') {
             clearInterval(interval);
+            // Agent-side overwrite protection: ask for consent and re-dispatch once
+            if (
+              cmd.status === 'FAILED' &&
+              !overwriteConfirmed &&
+              needsOverwriteConfirmation(cmd.errorMessage) &&
+              window.confirm(OVERWRITE_CONFIRM_PROMPT)
+            ) {
+              setIsPublishing(false);
+              void dispatchPublish(true);
+              return;
+            }
             setIsPublishing(false);
             setToastMessage({
               text: `فشل التنفيذ على الراوتر: ${cmd.errorMessage || 'خطأ غير معروف'}`,

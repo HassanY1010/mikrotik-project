@@ -258,6 +258,14 @@ export class ProvisionPreviewDto {
   @IsOptional()
   connectedHost?: string;
 
+  @ApiPropertyOptional({
+    description:
+      'Router address the client intends to execute this plan against. When present it must equal the address the plan is signed for, otherwise the preview/apply is rejected.',
+  })
+  @IsString()
+  @IsOptional()
+  targetHost?: string;
+
   @ApiPropertyOptional({ description: 'Explicit router IP confirmed by operator as management path' })
   @IsString()
   @IsOptional()

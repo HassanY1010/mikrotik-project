@@ -44,6 +44,7 @@ describe('AgentDaemon Integration Tests', () => {
         pendingCommands: [],
       }),
       submitCommandResult: jest.fn().mockResolvedValue({ success: true, message: 'Result recorded' }),
+      sendTelemetry: jest.fn().mockResolvedValue(undefined),
     } as any;
 
     routerWorker = new MockRouterWorker();
@@ -200,5 +201,146 @@ describe('AgentDaemon Integration Tests', () => {
         }),
       }),
     );
+  });
+
+  describe('Agent CPU telemetry: sampling & flushing (latest-sample path)', () => {
+    // Distinct cpuLoad per tick so assertions prove values come from routerWorker.getHealth()
+    const mockSequentialHealth = async (): Promise<void> => {
+      const baseHealth = await routerWorker.getHealth();
+      let nextCpu = 0;
+      jest.spyOn(routerWorker, 'getHealth').mockImplementation(() => {
+        nextCpu += 10;
+        return Promise.resolve({ ...baseHealth, cpuLoad: nextCpu });
+      });
+    };
+
+    it('appends exactly one sample per sampleTelemetryTick with monotonic seq, then one flush sends ONE ordered batch (buffer cleared on success)', async () => {
+      await mockSequentialHealth();
+
+      await daemon.sampleTelemetryTick();
+      await daemon.sampleTelemetryTick();
+      await daemon.sampleTelemetryTick();
+
+      await daemon.flushTelemetryTick(mockCreds);
+
+      expect(apiClient.sendTelemetry).toHaveBeenCalledTimes(1);
+      const batch = apiClient.sendTelemetry.mock.calls[0][1];
+      expect(batch).toHaveLength(3);
+      expect(batch.map((s: any) => s.seq)).toEqual([1, 2, 3]);
+      expect(batch.map((s: any) => s.cpuLoad)).toEqual([10, 20, 30]);
+
+      // Buffer cleared after a successful flush: a second flush sends nothing
+      await daemon.flushTelemetryTick(mockCreds);
+      expect(apiClient.sendTelemetry).toHaveBeenCalledTimes(1);
+    });
+
+    it('flush failure preserves samples: retry re-sends the SAME samples including the newest (no sample lost)', async () => {
+      await mockSequentialHealth();
+
+      await daemon.sampleTelemetryTick(); // seq 1, cpuLoad 10
+      await daemon.sampleTelemetryTick(); // seq 2, cpuLoad 20
+      await daemon.sampleTelemetryTick(); // seq 3, cpuLoad 30 (newest)
+
+      apiClient.sendTelemetry.mockRejectedValueOnce(new Error('ECONNREFUSED (transient)'));
+      await daemon.flushTelemetryTick(mockCreds);
+      expect(apiClient.sendTelemetry).toHaveBeenCalledTimes(1);
+
+      // Retry flush succeeds and re-sends the same samples, newest included
+      await daemon.flushTelemetryTick(mockCreds);
+      expect(apiClient.sendTelemetry).toHaveBeenCalledTimes(2);
+      const retryBatch = apiClient.sendTelemetry.mock.calls[1][1];
+      expect(retryBatch.map((s: any) => s.seq)).toEqual([1, 2, 3]);
+      expect(retryBatch[retryBatch.length - 1].cpuLoad).toBe(30);
+
+      // Nothing left after the successful retry
+      await daemon.flushTelemetryTick(mockCreds);
+      expect(apiClient.sendTelemetry).toHaveBeenCalledTimes(2);
+    });
+
+    it('samples arriving DURING an in-flight flush are not lost and go out in the next batch', async () => {
+      await mockSequentialHealth();
+
+      await daemon.sampleTelemetryTick(); // seq 1 buffered
+
+      let resolveSend!: () => void;
+      apiClient.sendTelemetry.mockReturnValueOnce(
+        new Promise<void>((res) => {
+          resolveSend = res;
+        }),
+      );
+
+      // Start flush without awaiting: buffer is spliced synchronously, send is in-flight
+      const flushPromise = daemon.flushTelemetryTick(mockCreds);
+      await daemon.sampleTelemetryTick(); // seq 2 taken while flush is in-flight
+      resolveSend();
+      await flushPromise;
+
+      // Next flush delivers the sample taken during the in-flight flush
+      await daemon.flushTelemetryTick(mockCreds);
+
+      expect(apiClient.sendTelemetry).toHaveBeenCalledTimes(2);
+      expect(apiClient.sendTelemetry.mock.calls[0][1].map((s: any) => s.seq)).toEqual([1]);
+      const nextBatch = apiClient.sendTelemetry.mock.calls[1][1];
+      expect(nextBatch.map((s: any) => s.seq)).toEqual([2]);
+      expect(nextBatch[0].cpuLoad).toBe(20);
+    });
+
+    it('does not sample in parallel: concurrent sampleTelemetryTick calls yield exactly ONE sample (skip-if-busy)', async () => {
+      const baseHealth = await routerWorker.getHealth();
+      let resolveHealth!: (h: typeof baseHealth) => void;
+      jest
+        .spyOn(routerWorker, 'getHealth')
+        .mockReturnValue(new Promise((res) => (resolveHealth = res)));
+
+      const tick1 = daemon.sampleTelemetryTick();
+      const tick2 = daemon.sampleTelemetryTick(); // must skip: sampler already busy
+      resolveHealth({ ...baseHealth, cpuLoad: 55 });
+      await Promise.all([tick1, tick2]);
+
+      await daemon.flushTelemetryTick(mockCreds);
+
+      expect(routerWorker.getHealth).toHaveBeenCalledTimes(1);
+      expect(apiClient.sendTelemetry).toHaveBeenCalledTimes(1);
+      const batch = apiClient.sendTelemetry.mock.calls[0][1];
+      expect(batch).toHaveLength(1);
+      expect(batch[0].seq).toBe(1);
+      expect(batch[0].cpuLoad).toBe(55);
+    });
+
+    it('still delivers buffered samples while RECONNECTING after a failed heartbeat (buffer not dropped)', async () => {
+      await daemon.start();
+      expect(daemon.getState()).toBe('ONLINE');
+
+      // Simulate backend network drop → state RECONNECTING
+      apiClient.sendHeartbeat.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+      await daemon.tickHeartbeat(mockCreds);
+      expect(daemon.getState()).toBe('RECONNECTING');
+
+      await daemon.sampleTelemetryTick();
+      await daemon.flushTelemetryTick(mockCreds);
+
+      // The buffered sample is flushed even though the daemon is RECONNECTING
+      expect(apiClient.sendTelemetry).toHaveBeenCalled();
+      const firstBatch = apiClient.sendTelemetry.mock.calls[0][1];
+      expect(firstBatch.length).toBeGreaterThanOrEqual(1);
+      expect(firstBatch[0].seq).toBe(1);
+    });
+
+    it('caps the buffer at 30 samples and flushes the 30 MOST RECENT (newest sample preserved)', async () => {
+      await mockSequentialHealth();
+
+      for (let i = 0; i < 35; i++) {
+        await daemon.sampleTelemetryTick();
+      }
+
+      await daemon.flushTelemetryTick(mockCreds);
+
+      expect(apiClient.sendTelemetry).toHaveBeenCalledTimes(1);
+      const batch = apiClient.sendTelemetry.mock.calls[0][1];
+      expect(batch).toHaveLength(30);
+      expect(batch[0].seq).toBe(6);
+      expect(batch[batch.length - 1].seq).toBe(35);
+      expect(batch[batch.length - 1].cpuLoad).toBe(350); // newest survives the cap
+    });
   });
 });

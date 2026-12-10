@@ -24,6 +24,7 @@ import {
   HotspotPortalPublishPayload,
   HotspotPortalPublishResult,
 } from '../types';
+import { PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES } from '@mikrotik-saas/shared-types';
 
 export class MockRouterWorker implements IRouterWorker {
   private users = new Map<string, HotspotBatchAddUser>();
@@ -422,8 +423,31 @@ export class MockRouterWorker implements IRouterWorker {
       throw new Error('No files provided for HotSpot portal deployment.');
     }
 
+    // Mirror the real worker: central size budget in UTF-8 bytes (binary exempt)
+    for (const file of payload.files) {
+      if (file.encoding === 'base64') continue;
+      const actualBytes = Buffer.byteLength(file.content ?? '', 'utf8');
+      if (actualBytes > PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES) {
+        throw new Error(
+          `[validation] File "${file.name}" is ${actualBytes} bytes (UTF-8), exceeding the ${PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES}-byte portal file budget. Upload aborted to prevent silent truncation on the router.`,
+        );
+      }
+    }
+
     const stagingDir = `${dir}-staging`;
+
+    // Mirror the real worker: overwrite protection on existing staging files
+    const existingInStaging = Array.from(this.hotspotFiles.keys()).filter((k) =>
+      k.startsWith(`${stagingDir}/`),
+    );
+    if (existingInStaging.length > 0 && payload.overwriteConfirmed !== true) {
+      throw new Error(
+        `Staging directory "${stagingDir}" contains ${existingInStaging.length} existing files. Overwrite confirmation required.`,
+      );
+    }
+
     const written: string[] = [];
+    let loginHtmlExpectedBytes: number | undefined;
     for (const file of payload.files) {
       const cleanName = (file.name ?? '').replace(/^\/+/, '').trim();
       if (!cleanName || cleanName.includes('..') || !/^[a-zA-Z0-9_./-]+$/.test(cleanName)) {
@@ -432,18 +456,31 @@ export class MockRouterWorker implements IRouterWorker {
       const fullPath = `${stagingDir}/${cleanName}`;
       this.hotspotFiles.set(fullPath, file.content ?? '');
       written.push(cleanName);
+      if (cleanName.toLowerCase().endsWith('login.html')) {
+        loginHtmlExpectedBytes = Buffer.byteLength(file.content ?? '', 'utf8');
+      }
     }
 
+    const profileName = payload.applyToProfile ?? 'hsprof1';
     return {
       published: true,
       directory: dir,
       stagingDirectory: stagingDir,
       filesWritten: written,
       filesVerified: written,
-      profileUpdated: payload.applyToProfile ?? 'hsprof1',
-      originalProfileName: payload.applyToProfile ?? 'hsprof1',
+      profileUpdated: profileName,
+      profileSwitchVerified: true,
+      profileUpdatedHtmlDirectory: stagingDir,
+      profileResolution: payload.applyToProfile ? 'requested' : 'canonical',
+      loginHtmlExpectedBytes,
+      loginHtmlVerifiedBytes: loginHtmlExpectedBytes,
+      originalProfileName: profileName,
       originalHtmlDirectory: dir,
+      originalHtmlDirectoryOverride: '',
       rollbackSupported: true,
+      // Mock success path: no rollback was attempted (and none is claimed).
+      rollbackAttempted: false,
+      rollbackVerified: false,
       message: `Successfully published ${written.length} files to directory "${stagingDir}"`,
     };
   }

@@ -13,6 +13,8 @@ import { RouterCompatibilityService } from './services/router-compatibility.serv
 import { RouterDiscoveryEngineService } from './services/router-discovery-engine.service';
 import { MikrotikProvisioningService } from './mikrotik-provisioning.service';
 import type { StartAutoProvisioningDto } from './dto/auto-provisioning.dto';
+import type { AutoProvisioningPlan } from './interfaces/auto-provisioning.interface';
+import { extractPlanExpectations } from '../devices/services/provisioning-verification';
 
 function createStatefulMockPrisma() {
   const operations = new Map<string, any>();
@@ -771,5 +773,233 @@ describe('Backup, Recovery, Safe Command Execution & Tenant Isolation', () => {
     await expect(
       facade.downloadBackup('tenant-2', op.preBackupId!),
     ).rejects.toThrow(NotFoundException);
+  });
+});
+
+describe('LOCAL execution false-success gate (fail-closed verification)', () => {
+  afterEach(() => {
+    DevicesService.activeDeviceOperations.clear();
+  });
+
+  /**
+   * A complete verification report in exactly the shape the Flutter client
+   * sends (`ProvisionVerificationResultModel.toJson()`): every plan check
+   * proven VERIFIED plus a real, successful ping.
+   */
+  type LocalCheck = {
+    key: string;
+    label: string;
+    state: 'VERIFIED' | 'FAILED' | 'UNKNOWN';
+    detail: string;
+    required: boolean;
+  };
+
+  function fullVerificationFor(plan: AutoProvisioningPlan) {
+    const commands = plan.stages.flatMap((s) =>
+      s.commands.map((c) => ({ command: c.executionWords.join(' ') })),
+    );
+    const checks: LocalCheck[] = extractPlanExpectations(commands).map((e) => ({
+      key: e.key,
+      label: e.label,
+      state: 'VERIFIED',
+      detail: 'القيم الحالية مطابقة للخطة',
+      required: true,
+    }));
+    return {
+      internetReachable: true,
+      wanConfigured: true,
+      defaultRouteActive: true,
+      hotspotOperational: true,
+      securityPoliciesVerified: true,
+      pingPacketsReceived: 3,
+      overallStatus: 'VERIFIED_READY',
+      diagnosticsMessage: `تمت قراءة الحالة الفعلية للراوتر ومطابقتها للخطة: ${checks.length}/${checks.length} إعداد متحقق.`,
+      checks,
+      pingStatus: 'VERIFIED',
+      pingDetail: 'استجاب 3 من 3 حزمة',
+      pingPacketsSent: 3,
+    };
+  }
+
+  /**
+   * Drives the REAL LOCAL path: executePlan → startPlanExecution →
+   * handleLocalExecutionResult, with a plan built from a live discovery of the
+   * mocked router (same wiring as the CLOUD tests above).
+   */
+  async function runLocalPlan(makeResult: (plan: AutoProvisioningPlan) => Record<string, unknown>) {
+    const prisma = createStatefulMockPrisma();
+    const { client } = createMockMikrotikClient();
+    const clientFactory = { getClient: jest.fn().mockResolvedValue(client) } as any;
+    const capSvc = new RouterCapabilityService();
+    const discoverySvc = new RouterDiscoveryEngineService(prisma, clientFactory, capSvc);
+    const validator = new ProvisioningValidatorService();
+    const planner = new ConfigurationPlannerService(
+      new RouterCompatibilityService(),
+      validator,
+      new PlanSigningService(),
+    );
+    const loggerSvc = new ProvisioningLoggerService(prisma);
+    const backupSvc = new ProvisioningBackupService(
+      prisma,
+      clientFactory,
+      { deriveDeterministicSecret: () => 'sec' } as any,
+      { isConfigured: () => false, uploadPrivateObject: jest.fn() } as any,
+      { log: jest.fn() } as any,
+    );
+    const executor = new CommandExecutorService(
+      prisma,
+      clientFactory,
+      discoverySvc,
+      validator,
+      backupSvc,
+      loggerSvc,
+      // The real AuditLogsService.log() returns a Promise (the LOCAL success
+      // path chains .catch() onto it), so the mock must behave the same way.
+      { log: jest.fn().mockResolvedValue(undefined) } as any,
+    );
+
+    const disc = await discoverySvc.discover('tenant-1', 'dev-1');
+    const deviceWritesBeforeExecute = prisma.mikroTikDevice.update.mock.calls.length;
+
+    const dto = { ...makeApplyDto(), executionMode: 'LOCAL' as const } as StartAutoProvisioningDto;
+    const plan = planner.buildPlan(dto, disc, 'tenant-1');
+    dto.clientExecutionResult = makeResult(plan);
+
+    const operation = await executor.executePlan({
+      tenantId: 'tenant-1',
+      deviceId: 'dev-1',
+      userId: 'user-1',
+      dto,
+      plan,
+    });
+
+    return { operation, prisma, plan, deviceWritesBeforeExecute };
+  }
+
+  /** Asserts the operation/device were NOT promoted by an unproven report. */
+  function expectBlocked(result: Awaited<ReturnType<typeof runLocalPlan>>) {
+    const { operation, prisma, deviceWritesBeforeExecute } = result;
+
+    // Final operation state: FAILED, never COMPLETED.
+    expect(operation.status).toBe('FAILED');
+    expect(operation.status).not.toBe('COMPLETED');
+
+    // A traceable reason must be kept on the operation.
+    expect(String(operation.failureReason ?? '').length).toBeGreaterThan(0);
+
+    // VERIFIED_READY must never be persisted without a full verification.
+    expect((operation.verificationResult as any)?.overallStatus).not.toBe('VERIFIED_READY');
+
+    // The device record is never written at all → never promoted to ONLINE.
+    const deviceWritesDuringExecute = prisma.mikroTikDevice.update.mock.calls.slice(
+      deviceWritesBeforeExecute,
+    );
+    expect(deviceWritesDuringExecute).toHaveLength(0);
+  }
+
+  it('case 1: success:true WITHOUT any verification report is blocked', async () => {
+    const result = await runLocalPlan(() => ({ success: true, executedStages: [] }));
+
+    expectBlocked(result);
+    expect((result.operation.verificationResult as any).overallStatus).toBe('VERIFICATION_FAILED');
+    expect(String(result.operation.failureReason)).toContain('verification');
+  });
+
+  it('case 2: success:true with verification:null is blocked', async () => {
+    const result = await runLocalPlan(() => ({
+      success: true,
+      executedStages: [],
+      verification: null,
+    }));
+
+    expectBlocked(result);
+    expect((result.operation.verificationResult as any).overallStatus).toBe('VERIFICATION_FAILED');
+  });
+
+  it('case 3: success:true with a structurally invalid verification is blocked', async () => {
+    const result = await runLocalPlan((plan) => ({
+      success: true,
+      executedStages: [],
+      verification: {
+        ...fullVerificationFor(plan),
+        // Missing `key` and `state` on every check → invalid shape.
+        checks: [{ label: 'check without key or state' }],
+      },
+    }));
+
+    expectBlocked(result);
+    expect((result.operation.verificationResult as any).overallStatus).toBe('VERIFICATION_FAILED');
+    expect(String(result.operation.failureReason)).toContain('غير صالح البنية');
+  });
+
+  it('case 4: success:true with a FAILED required check is blocked even if it declares VERIFIED_READY', async () => {
+    const result = await runLocalPlan((plan) => {
+      const verification = fullVerificationFor(plan);
+      verification.checks[0] = { ...verification.checks[0], state: 'FAILED' };
+      return { success: true, executedStages: [], verification };
+    });
+
+    expectBlocked(result);
+    expect(String(result.operation.failureReason)).toContain('تعذر إعلان نجاح كامل');
+  });
+
+  it('case 5: success:true with an UNKNOWN required check is blocked even if it declares VERIFIED_READY', async () => {
+    const result = await runLocalPlan((plan) => {
+      const verification = fullVerificationFor(plan);
+      verification.checks[0] = { ...verification.checks[0], state: 'UNKNOWN' };
+      return { success: true, executedStages: [], verification };
+    });
+
+    expectBlocked(result);
+    expect(String(result.operation.failureReason)).toContain('تعذر إعلان نجاح كامل');
+  });
+
+  it('case 6: success:true with an empty (incomplete) checks list is blocked', async () => {
+    const result = await runLocalPlan((plan) => ({
+      success: true,
+      executedStages: [],
+      verification: { ...fullVerificationFor(plan), checks: [] },
+    }));
+
+    expectBlocked(result);
+    expect((result.operation.verificationResult as any).overallStatus).toBe('VERIFICATION_FAILED');
+  });
+
+  it('case 7: success:true with a complete valid verification is COMPLETED and the device goes ONLINE', async () => {
+    const result = await runLocalPlan((plan) => {
+      const verification = fullVerificationFor(plan);
+      // Compatibility: a payload produced from the real plan must be complete.
+      expect(verification.checks.length).toBeGreaterThan(0);
+      return { success: true, executedStages: [], verification };
+    });
+
+    const { operation, prisma, plan, deviceWritesBeforeExecute } = result;
+    expect(operation.status).toBe('COMPLETED');
+    expect((operation.verificationResult as any).overallStatus).toBe('VERIFIED_READY');
+    expect(operation.failureReason).toBeNull();
+    expect((operation.steps as any[]).every((s) => s.status === 'COMPLETED')).toBe(true);
+
+    const deviceWritesDuringExecute = prisma.mikroTikDevice.update.mock.calls.slice(
+      deviceWritesBeforeExecute,
+    );
+    expect(deviceWritesDuringExecute).toHaveLength(1);
+    expect(deviceWritesDuringExecute[0][0].data.isOnline).toBe(true);
+    expect(deviceWritesDuringExecute[0][0].data.status).toBe('ONLINE');
+    expect(plan.canProceed).toBe(true);
+  });
+
+  it('case 8: success:false is blocked even when the attached verification looks successful', async () => {
+    const result = await runLocalPlan((plan) => ({
+      success: false,
+      failedStage: 'EXECUTION',
+      failureReason: 'انقطع الاتصال بالراوتر أثناء التنفيذ.',
+      executedStages: [],
+      verification: fullVerificationFor(plan),
+    }));
+
+    expectBlocked(result);
+    expect(String(result.operation.failureReason)).toContain('انقطع الاتصال');
+    // The server clamps the reported status: never VERIFIED_READY.
+    expect((result.operation.verificationResult as any).overallStatus).not.toBe('VERIFIED_READY');
   });
 });

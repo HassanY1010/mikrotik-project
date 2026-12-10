@@ -124,6 +124,17 @@ export interface RouterSchedulerItem {
   comment?: string;
 }
 
+/**
+ * Row of the RouterOS 7 `/system/ntp/client/servers` table.
+ * `disabled` stays optional because not every RouterOS 7 build reports
+ * a per-server disabled flag — absence means "active/unknown", never "disabled".
+ */
+export interface RouterNtpServerItem {
+  id?: string;
+  address: string;
+  disabled?: boolean;
+}
+
 export interface HotspotProfileItem {
   id?: string;
   name: string;
@@ -457,6 +468,8 @@ export interface IMikrotikClient {
   listHotspotServerProfiles?(): Promise<RouterHotspotServerProfileItem[]>;
   listQueueTypes?(): Promise<RouterQueueTypeItem[]>;
   listSchedulers?(): Promise<RouterSchedulerItem[]>;
+  /** ROS7 only: reads /system/ntp/client/servers. Throws when the table cannot be read. */
+  listNtpServers?(): Promise<RouterNtpServerItem[]>;
   listFiles?(): Promise<RouterBackupItem[]>;
   uploadFile?(
     filename: string,

@@ -246,6 +246,11 @@ export const createHotspotPortalSchema = z.object({
   contactPhone: z.string().max(50).optional().nullable(),
   termsText: z.string().max(500).optional().nullable(),
   footerText: z.string().max(200).optional().nullable(),
+  // customCss is compiled directly into login.html. At publish time the whole
+  // file is rejected if it exceeds PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES (4096
+  // UTF-8 bytes, see packages/shared-types) — keep this limit conservative so
+  // templates stay within the RouterOS content budget. Auth-field hiding
+  // declarations are neutralized by the compiler regardless of this value.
   customCss: z.string().max(2000).optional().nullable(),
   isDefault: z.boolean().default(false),
 });
