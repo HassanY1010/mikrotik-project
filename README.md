@@ -106,6 +106,22 @@ cd apps/mobile && flutter run
 .\scripts\backup-db.ps1 -Database "mikrotik_saas" -RetentionDays 14
 ```
 
+### خطوة النشر على Render (Migrations + Seed)
+
+يعمل الـ Backend على Render من `render.yaml` وفق التسلسل الآتي:
+
+1. **البناء (`buildCommand`):** تثبيت الحزم → توليد عميل Prisma → بناء الحزم →
+   **تشغيل الـSeed**: `pnpm --filter @mikrotik-saas/api db:seed`.
+   الـSeed مُثبت أنه **idempotent** (كل الكتابات عبر `upsert` / `findFirst` ثم `create`، بلا أي
+   `delete`)، وفشله يوقف البناء والنشر بالكامل (لا تجاوز للفشل).
+2. **المigrations:** تُطبَّق يدوياً عبر `pnpm --filter @mikrotik-saas/api db:migrate:deploy`
+   عند الحاجة فقط. قبل أي تشغيل، تحقق أولاً بـ`prisma migrate status` — راجع
+   `MIGRATION_VALIDATION.md` لحالة قاعدة الإنتاج الحالية (المخطط مُنشأ مسبقاً خارج Prisma migrations).
+
+> **قاعدة أمنية:** لا تشغّل النسخة نفسها من الـSeed من جهازين/عمليات متزامنة، ولا تضف
+> عمليات إنشاء أدوار عند كل طلب تسجيل — الأدوار النظامية (`SUPER_ADMIN`, `TENANT_ADMIN`,
+> `MANAGER`, `CASHIER`) مصدرها الوحيد هو الـSeed وتُنشأ بـ`tenantId = NULL` و`isSystem = true`.
+
 ---
 
 ## 🧪 معايير الجودة والفحوصات الآلية (Quality Suite)
