@@ -236,7 +236,7 @@ async function main(): Promise<void> {
       name: RoleName.SUPER_ADMIN,
       description: 'مدير المنصة الشامل (مالك الـ SaaS)',
       isSystem: true,
-      permissions: Object.keys(permissionsMap), // All permissions
+      permissions: Array.from(permissionsMap.keys()), // All permissions
     },
     {
       name: RoleName.TENANT_ADMIN,

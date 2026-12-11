@@ -6,7 +6,12 @@ services:
     name: mikrotik-api
     runtime: node
     plan: free
-    buildCommand: pnpm install && pnpm --filter @mikrotik-saas/api db:generate && pnpm --filter @mikrotik-saas/api... build
+    # Deploy step: build, then run the idempotent seed (permissions, system
+    # roles, plans) so RBAC roles exist before serving traffic.
+    # Seed is safe to re-run: all writes are upsert/find-then-create (no deletes).
+    # Migrations are applied manually via `pnpm --filter @mikrotik-saas/api db:migrate:deploy`
+    # (see MIGRATION_VALIDATION.md) — the schema is currently pre-baselined.
+    buildCommand: pnpm install && pnpm --filter @mikrotik-saas/api db:generate && pnpm --filter @mikrotik-saas/api... build && pnpm --filter @mikrotik-saas/api db:seed
     startCommand: node apps/api/dist/main.js
     healthCheckPath: /health/ready
     envVars:
