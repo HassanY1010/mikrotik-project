@@ -85,7 +85,10 @@ export const HotspotPortalDesignerView: React.FC = () => {
   const [publishModalOpen, setPublishModalOpen] = useState<boolean>(false);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
   const [targetDirectory, setTargetDirectory] = useState<string>('hotspot');
-  const [applyToProfile, setApplyToProfile] = useState<string>('hsprof1');
+  // Empty = discovery: the unified resolver targets the profile bound to the
+  // ENABLED Hotspot server and fails explicitly when none exists (no
+  // hardcoded "hsprof1", which is never created by any provisioning path).
+  const [applyToProfile, setApplyToProfile] = useState<string>('');
   const [isPublishing, setIsPublishing] = useState<boolean>(false);
   const [commandStatus, setCommandStatus] = useState<AgentCommandStatusItem | null>(null);
 
@@ -883,7 +886,7 @@ export const HotspotPortalDesignerView: React.FC = () => {
                     type="text"
                     value={applyToProfile}
                     onChange={(e) => setApplyToProfile(e.target.value)}
-                    placeholder="hsprof1"
+                    placeholder="اتركه فارغاً للاكتشاف التلقائي"
                     style={{ width: '100%', padding: '0.625rem 0.875rem', background: 'var(--bg-input)', border: '1px solid var(--border)', borderRadius: '8px', color: 'var(--text-primary)' }}
                   />
                 </div>

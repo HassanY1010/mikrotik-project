@@ -7,6 +7,7 @@
 // =============================================================================
 
 // ---------- Enumerations ----------
+import type { HotspotPublishVerification } from './hotspot-target-resolution';
 
 /** Tenant account status */
 export enum TenantStatus {
@@ -575,7 +576,19 @@ export interface HotspotPortalPublishPayload {
   templateId?: string;
   directoryName: string; // e.g. "hotspot" or "hotspot-sudafi"
   files: HotspotPortalFile[];
-  applyToProfile?: string; // e.g. "hsprof1" or undefined
+  /**
+   * Explicit target profile. When it is absent/empty the unified resolver
+   * discovers the profile bound to the enabled Hotspot Server — never an
+   * arbitrary "first profile". A supplied name that does not exist on the
+   * router is a hard failure (REQUESTED_PROFILE_NOT_FOUND).
+   */
+  applyToProfile?: string;
+  /**
+   * Interface serving the client network (e.g. "bridge-local"). Optional: when
+   * provided it disambiguates multiple enabled Hotspot Servers and is required
+   * by the resolver if they sit on different interfaces.
+   */
+  clientInterface?: string;
   overwriteConfirmed?: boolean;
 }
 
@@ -594,13 +607,26 @@ export interface HotspotPortalPublishResult {
   /** The html-directory value actually read back from the router after the switch. */
   profileUpdatedHtmlDirectory?: string;
   /**
-   * How the target profile was resolved:
-   * - 'requested': applyToProfile was provided and found on the router.
-   * - 'active-server': resolved from the running Hotspot server binding.
-   * - 'canonical': deterministic fallback ('Mikrotik' then 'default' then first profile).
-   * - 'none': no hotspot profile exists on the router (publish fails explicitly).
+   * How the target profile was resolved (unified resolver contract in
+   * `hotspot-target-resolution.ts`):
+   * - 'requested': applyToProfile was supplied AND bound to an enabled server.
+   * - 'bound-server': discovered from the enabled Hotspot server binding.
+   * The former 'canonical' fallback (arbitrary first profile) was removed:
+   * a profile that no enabled server uses is never a valid publish target.
    */
-  profileResolution?: 'requested' | 'active-server' | 'canonical' | 'none';
+  profileResolution?: 'requested' | 'bound-server';
+  /** Interface of the resolved Hotspot server (null when ambiguous/unknown). */
+  serverInterface?: string | null;
+  /** True when several enabled servers share the resolved profile. */
+  serverAmbiguous?: boolean;
+  /** Non-empty when resolution used a fallback/note worth surfacing to the operator. */
+  resolutionNotes?: string[];
+  /**
+   * Staged, honestly-labelled verification of the publish. Stages that could
+   * not be exercised (no reachable router, no field test) are `NOT_TESTED` —
+   * never reported as a pass. See `isPortalFullyOperational`.
+   */
+  verification?: HotspotPublishVerification;
   /** Expected UTF-8 byte size of login.html before upload (when present in the bundle). */
   loginHtmlExpectedBytes?: number;
   /** Verified byte size of login.html read back from the router after upload. */
@@ -640,5 +666,9 @@ export interface HotspotInspectionResult {
   existingFilesCount: number;
   existingFiles: string[];
 }
+
+// ---------- Unified Hotspot target resolution + staged publish verification ----------
+// Single source of truth shared by the API, the LAN Agent and (mirrored) Flutter.
+export * from './hotspot-target-resolution';
 
 

@@ -30,7 +30,16 @@ import {
   HotspotPortalPublishPayload,
   HotspotPortalPublishResult,
 } from '../types';
-import { PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES } from '@mikrotik-saas/shared-types';
+import {
+  PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES,
+  resolveHotspotTarget,
+  notTestedStage,
+  isPortalFullyOperational,
+  type HotspotPublishVerification,
+  type PublishVerificationStage,
+  type RouterAttributes,
+} from '@mikrotik-saas/shared-types';
+import { defaultPageProbe, type HotspotPageProbe } from './page-probe';
 
 interface CommandResponse {
   type: '!re' | '!done' | '!trap' | '!fatal';
@@ -45,6 +54,12 @@ export class RouterOsWorker implements IRouterWorker {
   private pendingRejecter: ((error: Error) => void) | null = null;
   private currentResponses: CommandResponse[] = [];
   private connected = false;
+
+  /**
+   * HTTP probe of the login page (never fails a publish; only labels the
+   * `pageServedOverHttp` stage). Tests inject a stub so no network is touched.
+   */
+  pageProbe: HotspotPageProbe = defaultPageProbe;
 
   constructor(private readonly config: RouterConfig) {}
 
@@ -815,71 +830,73 @@ export class RouterOsWorker implements IRouterWorker {
       throw new Error(`Staging directory "${stagingDir}" contains ${existingInStaging.length} existing files. Overwrite confirmation required.`);
     }
 
-    // 3. Unified target-profile resolution (mirrors API & Flutter paths):
-    //    requested -> active-server -> canonical('Mikrotik' | 'default' | first) -> none.
-    //    'none' is a hard failure: uploading without activating a profile would be
-    //    a false success (files present but the portal never served).
+    // 3. UNIFIED TARGET RESOLUTION (shared contract:
+    //    packages/shared-types/src/hotspot-target-resolution.ts — identical in
+    //    API, Agent and Flutter). BOTH reads are required and neither is
+    //    swallowed: a read failure is a hard ROUTER_READ_FAILED, the chosen
+    //    profile MUST be referenced by an ENABLED Hotspot Server, and there is
+    //    no "first profile wins" fallback anymore — an ambiguous choice is
+    //    refused instead of silently resolved.
     let originalProfileName: string | undefined;
     let originalHtmlDirectory: string | undefined;
     let originalHtmlDirectoryOverride = '';
     let targetProfileId: string | undefined;
-    let profileResolution: 'requested' | 'active-server' | 'canonical' | 'none' = 'none';
+    let profileResolution: 'requested' | 'bound-server' = 'bound-server';
+    let resolvedServerInterface: string | null = null;
+    let resolvedServerName: string | null = null;
+    let resolvedServerAmbiguous = false;
+    let resolutionNotes: string[] = [];
 
+    let profilesReadOk = false;
+    let serversReadOk = false;
+    let profileReadError: string | undefined;
+    let serverReadError: string | undefined;
+    let profRecs: RouterAttributes[] = [];
+    let hsRecs: RouterAttributes[] = [];
     try {
       const profRes = await this.executeCommand(['/ip/hotspot/profile/print']);
-      const profRecs = profRes.filter((r) => r.type === '!re');
-
-      let activeServerProfileName: string | undefined;
-      try {
-        const hsRes = await this.executeCommand(['/ip/hotspot/print']);
-        const hsRecs = hsRes.filter((r) => r.type === '!re');
-        activeServerProfileName = hsRecs.find((h) => h.attributes['profile'])?.attributes['profile'];
-      } catch {
-        // Non-fatal: fall through to canonical resolution
-      }
-
-      if (payload.applyToProfile) {
-        const match = profRecs.find((r) => r.attributes['name'] === payload.applyToProfile!.trim());
-        if (match) {
-          originalProfileName = match.attributes['name'];
-          originalHtmlDirectory = match.attributes['html-directory'] ?? 'hotspot';
-          originalHtmlDirectoryOverride = (match.attributes['html-directory-override'] ?? '').trim();
-          targetProfileId = match.attributes['.id'];
-          profileResolution = 'requested';
-        }
-      }
-
-      if (!targetProfileId && activeServerProfileName) {
-        const activeMatch = profRecs.find((r) => r.attributes['name'] === activeServerProfileName);
-        if (activeMatch) {
-          originalProfileName = activeMatch.attributes['name'];
-          originalHtmlDirectory = activeMatch.attributes['html-directory'] ?? 'hotspot';
-          originalHtmlDirectoryOverride = (activeMatch.attributes['html-directory-override'] ?? '').trim();
-          targetProfileId = activeMatch.attributes['.id'];
-          profileResolution = 'active-server';
-        }
-      }
-
-      if (!targetProfileId && profRecs.length > 0) {
-        const canonicalMatch =
-          profRecs.find((r) => r.attributes['name'] === 'Mikrotik') ||
-          profRecs.find((r) => r.attributes['name'] === 'default') ||
-          profRecs[0];
-        originalProfileName = canonicalMatch.attributes['name'];
-        originalHtmlDirectory = canonicalMatch.attributes['html-directory'] ?? 'hotspot';
-        originalHtmlDirectoryOverride = (canonicalMatch.attributes['html-directory-override'] ?? '').trim();
-        targetProfileId = canonicalMatch.attributes['.id'];
-        profileResolution = 'canonical';
-      }
-    } catch {
-      // Non-fatal: resolution failure is handled by the 'none' check below
+      profRecs = profRes.filter((r) => r.type === '!re').map((r) => r.attributes ?? {});
+      profilesReadOk = true;
+    } catch (profErr) {
+      // Recorded as a read failure — surfaced by the resolver, never ignored.
+      profileReadError = profErr instanceof Error ? profErr.message : String(profErr);
+    }
+    try {
+      const hsRes = await this.executeCommand(['/ip/hotspot/print']);
+      hsRecs = hsRes.filter((r) => r.type === '!re').map((r) => r.attributes ?? {});
+      serversReadOk = true;
+    } catch (hsErr) {
+      // Recorded as a read failure — surfaced by the resolver, never ignored.
+      serverReadError = hsErr instanceof Error ? hsErr.message : String(hsErr);
     }
 
-    if (!targetProfileId || !originalProfileName) {
+    const targetResolution = resolveHotspotTarget({
+      profilesReadOk,
+      serversReadOk,
+      profiles: profRecs,
+      servers: hsRecs,
+      requestedProfileName: payload.applyToProfile?.trim() || null,
+      clientInterface: payload.clientInterface?.trim() || null,
+    });
+
+    if (!targetResolution.ok) {
+      const readDetail = [profileReadError && `profile/print: ${profileReadError}`, serverReadError && `hotspot/print: ${serverReadError}`]
+        .filter(Boolean)
+        .join('; ');
       throw new Error(
-        '[profile-switch] No Hotspot Profile could be resolved on the router; refusing to report a successful publish without a verified html-directory activation.',
+        `[hotspot-resolution:${targetResolution.code}] ${targetResolution.message}${readDetail ? ` (${readDetail})` : ''}`,
       );
     }
+
+    originalProfileName = targetResolution.profileName;
+    originalHtmlDirectory = targetResolution.htmlDirectory;
+    originalHtmlDirectoryOverride = targetResolution.htmlDirectoryOverride;
+    targetProfileId = targetResolution.profileId;
+    profileResolution = targetResolution.resolution;
+    resolvedServerInterface = targetResolution.serverInterface;
+    resolvedServerName = targetResolution.serverName;
+    resolvedServerAmbiguous = targetResolution.serverAmbiguous;
+    resolutionNotes = targetResolution.notes;
 
     // html-directory-override gate (P0): RouterOS serves the login pages from
     // html-directory-override when it is set AND its directory exists — changing
@@ -1004,6 +1021,52 @@ export class RouterOsWorker implements IRouterWorker {
       );
     }
 
+    // 5b. CONTENT read-back (integrity beyond byte size). Byte size can match
+    // while the payload differs; when RouterOS inlines `contents` for a text
+    // file we compare it and fail closed on any difference. When the attribute
+    // is unavailable the stage is reported NOT_TESTED with an explicit reason —
+    // size-only verification is never dressed up as a content check.
+    let filesVerifiedByContent: PublishVerificationStage = {
+      status: 'NOT_TESTED',
+      detail: 'Content was not read back: RouterOS did not return the `contents` attribute for the uploaded text files over this connection (byte-size verification only).',
+    };
+    {
+      const normalizeEol = (s: string) => s.replace(/\r\n/g, '\n');
+      let contentCompared = 0;
+      for (const file of payload.files) {
+        if (file.encoding === 'base64') continue;
+        const cleanName = (file.name ?? '').replace(/^\/+/, '').trim();
+        if (!cleanName) continue;
+        const fullStagingPath = `${stagingDir}/${cleanName}`;
+        let recs: CommandResponse[];
+        try {
+          const contentRes = await this.executeCommand(['/file/print', `?name=${fullStagingPath}`]);
+          recs = contentRes.filter((r) => r.type === '!re');
+        } catch {
+          continue; // read failure → stage stays NOT_TESTED (never a fake pass)
+        }
+        const contents = recs[0]?.attributes?.['contents'];
+        if (!recs[0] || contents === undefined) continue;
+        contentCompared += 1;
+        const expected = file.content ?? '';
+        if (contents !== expected && normalizeEol(contents) !== normalizeEol(expected)) {
+          throw new Error(
+            `[content-verification] The content read back from the router for "${fullStagingPath}" does not match the content that was sent (sizes match) — publish refused (fail-closed). Profile switch aborted.`,
+          );
+        }
+      }
+      filesVerifiedByContent =
+        contentCompared > 0
+          ? {
+              status: 'PASS',
+              detail: `Content re-read from the router matched for ${contentCompared} text file(s).`,
+            }
+          : {
+              status: 'NOT_TESTED',
+              detail: 'RouterOS returned no `contents` attribute for any file over this connection; content was NOT verified (byte size only).',
+            };
+    }
+
     // 6. Atomic Profile Update with read-back verification and a VERIFIED
     // rollback on failure (P0): after the switch we re-read BOTH html-directory
     // and html-directory-override and confirm the directory Hotspot will
@@ -1087,12 +1150,58 @@ export class RouterOsWorker implements IRouterWorker {
       }
     }
 
+    // 7. HTTP probe of the login page — the only stage that can show the page
+    // is really served. Never fails the publish; only labels the stage.
+    let pageServedOverHttp: PublishVerificationStage;
+    try {
+      const probeRes = await this.pageProbe.probe({
+        host: this.config.host,
+        hotspotAddress: targetResolution.profile['hotspot-address'] ?? null,
+      });
+      pageServedOverHttp = { status: probeRes.status, detail: `${probeRes.detail} [${probeRes.url}]` };
+    } catch (probeErr) {
+      pageServedOverHttp = notTestedStage(
+        `Page probe could not run: ${probeErr instanceof Error ? probeErr.message : String(probeErr)}`,
+      );
+    }
+
+    // Staged verification: every stage independent, never a blanket success.
+    const verification: HotspotPublishVerification = {
+      filesUploaded: {
+        status: 'PASS',
+        detail: `Uploaded ${written.length} file(s) into ${stagingDir}/.`,
+      },
+      filesVerifiedBySize: {
+        status: 'PASS',
+        detail: `Verified ${verified.length}/${written.length} file(s) at their full staging path by exact byte size.`,
+      },
+      filesVerifiedByContent,
+      profileBoundToServer: {
+        status: 'PASS',
+        detail: `Profile "${originalProfileName}" is bound to an enabled Hotspot server${resolvedServerName ? ` (${resolvedServerName})` : ''}${resolvedServerInterface ? ` on interface "${resolvedServerInterface}"` : ''}.`,
+      },
+      htmlDirectorySwitch: profileSwitchVerified
+        ? {
+            status: 'PASS',
+            detail: `Read-after-write confirmed html-directory="${stagingDir}" is the directory Hotspot serves.`,
+          }
+        : notTestedStage('html-directory was not switched.'),
+      pageServedOverHttp,
+      authentication: notTestedStage('No real credential round-trip was performed (no field test from this run).'),
+    };
+
+    const fullyOperational = isPortalFullyOperational(verification);
+    const pageStateText =
+      pageServedOverHttp.status === 'PASS'
+        ? 'PASS (login page served over HTTP)'
+        : pageServedOverHttp.status === 'FAIL'
+          ? `FAIL — ${pageServedOverHttp.detail ?? 'page not served'}`
+          : 'NOT TESTED';
+    const contentPhrase = filesVerifiedByContent.status === 'PASS' ? ' + content re-read matched' : '';
     const resolutionNote =
       profileResolution === 'requested'
-        ? ''
-        : profileResolution === 'active-server'
-          ? ` (requested profile "${payload.applyToProfile}" not found; used the active server profile instead)`
-          : ` (used reference profile "${originalProfileName}")`;
+        ? 'explicitly requested profile'
+        : 'profile discovered via the enabled server binding';
 
     return {
       published: true,
@@ -1104,6 +1213,10 @@ export class RouterOsWorker implements IRouterWorker {
       profileSwitchVerified,
       profileUpdatedHtmlDirectory,
       profileResolution,
+      serverInterface: resolvedServerInterface,
+      serverAmbiguous: resolvedServerAmbiguous,
+      resolutionNotes,
+      verification,
       loginHtmlExpectedBytes,
       loginHtmlVerifiedBytes,
       originalProfileName,
@@ -1115,7 +1228,7 @@ export class RouterOsWorker implements IRouterWorker {
       // Only meaningful when rollbackAttempted is true; never claimed without
       // a post-restore read-back.
       rollbackVerified: false,
-      message: `Uploaded ${written.length} captive portal file(s) to ${stagingDir}/ (${verified.length} verified by byte size) and confirmed the effective served directory (re-read html-directory and html-directory-override) is "${stagingDir}" for profile "${profileUpdated}"${resolutionNote}.`,
+      message: `Uploaded ${written.length} captive portal file(s) to ${stagingDir}/ and verified them by byte size (${verified.length}/${written.length})${contentPhrase}. Target resolved by unified rules: ${resolutionNote} → profile "${profileUpdated ?? originalProfileName}"${resolvedServerName ? ` via server "${resolvedServerName}"` : ''}${resolvedServerInterface ? ` on interface "${resolvedServerInterface}"` : ''}${resolvedServerAmbiguous ? ' (several servers share this profile — none was picked arbitrarily)' : ''}; read-after-write confirmed the effective served directory is "${stagingDir}" (previous directory "${originalHtmlDirectory ?? 'hotspot'}" kept for rollback). Page served over HTTP: ${pageStateText}; authentication: NOT TESTED.${fullyOperational ? ' All verification stages proven — the portal is operational.' : ' This success covers upload and path activation ONLY and does NOT mean the portal is working end-to-end — see the verification object.'}`,
     };
   }
 

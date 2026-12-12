@@ -31,12 +31,20 @@ export class PublishPortalDto {
   directoryName?: string = 'hotspot';
 
   @ApiPropertyOptional({
-    description: 'HotSpot Server Profile to assign html-directory to',
-    example: 'hsprof1',
+    description: 'HotSpot Server Profile to assign html-directory to. Leave empty to auto-discover the profile bound to the enabled Hotspot server.',
+    example: 'hsp-sudafi',
   })
   @IsString()
   @IsOptional()
   applyToProfile?: string;
+
+  @ApiPropertyOptional({
+    description: 'Client-network interface of the Hotspot server (e.g. bridge-local). Used to disambiguate multiple Hotspot servers.',
+    example: 'bridge-local',
+  })
+  @IsString()
+  @IsOptional()
+  clientInterface?: string;
 
   @ApiPropertyOptional({
     description: 'Custom portal files imported from user device (HTML, CSS, JS, images)',

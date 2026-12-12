@@ -10,6 +10,22 @@ import {
   AgentCommandType,
 } from '@mikrotik-saas/shared-types';
 import { MikrotikClientFactory } from '../../core/mikrotik/mikrotik-client.factory';
+import { HOTSPOT_PAGE_PROBE } from './hotspot-page-probe';
+
+/**
+ * RouterOS reply for `/ip/hotspot/print`: ONE ENABLED Hotspot server bound to
+ * the given profile. The unified target resolver refuses to publish unless the
+ * chosen profile is referenced by an ENABLED server (a profile that merely
+ * exists is not proof that the portal is served), so every fake router that
+ * exposes profiles must also expose the bound server. Tests that specifically
+ * cover a missing / disabled server keep their own empty reply.
+ */
+const hsServerReply = (profileName: string) => [
+  {
+    type: '!re',
+    attributes: { '.id': '*s1', name: 'hs-sudafi', interface: 'bridge-local', profile: profileName },
+  },
+];
 
 describe('PortalService & PortalCompilerService (Task 5.1)', () => {
   let portalService: PortalService;
@@ -236,6 +252,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
       const mockClient = {
         connect: jest.fn().mockResolvedValue(undefined),
         executeCommand: jest.fn(async (cmd: string[]) => {
+          if (cmd[0] === '/ip/hotspot/print') return hsServerReply('hsprof1');
           if (cmd[0] === '/ip/hotspot/profile/print') {
             return [
               { type: '!re', attributes: { name: 'hsprof1', 'html-directory': 'hotspot' } },
@@ -357,6 +374,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
         connect: jest.fn().mockResolvedValue(undefined),
         executeCommand: jest.fn(async (cmd: (string | Buffer)[]) => {
           executedCommands.push(cmd);
+          if (cmd[0] === '/ip/hotspot/print') return hsServerReply('hsprof1');
           if (cmd[0] === '/ip/hotspot/profile/print') {
             return [
               { type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': profileHtmlDir } },
@@ -439,7 +457,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
       expect(res.profileUpdated).toBe('hsprof1');
       expect(res.profileSwitchVerified).toBe(true);
       expect(res.profileUpdatedHtmlDirectory).toBe('hotspot-staging');
-      expect(res.profileResolution).toBe('canonical');
+      expect(res.profileResolution).toBe('bound-server');
       expect(res.loginHtmlExpectedBytes).toBe(Buffer.byteLength('<h1>New Portal</h1>', 'utf8'));
       expect(res.loginHtmlVerifiedBytes).toBe(Buffer.byteLength('<h1>New Portal</h1>', 'utf8'));
     });
@@ -452,6 +470,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
         connect: jest.fn().mockResolvedValue(undefined),
         executeCommand: jest.fn(async (cmd: (string | Buffer)[]) => {
           executedCommands.push(cmd);
+          if (cmd[0] === '/ip/hotspot/print') return hsServerReply('hsprof1');
           if (cmd[0] === '/ip/hotspot/profile/print') {
             return [
               { type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': 'original-active-hotspot' } },
@@ -537,6 +556,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
         connect: jest.fn().mockResolvedValue(undefined),
         executeCommand: jest.fn(async (cmd: (string | Buffer)[]) => {
           executedCommands.push(cmd);
+          if (cmd[0] === '/ip/hotspot/print') return hsServerReply('hsprof1');
           if (cmd[0] === '/ip/hotspot/profile/print') {
             return [{ type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': profileHtmlDir } }];
           }
@@ -620,6 +640,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
         connect: jest.fn().mockResolvedValue(undefined),
         executeCommand: jest.fn(async (cmd: (string | Buffer)[]) => {
           executedCommands.push(cmd);
+          if (cmd[0] === '/ip/hotspot/print') return hsServerReply('hsprof1');
           if (cmd[0] === '/ip/hotspot/profile/print') {
             return [{ type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': 'hotspot-staging' } }];
           }
@@ -776,6 +797,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
       const mockClient = {
         connect: jest.fn().mockResolvedValue(undefined),
         executeCommand: jest.fn(async (cmd: (string | Buffer)[]) => {
+          if (cmd[0] === '/ip/hotspot/print') return hsServerReply('hsprof1');
           if (cmd[0] === '/ip/hotspot/profile/print') {
             return [{ type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': 'hotspot' } }];
           }
@@ -870,7 +892,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
           files: [{ name: 'login.html', content: '<h1>x</h1>' }],
           overwriteConfirmed: true,
         }),
-      ).rejects.toThrow('تعذر تحديد أي Hotspot Profile');
+      ).rejects.toThrow('لا يوجد أي Hotspot Server على الراوتر');
 
       // Hard guarantee: neither the profile nor any file was touched
       expect(executedCommands.some((c) => c[0] === '/ip/hotspot/profile/set')).toBe(false);
@@ -885,6 +907,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
         connect: jest.fn().mockResolvedValue(undefined),
         executeCommand: jest.fn(async (cmd: (string | Buffer)[]) => {
           executedCommands.push(cmd);
+          if (cmd[0] === '/ip/hotspot/print') return hsServerReply('hsprof1');
           if (cmd[0] === '/ip/hotspot/profile/print') {
             return [
               { type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': 'original-hotspot' } },
@@ -952,7 +975,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
       ]);
     });
 
-    it('should fall back to the active hotspot server profile when applyToProfile does not exist', async () => {
+    it('should discover the profile bound to the enabled Hotspot server when applyToProfile is empty', async () => {
       const executedCommands: (string | Buffer)[][] = [];
       const profileDirs: Record<string, string> = { '*1': 'hotspot', '*2': 'hotspot' };
       const mockClient = {
@@ -966,7 +989,12 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
             ];
           }
           if (cmd[0] === '/ip/hotspot/print') {
-            return [{ type: '!re', attributes: { profile: 'hsprof1' } }];
+            return [
+              {
+                type: '!re',
+                attributes: { '.id': '*s1', name: 'hs-sudafi', interface: 'bridge-local', profile: 'hsprof1' },
+              },
+            ];
           }
           if (cmd[0] === '/ip/hotspot/profile/set') {
             const idWord = cmd.find((c) => typeof c === 'string' && (c as string).startsWith('=.id='));
@@ -1017,13 +1045,16 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
 
       const res = await service.publishToRouter(mockTenantId, mockDeviceId, {
         directoryName: 'hotspot',
-        applyToProfile: 'does-not-exist',
+        // Empty target = discovery: the profile is taken from the ENABLED
+        // server binding, never from a "first profile wins" fallback.
+        applyToProfile: '',
         files: [{ name: 'login.html', content: '<h1>Hi</h1>' }],
         overwriteConfirmed: true,
       });
 
       expect(res.status).toBe('COMPLETED');
-      expect(res.profileResolution).toBe('active-server');
+      expect(res.profileResolution).toBe('bound-server');
+      expect(res.serverInterface).toBe('bridge-local');
       expect(res.profileUpdated).toBe('hsprof1');
       expect(res.profileSwitchVerified).toBe(true);
       expect(res.profileUpdatedHtmlDirectory).toBe('hotspot-staging');
@@ -1032,6 +1063,224 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
         (c) => c[0] === '/ip/hotspot/profile/set' && (c as string[]).includes('=.id=*1'),
       );
       expect(defaultTouched).toBe(false);
+    });
+
+    // --- A. Unified target resolution: no silent fallback, no false success ---
+
+    it('should reject a requested profile that does not exist instead of substituting another one', async () => {
+      const router = makeDirectRouter({ profile: { name: 'hsprof1' } });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service, { applyToProfile: 'hsprof-not-there' }).catch((e) => e);
+      expect(err.getResponse?.().code).toBe('REQUESTED_PROFILE_NOT_FOUND');
+      // Nothing was uploaded and no setting was touched
+      expect(router.commands.some((c) => c[0] === '/file/add')).toBe(false);
+      expect(router.commands.some((c) => c[0] === '/ip/hotspot/profile/set')).toBe(false);
+    });
+
+    it('should refuse to publish when the requested profile exists but no enabled server is bound to it', async () => {
+      const router = makeDirectRouter({
+        profile: { name: 'lonely-profile' },
+        serverProfile: 'some-other-profile',
+      });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service, { applyToProfile: 'lonely-profile' }).catch((e) => e);
+      expect(err.getResponse?.().code).toBe('PROFILE_NOT_BOUND_TO_SERVER');
+      expect(err.message).toContain('وجود البروفايل وحده ليس دليلاً');
+      expect(router.commands.some((c) => c[0] === '/file/add')).toBe(false);
+      expect(router.commands.some((c) => c[0] === '/ip/hotspot/profile/set')).toBe(false);
+    });
+
+    it('should refuse to publish when every Hotspot server is disabled', async () => {
+      const router = makeDirectRouter({ profile: { name: 'hsprof1' }, serverDisabled: true });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service, { applyToProfile: '' }).catch((e) => e);
+      expect(err.getResponse?.().code).toBe('NO_HOTSPOT_SERVER');
+      expect(err.message).toContain('معطّل');
+      expect(router.commands.some((c) => c[0] === '/file/add')).toBe(false);
+      expect(router.commands.some((c) => c[0] === '/ip/hotspot/profile/set')).toBe(false);
+    });
+
+    it('should refuse an ambiguous target (servers on different profiles) and disambiguate by interface', async () => {
+      const router = makeDirectRouter({
+        profile: { name: 'hsprof1' },
+        extraProfiles: [{ id: '*9', name: 'other-profile', htmlDirectory: 'hotspot' }],
+        extraServers: [
+          { name: 'srv-b', interface: 'bridge-guest', profile: 'other-profile' },
+        ],
+      });
+      const service = await buildDirectService(router.client);
+
+      // Without a client interface the choice would be arbitrary → refused.
+      const err: any = await publishDirect(service, { applyToProfile: '' }).catch((e) => e);
+      expect(err.getResponse?.().code).toBe('AMBIGUOUS_SERVER');
+      expect(Array.isArray(err.getResponse?.().candidates)).toBe(true);
+      expect(router.commands.some((c) => c[0] === '/file/add')).toBe(false);
+
+      // With the client interface the intended server is selected explicitly.
+      const res: any = await publishDirect(service, { applyToProfile: '', clientInterface: 'bridge-local' });
+      expect(res.status).toBe('COMPLETED');
+      expect(res.serverInterface).toBe('bridge-local');
+      expect(res.profileUpdated).toBe('hsprof1');
+    });
+
+    it('should fail explicitly when the profile list cannot be read (ROUTER_READ_FAILED)', async () => {
+      const router = makeDirectRouter({ failProfileRead: true });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service, { applyToProfile: '' }).catch((e) => e);
+      expect(err.getResponse?.().code).toBe('ROUTER_READ_FAILED');
+      expect(router.commands.some((c) => c[0] === '/file/add')).toBe(false);
+      expect(router.commands.some((c) => c[0] === '/ip/hotspot/profile/set')).toBe(false);
+    });
+
+    it('should fail explicitly when the Hotspot server list cannot be read (ROUTER_READ_FAILED)', async () => {
+      const router = makeDirectRouter({ failServerRead: true });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service, { applyToProfile: '' }).catch((e) => e);
+      expect(err.getResponse?.().code).toBe('ROUTER_READ_FAILED');
+      expect(router.commands.some((c) => c[0] === '/file/add')).toBe(false);
+    });
+
+    // --- Staged verification: upload ≠ working portal ---
+
+    it('should return staged verification with pageServedOverHttp=NOT_TESTED when no probe is bound', async () => {
+      const router = makeDirectRouter({ profile: { name: 'hsprof1' } });
+      const service = await buildDirectService(router.client);
+
+      const res: any = await publishDirect(service, { applyToProfile: '' });
+
+      expect(res.status).toBe('COMPLETED');
+      expect(res.verification).toBeDefined();
+      expect(res.verification.filesUploaded.status).toBe('PASS');
+      expect(res.verification.filesVerifiedBySize.status).toBe('PASS');
+      expect(res.verification.profileBoundToServer.status).toBe('PASS');
+      expect(res.verification.htmlDirectorySwitch.status).toBe('PASS');
+      // No probe bound ⇒ the page stage is honestly NOT tested, never a pass
+      expect(res.verification.pageServedOverHttp.status).toBe('NOT_TESTED');
+      expect(res.verification.authentication.status).toBe('NOT_TESTED');
+      expect(res.message).toContain('لم يُجرَ');
+      expect(res.message).toContain('verification');
+    });
+
+    it('should label pageServedOverHttp=PASS when an injected probe proves the page is served', async () => {
+      const router = makeDirectRouter({ profile: { name: 'hsprof1' } });
+      const probe = {
+        probe: jest.fn().mockResolvedValue({
+          status: 'PASS' as const,
+          url: 'http://10.5.50.1/login.html',
+          detail: 'HTTP 200 with login form',
+        }),
+      };
+      const module: TestingModule = await Test.createTestingModule({
+        providers: [
+          PortalService,
+          PortalCompilerService,
+          { provide: DevicesService, useValue: devicesService },
+          { provide: AgentService, useValue: agentService },
+          { provide: MikrotikClientFactory, useValue: { getClient: jest.fn().mockResolvedValue(router.client) } },
+          { provide: HOTSPOT_PAGE_PROBE, useValue: probe },
+        ],
+      }).compile();
+      devicesService.findById.mockResolvedValue({
+        id: mockDeviceId,
+        name: 'CCR Router',
+        passwordEncrypted: 'enc-pass',
+      });
+      const service = module.get<PortalService>(PortalService);
+
+      const res: any = await publishDirect(service, { applyToProfile: '' });
+
+      expect(res.verification.pageServedOverHttp.status).toBe('PASS');
+      expect(probe.probe).toHaveBeenCalled();
+      // Authentication is still never claimed without a field test
+      expect(res.verification.authentication.status).toBe('NOT_TESTED');
+      expect(res.message).toContain('تقديم الصفحة عبر HTTP = ناجح');
+    });
+
+    it('should label pageServedOverHttp=FAIL when the probe shows no portal service (publish stays honest)', async () => {
+      const router = makeDirectRouter({ profile: { name: 'hsprof1' } });
+      const probe = {
+        probe: jest.fn().mockResolvedValue({
+          status: 'FAIL' as const,
+          url: 'http://10.5.50.1/login.html',
+          detail: 'ECONNREFUSED on port 80',
+        }),
+      };
+      const module: TestingModule = await Test.createTestingModule({
+        providers: [
+          PortalService,
+          PortalCompilerService,
+          { provide: DevicesService, useValue: devicesService },
+          { provide: AgentService, useValue: agentService },
+          { provide: MikrotikClientFactory, useValue: { getClient: jest.fn().mockResolvedValue(router.client) } },
+          { provide: HOTSPOT_PAGE_PROBE, useValue: probe },
+        ],
+      }).compile();
+      devicesService.findById.mockResolvedValue({
+        id: mockDeviceId,
+        name: 'CCR Router',
+        passwordEncrypted: 'enc-pass',
+      });
+      const service = module.get<PortalService>(PortalService);
+
+      const res: any = await publishDirect(service, { applyToProfile: '' });
+
+      expect(res.status).toBe('COMPLETED');
+      expect(res.verification.pageServedOverHttp.status).toBe('FAIL');
+      expect(res.message).toContain('فشل');
+      expect(res.message).toContain('لا يعني أن البوابة تعمل بالكامل');
+    });
+
+    it('should fail closed when the content read-back differs from what was sent (size matches)', async () => {
+      const router = makeDirectRouter({ contentsValue: 'tampered-payload' });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service, { applyToProfile: 'hsprof1' }).catch((e) => e);
+      expect(err.getResponse?.().code).toBe('PORTAL_CONTENT_MISMATCH');
+      // The profile switch must never happen after a content mismatch
+      expect(router.commands.some((c) => c[0] === '/ip/hotspot/profile/set')).toBe(false);
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot');
+    });
+
+    it('should report filesVerifiedByContent=PASS when RouterOS returns matching contents', async () => {
+      const router = makeDirectRouter({ contentsValue: '<html><body>Portal</body></html>' });
+      const service = await buildDirectService(router.client);
+
+      const res: any = await publishDirect(service, { applyToProfile: 'hsprof1' });
+
+      expect(res.verification.filesVerifiedByContent.status).toBe('PASS');
+      expect(res.message).toContain('وتطابق المحتوى نصياً');
+    });
+
+    it('should report filesVerifiedByContent=NOT_TESTED when RouterOS exposes no contents attribute', async () => {
+      const router = makeDirectRouter();
+      const service = await buildDirectService(router.client);
+
+      const res: any = await publishDirect(service, { applyToProfile: 'hsprof1' });
+
+      expect(res.verification.filesVerifiedByContent.status).toBe('NOT_TESTED');
+      expect(res.message).not.toContain('وتطابق المحتوى نصياً');
+    });
+
+    it('should report every verification stage as NOT_TESTED while the command is only queued (PENDING)', async () => {
+      // No MikrotikClientFactory in this module ⇒ agent path ⇒ PENDING.
+      const templates = await portalService.listTemplates(mockTenantId);
+      const res: any = await portalService.publishToRouter(mockTenantId, mockDeviceId, {
+        templateId: templates[0].id,
+        directoryName: 'hotspot',
+      });
+
+      expect(res.status).toBe('PENDING');
+      expect(res.verification).toBeDefined();
+      for (const stage of Object.values(res.verification) as Array<{ status: string }>) {
+        if (stage && typeof stage === 'object' && 'status' in stage) {
+          expect(stage.status).toBe('NOT_TESTED');
+        }
+      }
     });
 
     it('should compute exact MD5 matching Node crypto for high-byte (>=128) CHAP inputs', () => {
@@ -1065,6 +1314,20 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
       failRollbackRead?: boolean;
       rollbackReadBackValue?: string;
       spawnOverrideDirOnUpload?: string;
+      /** Extra profiles made visible by `/ip/hotspot/profile/print`. */
+      extraProfiles?: Array<{ id?: string; name: string; htmlDirectory?: string }>;
+      /** Profile the ENABLED Hotspot server is bound to (default: the profile under test). */
+      serverProfile?: string;
+      /** When true the only server present is DISABLED → NO_HOTSPOT_SERVER. */
+      serverDisabled?: boolean;
+      /** Extra enabled servers (ambiguity / multi-server scenarios). */
+      extraServers?: Array<{ name?: string; interface?: string; profile: string }>;
+      /** Simulate a failing `/ip/hotspot/print` → ROUTER_READ_FAILED. */
+      failServerRead?: boolean;
+      /** Simulate a failing `/ip/hotspot/profile/print` → ROUTER_READ_FAILED. */
+      failProfileRead?: boolean;
+      /** Returned as `contents` on `?name=` reads (content read-back stage). */
+      contentsValue?: string;
     };
 
     /** Stateful fake RouterOS direct client for the unified publish path. */
@@ -1117,7 +1380,17 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
             if (nameArg) {
               const name = nameArg.slice('?name='.length);
               if (!files.has(name)) return [];
-              return [{ type: '!re', attributes: { '.id': idFor(name), name, ...sizeAttrs(name) } }];
+              return [
+                {
+                  type: '!re',
+                  attributes: {
+                    '.id': idFor(name),
+                    name,
+                    ...sizeAttrs(name),
+                    ...(opts.contentsValue !== undefined ? { contents: opts.contentsValue } : {}),
+                  },
+                },
+              ];
             }
             return Array.from(files.keys()).map((name) => ({
               type: '!re',
@@ -1165,6 +1438,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
           }
 
           if (c === '/ip/hotspot/profile/print') {
+            if (opts.failProfileRead) throw new Error('profile list read failed');
             // Read AFTER a restore attempt (2nd profile/set).
             if (setCount >= 2 && !rollbackPrintConsumed) {
               rollbackPrintConsumed = true;
@@ -1178,7 +1452,18 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
               const v = opts.verifyReadBackValue;
               return rows((p) => v ?? p.htmlDirectory);
             }
-            return rows((p) => p.htmlDirectory);
+            return [
+              ...rows((p) => p.htmlDirectory),
+              ...(opts.extraProfiles ?? []).map((p) => ({
+                type: '!re',
+                attributes: {
+                  '.id': p.id ?? '*x',
+                  name: p.name,
+                  'html-directory': p.htmlDirectory ?? 'hotspot',
+                  'html-directory-override': '',
+                },
+              })),
+            ];
           }
 
           if (c === '/ip/hotspot/profile/set') {
@@ -1201,7 +1486,36 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
             return [{ type: '!done' }];
           }
 
-          if (c === '/ip/hotspot/print') return [];
+          if (c === '/ip/hotspot/print') {
+            if (opts.failServerRead) throw new Error('hotspot server list read failed');
+            const bound = opts.serverProfile ?? profiles[0].name;
+            if (opts.serverDisabled) {
+              // Present but DISABLED: the resolver must ignore it and refuse
+              // to publish (a disabled server never serves the login page).
+              return [
+                {
+                  type: '!re',
+                  attributes: { '.id': '*s1', name: 'hs-sudafi', interface: 'bridge-local', profile: bound, disabled: 'yes' },
+                },
+              ];
+            }
+            const servers = [
+              {
+                type: '!re',
+                attributes: { '.id': '*s1', name: 'hs-sudafi', interface: 'bridge-local', profile: bound },
+              },
+            ];
+            const extras = (opts.extraServers ?? []).map((s, i) => ({
+              type: '!re',
+              attributes: {
+                '.id': `*x${i + 1}`,
+                name: s.name ?? `extra-${i + 1}`,
+                interface: s.interface ?? `ether-x${i + 1}`,
+                profile: s.profile,
+              },
+            }));
+            return [...servers, ...extras];
+          }
 
           return [{ type: '!done' }];
         }),

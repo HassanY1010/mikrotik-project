@@ -11,6 +11,7 @@ import '../models/router_provisioning_models.dart';
 import '../models/models.dart';
 import 'ntp_duplicate_reconciler.dart';
 import 'provisioning_verification.dart';
+import 'hotspot_target_resolution.dart';
 
 /// Structured REST operation representation with verified HTTP method, path, and payload
 class MikrotikRestOperation {
@@ -3114,6 +3115,7 @@ class MikrotikDiscoveryService {
     required List<dynamic> files,
     String directoryName = 'hotspot',
     String? applyToProfile,
+    String? clientInterface,
     int apiPort = 8728,
     bool useSsl = false,
     bool overwriteConfirmed = false,
@@ -3152,71 +3154,59 @@ class MikrotikDiscoveryService {
         );
       }
 
-      // 1. Unified target-profile resolution (mirrors API & Agent paths):
-      //    requested -> active-server -> canonical('Mikrotik' | 'default' | first)
-      //    -> none (hard failure: publishing without activation = false success).
-      //    Exactly ONE profile is targeted — the same single-profile policy as
-      //    API and Agent; Flutter never updates several profiles while the
-      //    other paths update one. Resolution and the override gate run BEFORE
-      //    any upload so a rejected publish never writes a single file.
-      final servers = await client.sendCommand(['/ip/hotspot/print']);
-      final profs = await client.sendCommand(['/ip/hotspot/profile/print']);
-
-      final String? requestedProfileName =
-          (applyToProfile != null && applyToProfile.trim().isNotEmpty) ? applyToProfile.trim() : null;
-      String? requestedProfileNote;
-      String profileResolution = 'none';
-      Map<String, String>? targetProfile;
-
-      if (requestedProfileName != null) {
-        final match = profs.where((p) => p['name'] == requestedProfileName).firstOrNull;
-        if (match != null) {
-          targetProfile = match;
-          profileResolution = 'requested';
-        } else {
-          requestedProfileNote =
-              'تنبيه: البروفايل المطلوب ($requestedProfileName) غير موجود على الراوتر؛ تم استخدام بروفايل مكتشف بدلاً منه بشكل صريح.';
-        }
-      }
-
-      // No explicit (matching) target: discover the profile bound to a running
-      // hotspot server.
-      if (targetProfile == null) {
-        for (final srv in servers) {
-          final pName = srv['profile'];
-          if (pName == null || pName.isEmpty) continue;
-          final match = profs.where((p) => p['name'] == pName).firstOrNull;
-          if (match != null) {
-            targetProfile = match;
-            profileResolution = 'active-server';
-            break;
-          }
-        }
-      }
-
-      // Deterministic canonical fallback (only when nothing above matched)
-      if (targetProfile == null) {
-        final canonical = profs.where((p) => p['name'] == 'Mikrotik').firstOrNull ??
-            profs.where((p) => p['name'] == 'default').firstOrNull ??
-            profs.firstOrNull;
-        if (canonical != null && canonical['name'] != null) {
-          targetProfile = canonical;
-          profileResolution = 'canonical';
-        }
-      }
-
-      if (targetProfile == null || targetProfile['.id'] == null || targetProfile['name'] == null) {
+      // 1. UNIFIED TARGET RESOLUTION (shared contract mirrored from
+      //    packages/shared-types/src/hotspot-target-resolution.ts — the SAME
+      //    rules run in the API, the Agent and Flutter). Both reads are
+      //    required and neither is swallowed: a transport failure is an
+      //    explicit ROUTER_READ_FAILED (never a silent empty list), the
+      //    chosen profile MUST be referenced by an ENABLED Hotspot Server, and
+      //    there is no "first profile wins" fallback — an ambiguous choice is
+      //    refused instead of silently resolved. Resolution and the override
+      //    gate run BEFORE any upload so a rejected publish writes nothing.
+      List<Map<String, String>> serverRows;
+      List<Map<String, String>> profileRows;
+      try {
+        serverRows = await client.sendCommand(['/ip/hotspot/print']);
+        profileRows = await client.sendCommand(['/ip/hotspot/profile/print']);
+      } catch (readErr) {
+        // Rule 1 of the unified contract: a failed read is a HARD failure
+        // with its own explicit code — never downgraded into "no servers
+        // found" and never into a fallback target selection.
         throw PortalPublishException(
-          code: 'NO_HOTSPOT_PROFILE',
+          code: 'ROUTER_READ_FAILED',
           message:
-              'فشل في مرحلة تحديد البروفايل: لم يتم العثور على أي Hotspot Profile على الراوتر — لم يتم تغيير html-directory ولن يُعلَّم النشر كناجح.',
+              'تعذر قراءة قوائم خوادم الهوتسبوت والبروفايلات من الراوتر عبر RouterOS API — لا يمكن تحديد هدف النشر بدون قراءة موثقة. لم يتم تغيير html-directory ولن يُعلَّم النشر كناجح. ($readErr)',
         );
       }
 
-      final targetProfileId = targetProfile['.id']!;
-      final targetProfileName = targetProfile['name']!;
-      final originalHtmlDirectory = targetProfile['html-directory'] ?? 'hotspot';
-      final originalHtmlDirectoryOverride = (targetProfile['html-directory-override'] ?? '').trim();
+      final resolution = resolveHotspotTarget(
+        profilesReadOk: true, // sendCommand throws on transport failure
+        serversReadOk: true,
+        profiles: _asRouterAttributes(profileRows),
+        servers: _asRouterAttributes(serverRows),
+        requestedProfileName: applyToProfile,
+        clientInterface: clientInterface,
+      );
+      if (!resolution.ok || resolution.target == null) {
+        final f = resolution.failure!;
+        throw PortalPublishException(
+          code: f.code,
+          message: f.message,
+          candidates: f.candidates,
+        );
+      }
+
+      final target = resolution.target!;
+      final String targetProfileId = target.profileId;
+      final String targetProfileName = target.profileName;
+      final String originalHtmlDirectory = target.htmlDirectory;
+      final String originalHtmlDirectoryOverride = target.htmlDirectoryOverride;
+      final String profileResolution = target.resolution;
+      final List<String> resolutionNotes = target.notes;
+      final String? resolvedServerInterface = target.serverInterface;
+      final String? resolvedServerName = target.serverName;
+      final bool resolvedServerAmbiguous = target.serverAmbiguous;
+      final String? hotspotAddress = target.profile['hotspot-address'];
 
       // html-directory-override gate (P0): RouterOS serves the login pages from
       // html-directory-override when it is set AND its directory exists —
@@ -3262,6 +3252,8 @@ class MikrotikDiscoveryService {
 
       final filesWritten = <String>[];
       final expectedSizes = <String, int>{};
+      final filesToWriteCount =
+          files.where((f) => f is Map && (f['name']?.toString() ?? '').isNotEmpty).length;
       for (final rawFile in files) {
         if (rawFile is! Map) continue;
         final file = Map<String, dynamic>.from(rawFile);
@@ -3375,6 +3367,57 @@ class MikrotikDiscoveryService {
         filesVerified.add(fName);
       }
 
+      // 1b. CONTENT read-back (integrity beyond byte size). Byte size can
+      //     match while the payload differs; when RouterOS inlines `contents`
+      //     for a text file we compare it (with EOL normalization as fallback)
+      //     and fail closed on any difference. When the attribute is
+      //     unavailable the stage stays NOT_TESTED with an explicit reason —
+      //     size-only verification is never dressed up as a content check.
+      PublishVerificationStage filesVerifiedByContent = PublishVerificationStage(
+        PublishVerificationStage.notTested,
+        'لم يُتحقَّق من المحتوى نصياً: RouterOS لم يعيد حقل contents للملفات عبر هذا الاتصال (التحقق اقتصر على الحجم بالبايت).',
+      );
+      {
+        String normalizeEol(String s) => s.replaceAll('\r\n', '\n');
+        int contentCompared = 0;
+        for (final rawFile in files) {
+          if (rawFile is! Map) continue;
+          final file = Map<String, dynamic>.from(rawFile);
+          final fName = file['name']?.toString() ?? '';
+          if (fName.isEmpty) continue;
+          final encoding = file['encoding']?.toString();
+          if (encoding == 'base64') continue; // binary files are not inlined
+          final fullPath = '$stagingDir/$fName';
+          List<Map<String, String?>> rows;
+          try {
+            rows = await client.sendCommand(['/file/print', '?name=$fullPath']);
+          } catch (_) {
+            continue; // read failure → stage stays NOT_TESTED (never a fake pass)
+          }
+          if (rows.isEmpty) continue;
+          final contents = rows.first['contents'];
+          if (contents == null) continue;
+          contentCompared += 1;
+          final expected = file['content']?.toString() ?? '';
+          if (contents != expected && normalizeEol(contents) != normalizeEol(expected)) {
+            throw PortalPublishException(
+              code: 'PORTAL_CONTENT_MISMATCH',
+              message:
+                  'المحتوى المقروء من الراوتر للملف ($fullPath) لا يطابق المحتوى المرسل رغم تطابق الحجم — رُفض النشر (fail-closed). لم يتم تغيير html-directory ولن يُعلَّم النشر كناجح.',
+            );
+          }
+        }
+        filesVerifiedByContent = contentCompared > 0
+            ? PublishVerificationStage(
+                PublishVerificationStage.pass,
+                'تمت مطابقة المحتوى نصياً بعد القراءة من الراوتر لـ $contentCompared ملف نصي.',
+              )
+            : PublishVerificationStage(
+                PublishVerificationStage.notTested,
+                'RouterOS لم يعيد حقل contents لأي ملف عبر هذا الاتصال؛ التحقق من المحتوى لم يُجرَ (الحجم بالبايت تم التحقق منه فقط).',
+              );
+      }
+
       // 2. Atomic html-directory switch on the resolved profile with READ-BACK
       //    verification and a VERIFIED rollback on failure (P0): after the
       //    switch we re-read BOTH html-directory and html-directory-override
@@ -3469,6 +3512,47 @@ class MikrotikDiscoveryService {
         }
       }
 
+      // 3. HTTP probe of the login page — the ONLY stage that can show the
+      //    page is really served. It never fails the publish; it only labels
+      //    the stage honestly (PASS / FAIL / NOT_TESTED + reason).
+      final PublishVerificationStage pageServedOverHttp = await _probeHotspotPage(
+        host: host,
+        hotspotAddress: hotspotAddress,
+      );
+
+      // Staged verification: every stage independent, never a blanket success.
+      final verification = HotspotPublishVerification(
+        filesUploaded: PublishVerificationStage(
+          PublishVerificationStage.pass,
+          'رُفعت ${filesWritten.length} ملف إلى ($stagingDir).',
+        ),
+        filesVerifiedBySize: PublishVerificationStage(
+          PublishVerificationStage.pass,
+          'تم التحقق من ${filesVerified.length}/$filesToWriteCount ملف داخل المجلد المستهدف بالحجم بالبايت.',
+        ),
+        filesVerifiedByContent: filesVerifiedByContent,
+        profileBoundToServer: PublishVerificationStage(
+          PublishVerificationStage.pass,
+          'البروفايل ($targetProfileName) مرتبط بخادم هوتسبوت نشط${resolvedServerName != null ? ' ($resolvedServerName)' : ''}${resolvedServerInterface != null ? ' على الواجهة ($resolvedServerInterface)' : ''}.',
+        ),
+        htmlDirectorySwitch: _htmlSwitchStage(profileSwitchVerified, stagingDir),
+        pageServedOverHttp: pageServedOverHttp,
+        authentication: notTestedStage(
+          'لم تُجرَ مصادقة فعلية (لا اختبار ميداني ولا بيانات اختبار من هذه البيئة).',
+        ),
+      );
+
+      final fullyOperational = verification.fullyOperational;
+      final pageStateText = pageServedOverHttp.status == PublishVerificationStage.pass
+          ? 'ناجح (صفحة الدخول تُقدَّم عبر HTTP)'
+          : pageServedOverHttp.status == PublishVerificationStage.fail
+              ? 'فشل — ${pageServedOverHttp.detail ?? 'لا تُقدَّم الصفحة'}'
+              : 'لم يُجرَ';
+      final contentPhrase =
+          filesVerifiedByContent.status == PublishVerificationStage.pass ? ' وتطابق المحتوى نصياً' : '';
+      final resolutionNote =
+          profileResolution == 'requested' ? 'البروفايل المطلوب صراحةً' : 'بروفايل مكتشف عبر الخادم النشط';
+
       return {
         'success': true,
         'stagingDirectory': stagingDir,
@@ -3479,9 +3563,13 @@ class MikrotikDiscoveryService {
         'profileSwitchVerified': profileSwitchVerified,
         'profileUpdatedHtmlDirectory': profileUpdatedHtmlDirectory,
         'profileResolution': profileResolution,
-        if (requestedProfileNote != null) 'profileResolutionNote': requestedProfileNote,
+        'serverInterface': resolvedServerInterface,
+        'serverAmbiguous': resolvedServerAmbiguous,
+        'resolutionNotes': resolutionNotes,
+        'verification': verification.toJson(),
         if (loginHtmlExpectedBytes != null) 'loginHtmlExpectedBytes': loginHtmlExpectedBytes,
         if (loginHtmlVerifiedBytes != null) 'loginHtmlVerifiedBytes': loginHtmlVerifiedBytes,
+        'originalProfileName': targetProfileName,
         'originalHtmlDirectory': originalHtmlDirectory,
         'originalHtmlDirectoryOverride': originalHtmlDirectoryOverride,
         // Success path: nothing needed to be restored, and no restore is
@@ -3489,10 +3577,101 @@ class MikrotikDiscoveryService {
         'rollbackAttempted': false,
         'rollbackVerified': false,
         'message':
-            'تم نشر ${filesVerified.length} ملف والتحقق من أحجامها بالكامل في ($stagingDir)، وتم التحقق بقراءة القيمتين (html-directory و html-directory-override) بعد التغيير للتأكد أن المجلد الذي سيقدمه Hotspot هو ($stagingDir) للبروفايل ($profileUpdated)${requestedProfileNote != null ? '. $requestedProfileNote' : ''}.',
+            'تم رفع ${filesWritten.length} ملف إلى ($stagingDir) والتحقق من أحجامها بالبايت (${filesVerified.length}/$filesToWriteCount)$contentPhrase، وتحديد الهدف عبر القواعد الموحدة: $resolutionNote → البروفايل ($profileUpdated)${resolvedServerName != null ? ' عبر الخادم ($resolvedServerName)' : ''}${resolvedServerInterface != null ? ' على الواجهة ($resolvedServerInterface)' : ''}${resolvedServerAmbiguous ? ' (عدة خوادم على نفس البروفايل — لم يُخترَ واحد عشوائياً)' : ''}، وتأكيد قراءة html-directory=($stagingDir) بعد التغيير (المجلد السابق ($originalHtmlDirectory) محفوظ للتراجع). الحالة التشغيلية: تقديم الصفحة عبر HTTP = $pageStateText؛ المصادقة = لم تُجرَ.${fullyOperational ? ' كل مراحل التحقق مثبتة — البوابة تعمل.' : ' هذا النجاح يخص الرفع وتفعيل المسار فقط ولا يعني أن البوابة تعمل بالكامل — راجع حقل verification.'}',
       };
     } finally {
       await client.close();
+    }
+  }
+
+  /// Converts raw RouterOS `!re` rows into the unified resolution shape
+  /// (mirror of `RouterAttributes` in hotspot-target-resolution.ts).
+  List<RouterAttributes> _asRouterAttributes(List<Map<String, String>> rows) =>
+      rows.map((row) => Map<String, String?>.from(row)).toList();
+
+  /// Verification stage for the html-directory switch. Kept as a function so
+  /// the (always-true) runtime flag is not constant-folded by the analyzer —
+  /// the false branch must stay reachable if the control flow ever changes.
+  PublishVerificationStage _htmlSwitchStage(bool verified, String stagingDir) => verified
+      ? PublishVerificationStage(
+          PublishVerificationStage.pass,
+          'قراءة بعد الكتابة أكدت html-directory=($stagingDir) وأن المجلد الفعلي المُقدَّم هوه.',
+        )
+      : notTestedStage('لم يتم تبديل html-directory.');
+
+  /// HTTP probe of the login page — the ONLY stage that can show the page is
+  /// really served. Never fails the publish; only labels the stage
+  /// PASS / FAIL / NOT_TESTED with an explicit reason (mirror of
+  /// apps/api/src/modules/portal/hotspot-page-probe.ts).
+  Future<PublishVerificationStage> _probeHotspotPage({
+    required String host,
+    String? hotspotAddress,
+    Duration timeout = const Duration(seconds: 3),
+  }) async {
+    final target =
+        (hotspotAddress != null && hotspotAddress.trim().isNotEmpty) ? hotspotAddress.trim() : host.trim();
+    final url = 'http://$target/login.html';
+    if (target.isEmpty) {
+      return PublishVerificationStage(PublishVerificationStage.notTested, 'لا يوجد عنوان للاختبار.');
+    }
+    final client = HttpClient()..connectionTimeout = timeout;
+    try {
+      final req = await client.getUrl(Uri.parse(url)).timeout(timeout);
+      req.followRedirects = false;
+      final res = await req.close().timeout(timeout);
+
+      if (res.statusCode >= 300 && res.statusCode < 400) {
+        final location = res.headers.value('location') ?? '';
+        if (RegExp('login', caseSensitive: false).hasMatch(location)) {
+          return PublishVerificationStage(
+            PublishVerificationStage.pass,
+            'الراوتر حوّل الطلب إلى ($location) — خدمة Hotspot اعتراضية نشطة وصفحة الدخول تُقدَّم. [$url]',
+          );
+        }
+        return PublishVerificationStage(
+          PublishVerificationStage.fail,
+          'استجابة توجيه ${res.statusCode} إلى (${location.isEmpty ? 'بدون موقع' : location}) لا تشير إلى صفحة تسجيل الدخول. [$url]',
+        );
+      }
+
+      final buffer = StringBuffer();
+      await for (final piece in res.transform(utf8.decoder)) {
+        buffer.write(piece);
+        if (buffer.length > 65536) break;
+      }
+      final body = buffer.toString();
+
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        if (RegExp('link-login-only|<form', caseSensitive: false).hasMatch(body)) {
+          return PublishVerificationStage(
+            PublishVerificationStage.pass,
+            'استجابة HTTP ${res.statusCode} تحتوي على نموذج تسجيل الدخول (${body.length} بايت). [$url]',
+          );
+        }
+        return PublishVerificationStage(
+          PublishVerificationStage.fail,
+          'استجابة HTTP ${res.statusCode} لكن المحتوى ليس صفحة دخول Hotspot (${body.length} بايت). [$url]',
+        );
+      }
+      return PublishVerificationStage(
+        PublishVerificationStage.fail,
+        'استجابة HTTP ${res.statusCode} من الراوتر. [$url]',
+      );
+    } catch (err) {
+      final text = err.toString();
+      final refused = text.contains('refused') || text.contains('10061') || text.contains('111');
+      if (err is SocketException && refused) {
+        return PublishVerificationStage(
+          PublishVerificationStage.fail,
+          'العنوان يستجيب على مستوى الشبكة لكن لا توجد خدمة HTTP للصفحة على المنفذ 80 ($text). [$url]',
+        );
+      }
+      return PublishVerificationStage(
+        PublishVerificationStage.notTested,
+        'تعذر الوصول إلى $url من موقع التنفيذ ($text) — لم يُجرَ اختبار تقديم الصفحة.',
+      );
+    } finally {
+      client.close(force: true);
     }
   }
 
@@ -3582,6 +3761,7 @@ class PortalPublishException implements Exception {
     this.rollbackAttempted,
     this.rollbackVerified,
     this.rollbackReadBackHtmlDirectory,
+    this.candidates,
   });
 
   final String code;
@@ -3594,6 +3774,10 @@ class PortalPublishException implements Exception {
   final bool? rollbackAttempted;
   final bool? rollbackVerified;
   final String? rollbackReadBackHtmlDirectory;
+
+  /// Server/profile candidates behind an ambiguous or unserved-interface
+  /// resolution failure (see hotspot_target_resolution.dart).
+  final List<Map<String, String>>? candidates;
 
   @override
   String toString() => message;

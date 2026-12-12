@@ -5,6 +5,7 @@ import {
   BadRequestException,
   ConflictException,
   BadGatewayException,
+  Inject,
   Logger,
   Optional,
 } from '@nestjs/common';
@@ -13,6 +14,10 @@ import { DevicesService } from '../devices/devices.service';
 import { AgentService } from '../agent/agent.service';
 import { PortalCompilerService } from './portal-compiler.service';
 import { MikrotikClientFactory } from '../../core/mikrotik/mikrotik-client.factory';
+import {
+  HOTSPOT_PAGE_PROBE,
+  HotspotPageProbe,
+} from './hotspot-page-probe';
 import {
   CreatePortalTemplateDto,
   UpdatePortalTemplateDto,
@@ -26,6 +31,13 @@ import {
   HotspotPortalFile,
   HotspotInspectionResult,
   PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES,
+  resolveHotspotTarget,
+  notTestedStage,
+  isPortalFullyOperational,
+  pendingPublishVerification,
+  type HotspotPublishVerification,
+  type PublishVerificationStage,
+  type RouterAttributes,
 } from '@mikrotik-saas/shared-types';
 
 @Injectable()
@@ -40,6 +52,12 @@ export class PortalService {
     private readonly agentService: AgentService,
     private readonly compilerService: PortalCompilerService,
     @Optional() private readonly mikrotikClientFactory?: MikrotikClientFactory,
+    /**
+     * Optional HTTP probe of the login page. Absent in unit tests and in
+     * deployments without reachability — then the `pageServedOverHttp` stage
+     * is reported as NOT_TESTED instead of being claimed as a pass.
+     */
+    @Optional() @Inject(HOTSPOT_PAGE_PROBE) private readonly pageProbe?: HotspotPageProbe,
   ) {}
 
   private isPrivateHost(host?: string): boolean {
@@ -348,7 +366,10 @@ export class PortalService {
         deviceName: device.name,
         activeDirectory: 'hotspot',
         hasFlashStorage: false,
-        profiles: [{ name: 'hsprof1', htmlDirectory: 'hotspot' }],
+        // NEVER fabricate a profile list here: the phone reads it from the
+        // router itself. An empty list means "not read from this vantage
+        // point", not "no profile exists".
+        profiles: [],
         existingFilesCount: 0,
         existingFiles: [],
       };
@@ -377,8 +398,11 @@ export class PortalService {
               activeDirectory = hDir;
             }
           }
-        } catch {
-          profiles.push({ name: 'hsprof1', htmlDirectory: 'hotspot' });
+        } catch (profReadErr) {
+          // A read failure is surfaced as an EMPTY list — fabricating a
+          // profile name (the old silent "hsprof1") would make the UI offer a
+          // target that does not exist on the router.
+          this.logger.warn(`Could not read hotspot profiles for inspection on ${device.name}: ${profReadErr}`);
         }
 
         // 2. Get files and detect flash storage
@@ -435,7 +459,14 @@ export class PortalService {
     profileUpdated?: string;
     profileSwitchVerified?: boolean;
     profileUpdatedHtmlDirectory?: string;
-    profileResolution?: 'requested' | 'active-server' | 'canonical' | 'none';
+    profileResolution?: 'requested' | 'bound-server';
+    /** Interface of the resolved Hotspot server (null when ambiguous/unknown). */
+    serverInterface?: string | null;
+    /** True when several enabled servers share the resolved profile. */
+    serverAmbiguous?: boolean;
+    resolutionNotes?: string[];
+    /** Staged verification — see `HotspotPublishVerification`. */
+    verification?: HotspotPublishVerification;
     loginHtmlExpectedBytes?: number;
     loginHtmlVerifiedBytes?: number;
     originalProfileName?: string;
@@ -632,8 +663,11 @@ export class PortalService {
         files: filesToWrite,
         requiresLocalExecution: true,
         loginHtmlExpectedBytes,
+        verification: pendingPublishVerification(
+          'لم يبدأ الرفع على الراوتر بعد: هذه مرحلة تجهيز الملفات محلياً فقط.',
+        ),
         message:
-          'تم تجهيز ملفات الصفحة بنجاح. الراوتر متصل محلياً؛ سيتم رفع الملفات مباشرة من الهاتف عبر الشبكة المحلية.',
+          'تم تجهيز ملفات الصفحة فقط (compile). الراوتر متصل محلياً وسيتم رفع الملفات من الهاتف عبر الشبكة المحلية — التجهيز ليس نشراً ولا دليلاً على ظهور صفحة الدخول؛ الحالة النهائية تُعرض بعد الرفع والتحقق الفعليين.',
       };
     }
 
@@ -674,74 +708,70 @@ export class PortalService {
           });
         }
 
-        // 3c. Unified target-profile resolution (mirrored in Agent & Flutter paths):
-        //     requested -> active-server -> canonical('Mikrotik' | 'default' | first) -> none.
-        //     'none' is a hard failure: publishing without activating a profile would
-        //     be a false success (files uploaded but never served).
+        // 3c. UNIFIED TARGET RESOLUTION (shared contract:
+        //     packages/shared-types/src/hotspot-target-resolution.ts, mirrored in
+        //     Agent + Flutter). BOTH reads are required and neither is swallowed:
+        //     a read failure is ROUTER_READ_FAILED (hard failure), the chosen
+        //     profile MUST be referenced by an ENABLED Hotspot Server, and no
+        //     "first profile wins" fallback exists anymore — an ambiguous choice
+        //     (several servers on different profiles, or none bound) is refused.
         let originalProfileName: string | undefined;
         let originalHtmlDirectory: string | undefined;
         let originalHtmlDirectoryOverride = '';
         let targetProfileId: string | undefined;
-        let profileResolution: 'requested' | 'active-server' | 'canonical' | 'none' = 'none';
+        let profileResolution: 'requested' | 'bound-server' = 'bound-server';
+        let resolvedServerInterface: string | null = null;
+        let resolvedServerName: string | null = null;
+        let resolvedServerAmbiguous = false;
+        let resolutionNotes: string[] = [];
 
+        let profilesReadOk = false;
+        let serversReadOk = false;
+        let profRecs: any[] = [];
+        let hsRecs: any[] = [];
         try {
           const profRes = await client.executeCommand(['/ip/hotspot/profile/print']);
-          const profRecs = profRes.filter((r: any) => r.type === '!re');
-
-          let activeServerProfileName: string | undefined;
-          try {
-            const hsRes = await client.executeCommand(['/ip/hotspot/print']);
-            const hsRecs = hsRes.filter((r: any) => r.type === '!re');
-            activeServerProfileName = hsRecs.find((h: any) => h.attributes['profile'])?.attributes['profile'];
-          } catch {
-            // Hotspot server print fallback
-          }
-
-          if (dto.applyToProfile) {
-            const match = profRecs.find((r: any) => r.attributes['name'] === dto.applyToProfile!.trim());
-            if (match) {
-              originalProfileName = match.attributes['name'];
-              originalHtmlDirectory = match.attributes['html-directory'] ?? 'hotspot';
-              originalHtmlDirectoryOverride = (match.attributes['html-directory-override'] ?? '').trim();
-              targetProfileId = match.attributes['.id'];
-              profileResolution = 'requested';
-            } else {
-              this.logger.warn(
-                `applyToProfile "${dto.applyToProfile}" not found on router ${device.name}; falling back to deterministic discovery.`,
-              );
-            }
-          }
-
-          if (!targetProfileId && activeServerProfileName) {
-            const activeMatch = profRecs.find((r: any) => r.attributes['name'] === activeServerProfileName);
-            if (activeMatch) {
-              originalProfileName = activeMatch.attributes['name'];
-              originalHtmlDirectory = activeMatch.attributes['html-directory'] ?? 'hotspot';
-              originalHtmlDirectoryOverride = (activeMatch.attributes['html-directory-override'] ?? '').trim();
-              targetProfileId = activeMatch.attributes['.id'];
-              profileResolution = 'active-server';
-            }
-          }
-
-          if (!targetProfileId && profRecs.length > 0) {
-            const canonicalMatch =
-              profRecs.find((r: any) => r.attributes['name'] === 'Mikrotik') ||
-              profRecs.find((r: any) => r.attributes['name'] === 'default') ||
-              profRecs[0];
-            originalProfileName = canonicalMatch.attributes['name'];
-            originalHtmlDirectory = canonicalMatch.attributes['html-directory'] ?? 'hotspot';
-            originalHtmlDirectoryOverride = (canonicalMatch.attributes['html-directory-override'] ?? '').trim();
-            targetProfileId = canonicalMatch.attributes['.id'];
-            profileResolution = 'canonical';
-          }
+          profRecs = profRes.filter((r: any) => r.type === '!re');
+          profilesReadOk = true;
         } catch (profErr) {
-          this.logger.warn(`Could not read original hotspot profiles: ${profErr}`);
+          this.logger.warn(`Could not read hotspot profiles on ${device.name}: ${profErr}`);
+        }
+        try {
+          const hsRes = await client.executeCommand(['/ip/hotspot/print']);
+          hsRecs = hsRes.filter((r: any) => r.type === '!re');
+          serversReadOk = true;
+        } catch (hsErr) {
+          this.logger.warn(`Could not read hotspot servers on ${device.name}: ${hsErr}`);
         }
 
-        if (!targetProfileId || !originalProfileName) {
-          throw new BadGatewayException(
-            `تعذر تحديد أي Hotspot Profile على الراوتر (${device.name}) — لم يتم تغيير html-directory ولن يُعلَّم النشر كناجح. تأكد من وجود إعداد Hotspot على الراوتر ثم أعد المحاولة.`,
-          );
+        const targetResolution = resolveHotspotTarget({
+          profilesReadOk,
+          serversReadOk,
+          profiles: profRecs.map((r: any) => (r.attributes ?? {}) as RouterAttributes),
+          servers: hsRecs.map((r: any) => (r.attributes ?? {}) as RouterAttributes),
+          requestedProfileName: dto.applyToProfile?.trim() || null,
+          clientInterface: dto.clientInterface?.trim() || null,
+        });
+
+        if (!targetResolution.ok) {
+          throw new BadGatewayException({
+            code: targetResolution.code,
+            message: `${targetResolution.message} (${device.name})`,
+            candidates: targetResolution.candidates,
+          });
+        }
+
+        originalProfileName = targetResolution.profileName;
+        originalHtmlDirectory = targetResolution.htmlDirectory;
+        originalHtmlDirectoryOverride = targetResolution.htmlDirectoryOverride;
+        targetProfileId = targetResolution.profileId;
+        profileResolution = targetResolution.resolution;
+        resolvedServerInterface = targetResolution.serverInterface;
+        resolvedServerName = targetResolution.serverName;
+        resolvedServerAmbiguous = targetResolution.serverAmbiguous;
+        resolutionNotes = targetResolution.notes;
+        for (const note of resolutionNotes) {
+          this.logger.log(`[Portal Resolution] ${device.name}: ${note}`);
         }
 
         // 3c-2. html-directory-override gate (P0): RouterOS serves the login
@@ -821,6 +851,12 @@ export class PortalService {
         const filesVerified: string[] = [];
         let loginHtmlVerifiedBytes: number | undefined;
         let postFileNames: string[] = [];
+        // Content-level verification stage (reported honestly: PASS only when
+        // RouterOS actually returned `contents` for the uploaded text files).
+        let filesVerifiedByContent: PublishVerificationStage = {
+          status: 'NOT_TESTED',
+          detail: 'لم يُتحقَّق من المحتوى نصياً: RouterOS لم يعيد حقل contents للملفات عبر هذا الاتصال (التحقق اقتصر على الحجم بالبايت).',
+        };
         try {
           const postFileRes = await client.executeCommand(['/file/print']);
           const postRecs = postFileRes.filter((r: any) => r.type === '!re');
@@ -875,6 +911,47 @@ export class PortalService {
               `التحقق المرحلي غير مكتمل: تم التحقق من ${filesVerified.length} من أصل ${filesToWrite.length} ملفات. لم يتم تغيير html-directory ولن يُعلَّم النشر كناجح.`,
             );
           }
+
+          // 3e-2. CONTENT read-back (integrity beyond byte size). Byte size can
+          // match while the payload differs; when RouterOS inlines `contents`
+          // for a text file we compare it and fail closed on any difference.
+          // When the attribute is unavailable the stage stays NOT_TESTED with an
+          // explicit reason — size-only verification is never dressed up as a
+          // content check.
+          const normalizeEol = (s: string) => s.replace(/\r\n/g, '\n');
+          let contentCompared = 0;
+          for (const file of filesToWrite) {
+            if (file.encoding === 'base64') continue; // binary files are not inlined by RouterOS
+            const fullStagingPath = `${stagingDir}/${file.name}`;
+            let recs: any[];
+            try {
+              const contentRes = await client.executeCommand(['/file/print', `?name=${fullStagingPath}`]);
+              recs = contentRes.filter((r: any) => r.type === '!re');
+            } catch {
+              continue; // read failure → stage stays NOT_TESTED (never a fake pass)
+            }
+            const rec = recs[0];
+            const contents = rec?.attributes?.['contents'];
+            if (rec == null || contents === undefined) continue;
+            contentCompared += 1;
+            const expected = file.content ?? '';
+            if (contents !== expected && normalizeEol(contents) !== normalizeEol(expected)) {
+              throw new BadGatewayException({
+                code: 'PORTAL_CONTENT_MISMATCH',
+                message: `المحتوى المقروء من الراوتر للملف (${fullStagingPath}) لا يطابق المحتوى المرسل رغم تطابق الحجم — رُفض النشر (fail-closed). لم يتم تغيير html-directory ولن يُعلَّم النشر كناجح.`,
+              });
+            }
+          }
+          filesVerifiedByContent =
+            contentCompared > 0
+              ? {
+                  status: 'PASS',
+                  detail: `تمت مطابقة المحتوى نصياً بعد القراءة من الراوتر لـ ${contentCompared} ملف نصي.`,
+                }
+              : {
+                  status: 'NOT_TESTED',
+                  detail: 'RouterOS لم يعيد حقل contents لأي ملف عبر هذا الاتصال؛ التحقق من المحتوى لم يُجرَ (الحجم بالبايت تم التحقق منه فقط).',
+                };
         } catch (verifErr) {
           if (verifErr instanceof BadGatewayException) throw verifErr;
           // Fail-closed: an unexpected verification error (e.g. the file listing
@@ -990,12 +1067,68 @@ export class PortalService {
           store.set(template.id, template);
         }
 
+        // 3g. HTTP probe of the login page — the ONLY stage that can show the
+        // page is really served. Optional (no probe bound ⇒ NOT_TESTED) and it
+        // never fails the publish; it only labels the stage honestly.
+        let pageServedOverHttp: PublishVerificationStage;
+        if (this.pageProbe) {
+          try {
+            const probeRes = await this.pageProbe.probe({
+              host: (device as any).host ?? '',
+              hotspotAddress: targetResolution.profile['hotspot-address'] ?? null,
+            });
+            pageServedOverHttp = { status: probeRes.status, detail: `${probeRes.detail} [${probeRes.url}]` };
+          } catch (probeErr) {
+            pageServedOverHttp = notTestedStage(
+              `تعذر تنفيذ اختبار الصفحة: ${probeErr instanceof Error ? probeErr.message : String(probeErr)}`,
+            );
+          }
+        } else {
+          pageServedOverHttp = notTestedStage(
+            'لم يُجرَ اختبار الصفحة عبر HTTP: لا يوجد مجس صفحة مربوط بهذه البيئة (اختبارات آلية أو بيئة بلا وصول للراوتر).',
+          );
+        }
+
+        // Staged verification: every stage independent, never a blanket success.
+        const verification: HotspotPublishVerification = {
+          filesUploaded: {
+            status: 'PASS',
+            detail: `رُفعت ${filesWritten.length} ملف إلى (${stagingDir}).`,
+          },
+          filesVerifiedBySize: {
+            status: 'PASS',
+            detail: `تم التحقق من ${filesVerified.length}/${filesToWrite.length} ملف داخل المجلد المستهدف بالحجم بالبايت.`,
+          },
+          filesVerifiedByContent: filesVerifiedByContent,
+          profileBoundToServer: {
+            status: 'PASS',
+            detail: `البروفايل (${originalProfileName}) مرتبط بخادم هوتسبوت نشط${resolvedServerName ? ` (${resolvedServerName})` : ''}${resolvedServerInterface ? ` على الواجهة (${resolvedServerInterface})` : ''}.`,
+          },
+          htmlDirectorySwitch: profileSwitchVerified
+            ? {
+                status: 'PASS',
+                detail: `قراءة بعد الكتابة أكدت html-directory=(${stagingDir}) وأن المجلد الفعلي المُقدَّم هوه.`,
+              }
+            : notTestedStage('لم يتم تبديل html-directory.'),
+          pageServedOverHttp,
+          authentication: notTestedStage(
+            'لم تُجرَ مصادقة فعلية (لا اختبار ميداني ولا بيانات اختبار من هذه البيئة).',
+          ),
+        };
+
+        const fullyOperational = isPortalFullyOperational(verification);
+        const pageStateText =
+          pageServedOverHttp.status === 'PASS'
+            ? 'ناجح (صفحة الدخول تُقدَّم عبر HTTP)'
+            : pageServedOverHttp.status === 'FAIL'
+              ? `فشل — ${pageServedOverHttp.detail ?? 'لا تُقدَّم الصفحة'}`
+              : 'لم يُجرَ';
+        const contentPhrase =
+          filesVerifiedByContent.status === 'PASS' ? ' وتطابق المحتوى نصياً' : '';
         const resolutionNote =
           profileResolution === 'requested'
-            ? ''
-            : profileResolution === 'active-server'
-              ? ` (البروفايل المطلوب غير موجود؛ تم استخدام البروفايل النشط تلقائياً)`
-              : ` (تم استخدام بروفايل مرجعي: ${originalProfileName})`;
+            ? 'البروفايل المطلوب صراحةً'
+            : 'بروفايل مكتشف عبر الخادم النشط';
 
         return {
           operationId,
@@ -1010,6 +1143,10 @@ export class PortalService {
           profileSwitchVerified,
           profileUpdatedHtmlDirectory,
           profileResolution,
+          serverInterface: resolvedServerInterface,
+          serverAmbiguous: resolvedServerAmbiguous,
+          resolutionNotes,
+          verification,
           loginHtmlExpectedBytes,
           loginHtmlVerifiedBytes,
           originalProfileName,
@@ -1021,7 +1158,7 @@ export class PortalService {
           // Only meaningful when rollbackAttempted is true; never claimed
           // without a post-restore read-back.
           rollbackVerified: false,
-          message: `تم رفع ${filesWritten.length} ملف مرحلياً والتحقق منها بنسبة 100% في (${stagingDir})، وتم التحقق بقراءة القيمتين (html-directory و html-directory-override) بعد التغيير للتأكد أن المجلد الذي سيقدمه Hotspot هو (${stagingDir}) للبروفايل (${profileUpdated ?? 'غير محدد'})${resolutionNote}. تم حفظ الإعدادات السابقة (${originalHtmlDirectory ?? 'hotspot'}) للتراجع الفوري عند الحاجة.`,
+          message: `تم رفع ${filesWritten.length} ملف إلى (${stagingDir}) والتحقق من أحجامها بالبايت (${filesVerified.length}/${filesToWrite.length})${contentPhrase}، وتحديد الهدف عبر القواعد الموحدة: ${resolutionNote} → البروفايل (${profileUpdated ?? originalProfileName})${resolvedServerName ? ` عبر الخادم (${resolvedServerName})` : ''}${resolvedServerInterface ? ` على الواجهة (${resolvedServerInterface})` : ''}${resolvedServerAmbiguous ? ' (عدة خوادم على نفس البروفايل — لم يُخترَ واحد عشوائياً)' : ''}، وتأكيد قراءة html-directory=(${stagingDir}) بعد التغيير (المجلد السابق (${originalHtmlDirectory ?? 'hotspot'}) محفوظ للتراجع). الحالة التشغيلية: تقديم الصفحة عبر HTTP = ${pageStateText}؛ المصادقة = لم تُجرَ.${fullyOperational ? ' كل مراحل التحقق مثبتة — البوابة تعمل.' : ' هذا النجاح يخص الرفع وتفعيل المسار فقط ولا يعني أن البوابة تعمل بالكامل — راجع حقل verification.'}`,
         };
       } catch (directErr) {
         if (
@@ -1045,6 +1182,7 @@ export class PortalService {
           directoryName: baseDir,
           files: filesToWrite,
           applyToProfile: dto.applyToProfile,
+          clientInterface: dto.clientInterface,
           overwriteConfirmed: dto.overwriteConfirmed,
         },
       });
@@ -1063,7 +1201,10 @@ export class PortalService {
         directoryName: baseDir,
         filesCount: filesToWrite.length,
         loginHtmlExpectedBytes,
-        message: `تم جدولة نشر صفحة الدخول إلى الراوتر (${device.name}) بنجاح. حالة الأمر: قيد الانتظار (PENDING)`,
+        verification: pendingPublishVerification(
+          'الأمر مجدول لدى الوكيل ولم يُنفَّذ بعد — لم يُرفع أي ملف ولم تُختبر الصفحة.',
+        ),
+        message: `تم جدولة أمر نشر صفحة الدخول إلى الراوتر (${device.name}) فقط — الحالة: قيد الانتظار (PENDING). لم يُرفع الملفات بعد ولم تُختبر الصفحة أو المصادقة؛ لا تعتبر النشر ناجحاً قبل اكتمال الأمر والتحقق منه.`,
       };
     } catch (queueErr: any) {
       const isPrivateLanHost = this.isPrivateHost((device as any).host ?? '');
@@ -1083,8 +1224,11 @@ export class PortalService {
           filesCount: filesToWrite.length,
           files: filesToWrite,
           requiresLocalExecution: true,
+          verification: pendingPublishVerification(
+            'لم يبدأ الرفع على الراوتر: لا وصول مباشر ولا وكيل — الرفع سيتم من الهاتف لاحقاً.',
+          ),
           message:
-            'تم تجهيز ملفات الصفحة بنجاح. الراوتر يعمل بعنوان LAN خاص ولا يوجد Agent مرتبط؛ يلزم الرفع المباشر من الهاتف عبر الشبكة المحلية.',
+            'تم تجهيز ملفات الصفحة فقط. الراوتر بعنوان LAN خاص ولا يوجد Agent مرتبط؛ يلزم الرفع المباشر من الهاتف عبر الشبكة المحلية — لم يُرفع شيء بعد ولم تُختبر الصفحة أو المصادقة.',
         };
       }
       if (queueErrMsg.includes('No active agent is paired')) {

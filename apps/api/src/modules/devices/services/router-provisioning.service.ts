@@ -184,6 +184,13 @@ export class RouterProvisioningService {
       dhcpNetworks: normalizeArray(raw?.dhcpNetworks),
       hotspotServerProfiles: normalizeArray(raw?.hotspotServerProfiles ?? raw?.hotspotProfiles),
       dns: raw?.dns && typeof raw.dns === 'object' ? raw.dns : undefined,
+      walledGarden:
+        raw?.walledGarden && typeof raw.walledGarden === 'object'
+          ? {
+              ip: normalizeArray(raw.walledGarden.ip),
+              host: normalizeArray(raw.walledGarden.host),
+            }
+          : undefined,
       activeHotspotSessionsCount:
         typeof raw?.activeHotspotSessionsCount === 'number' ? raw.activeHotspotSessionsCount : undefined,
       activeDhcpLeasesCount:
@@ -270,6 +277,8 @@ export class RouterProvisioningService {
         activeSessions,
         dhcpLeases,
         rawPools,
+        walledGardenIp,
+        walledGardenHost,
       ] = await Promise.all([
         safeQuery(
           'systemResource',
@@ -316,6 +325,51 @@ export class RouterProvisioningService {
           }
           return [];
         }, []),
+        // Walled-garden IP + host entries (rule B): read so the provisioning
+        // step can prove an entry is MISSING before adding it — no duplicate
+        // additions, and no change at all when the list could not be read.
+        safeQuery(
+          'walledGardenIp',
+          async () => {
+            if (typeof (client as any).executeCommand !== 'function') return [];
+            const res = await (client as any).executeCommand(['/ip/hotspot/walled-garden/ip/print']);
+            if (!Array.isArray(res)) return [];
+            return res
+              .filter((r: any) => !r?.type || r.type === '!re')
+              .map((r: any) =>
+                r?.attributes
+                  ? {
+                      id: r.attributes['.id'],
+                      dstAddress: r.attributes['dst-address'],
+                      action: r.attributes['action'],
+                      comment: r.attributes['comment'],
+                    }
+                  : r,
+              );
+          },
+          [],
+        ),
+        safeQuery(
+          'walledGardenHost',
+          async () => {
+            if (typeof (client as any).executeCommand !== 'function') return [];
+            const res = await (client as any).executeCommand(['/ip/hotspot/walled-garden/print']);
+            if (!Array.isArray(res)) return [];
+            return res
+              .filter((r: any) => !r?.type || r.type === '!re')
+              .map((r: any) =>
+                r?.attributes
+                  ? {
+                      id: r.attributes['.id'],
+                      dstHost: r.attributes['dst-host'],
+                      action: r.attributes['action'],
+                      comment: r.attributes['comment'],
+                    }
+                  : r,
+              );
+          },
+          [],
+        ),
       ]);
 
       const snapshot: RouterDiscoverySnapshot = this.normalizeSnapshot({
@@ -335,6 +389,10 @@ export class RouterProvisioningService {
         dhcpNetworks,
         hotspotServerProfiles,
         dns: dnsConfig,
+        walledGarden: {
+          ip: walledGardenIp,
+          host: walledGardenHost,
+        },
         activeHotspotSessionsCount: Array.isArray(activeSessions) ? activeSessions.length : 0,
         activeDhcpLeasesCount: Array.isArray(dhcpLeases) ? dhcpLeases.length : 0,
         pools: rawPools,
@@ -4200,12 +4258,50 @@ export class RouterProvisioningService {
     });
     if (dhcpNetCmd) commands.push(dhcpNetCmd);
 
-    // 8. DNS Allow Remote Requests
-    commands.push({
-      stage: 'DNS_SERVICE',
-      command: `/ip/dns/set =allow-remote-requests=yes =servers=8.8.8.8,1.1.1.1`,
-      description: `السماح للراوتر بالاستجابة لطلبات DNS لخدمة صفحة الدخول`,
-    });
+    // 8. DNS Allow Remote Requests — CONDITIONAL (rule B): the DNS service is
+    //    only touched when discovery PROVES the desired state is missing.
+    //    Already-correct ⇒ no command; unreadable current state ⇒ no command
+    //    either (a change without a proven need is forbidden) — in both cases
+    //    an explicit audit entry records why nothing was emitted.
+    const desiredDnsServers = ['8.8.8.8', '1.1.1.1'];
+    const dnsState = discovery?.dns;
+    const dnsRead = Boolean(dnsState && typeof dnsState === 'object');
+    const dnsAlreadyDesired =
+      dnsRead &&
+      dnsState!.allowRemoteRequests === true &&
+      Array.isArray(dnsState!.servers) &&
+      desiredDnsServers.every((want) =>
+        dnsState!.servers!.some((cur) => String(cur ?? '').trim() === want),
+      );
+    const dnsDesiredSummary = `allow-remote-requests=yes + servers=${desiredDnsServers.join(',')}`;
+    if (dnsAlreadyDesired) {
+      resourceAudits?.push({
+        stage: 'DNS_SERVICE',
+        resourceType: 'DNS Service',
+        identifier: 'ip-dns',
+        state: 'MATCHED',
+        action: 'USE_EXISTING',
+        reason: 'إعدادات DNS على الراوتر مطابقة مسبقاً (allow-remote-requests=yes والخوادم 8.8.8.8 و1.1.1.1)؛ لم يُصدر أي أمر تغيير.',
+        previousValue: `allow-remote-requests=yes + servers=${(dnsState!.servers ?? []).join(',')}`,
+        desiredValue: dnsDesiredSummary,
+      });
+    } else if (!dnsRead) {
+      resourceAudits?.push({
+        stage: 'DNS_SERVICE',
+        resourceType: 'DNS Service',
+        identifier: 'ip-dns',
+        state: 'VERIFICATION_FAILED',
+        action: 'SKIP_CONFLICT',
+        reason: 'تعذرت قراءة إعدادات DNS الحالية من الراوتر — لم يُصدر أمر تغيير DNS دون حاجة مثبتة (لا تعديل عشوائي).',
+        desiredValue: dnsDesiredSummary,
+      });
+    } else {
+      commands.push({
+        stage: 'DNS_SERVICE',
+        command: `/ip/dns/set =allow-remote-requests=yes =servers=${desiredDnsServers.join(',')}`,
+        description: `السماح للراوتر بالاستجابة لطلبات DNS لخدمة صفحة الدخول (القراءة الحالية تُظهر أن الإعداد المطلوب غير مفعّل)`,
+      });
+    }
 
     // 9. Hotspot Server Profile (Inspect & Reconcile)
     const loginBy = dto.hotspot?.loginBy || 'http-chap,http-pap,mac-cookie';
@@ -4243,13 +4339,54 @@ export class RouterProvisioningService {
     if (hsServerProfCmd) commands.push(hsServerProfCmd);
 
     // Hotspot User Profile (Enforce Single Device per Card & Keepalive on Default Profile)
+    // CONDITIONAL (rule B): the `default` user profile is only touched when
+    // discovery read it AND a readable field actually differs. The old code
+    // always pushed a `set` against a guessed `.id=*0` even when nothing was
+    // read — a change without a proven need (and against a possibly wrong id).
     const sharedUsersCount = security.enforceSingleDevice !== false ? 1 : 1;
-    const defaultProfileId = discovery?.hotspotUserProfiles?.find((p) => p?.name === 'default')?.id || '*0';
-    commands.push({
-      stage: 'HOTSPOT_PROFILE',
-      command: `/ip/hotspot/user/profile/set =.id=${defaultProfileId} =shared-users=${sharedUsersCount} =keepalive-timeout=2m =status-autorefresh=1m =transparent-proxy=no =mac-cookie-timeout=1d`,
-      description: 'ضبط إعدادات بروفايل المستخدمين الافتراضي لمنع تعدد الأجهزة وتثبيت الجلسة',
-    });
+    const desiredKeepalive = '2m';
+    const defaultUserProfile = discovery?.hotspotUserProfiles?.find((p) => p?.name === 'default');
+    const userProfilesRead = Boolean(discovery?.hotspotUserProfiles);
+    if (!userProfilesRead || !defaultUserProfile) {
+      resourceAudits?.push({
+        stage: 'HOTSPOT_PROFILE',
+        resourceType: 'Hotspot User Profile',
+        identifier: 'default',
+        state: userProfilesRead ? 'MISSING' : 'VERIFICATION_FAILED',
+        action: 'SKIP_CONFLICT',
+        reason: userProfilesRead
+          ? 'لم يُقرأ بروفايل المستخدمين (default) من الراوتر — لم يُصدر أمر تعديل ضد معرّف مجهول (*0).'
+          : 'تعذرت قراءة قائمة بروفايلات المستخدمين — لم يُصدر أي تغيير دون حاجة مثبتة.',
+        desiredValue: `shared-users=${sharedUsersCount}, keepalive-timeout=${desiredKeepalive}`,
+      });
+    } else {
+      const currentShared =
+        defaultUserProfile.sharedUsers !== undefined ? Number(defaultUserProfile.sharedUsers) : undefined;
+      const currentKeepalive =
+        defaultUserProfile.keepaliveTimeout !== undefined
+          ? String(defaultUserProfile.keepaliveTimeout).trim()
+          : undefined;
+      const sharedDiffers = currentShared !== undefined && currentShared !== sharedUsersCount;
+      const keepaliveDiffers = currentKeepalive !== undefined && currentKeepalive !== desiredKeepalive;
+      if (sharedDiffers || keepaliveDiffers) {
+        commands.push({
+          stage: 'HOTSPOT_PROFILE',
+          command: `/ip/hotspot/user/profile/set =.id=${defaultUserProfile.id ?? 'default'} =shared-users=${sharedUsersCount} =keepalive-timeout=${desiredKeepalive} =status-autorefresh=1m =transparent-proxy=no =mac-cookie-timeout=1d`,
+          description: 'ضبط إعدادات بروفايل المستخدمين الافتراضي لمنع تعدد الأجهزة وتثبيت الجلسة (قراءة أظهرت فرقاً فعلياً)',
+        });
+      } else {
+        resourceAudits?.push({
+          stage: 'HOTSPOT_PROFILE',
+          resourceType: 'Hotspot User Profile',
+          identifier: 'default',
+          state: 'MATCHED',
+          action: 'USE_EXISTING',
+          reason: 'بروفايل المستخدمين (default) مطابق للإعدادات المطلوبة (shared-users وkeepalive-timeout)؛ لم يُصدر أي تغيير.',
+          previousValue: `shared-users=${currentShared ?? '-'}, keepalive-timeout=${currentKeepalive ?? '-'}`,
+          desiredValue: `shared-users=${sharedUsersCount}, keepalive-timeout=${desiredKeepalive}`,
+        });
+      }
+    }
 
     // Create or update the specific Hotspot User Profile (matching cards.service.ts profile name)
     const existingProfile = !isClean
@@ -4283,53 +4420,135 @@ export class RouterProvisioningService {
     }
 
     // 10. Hotspot Server (Inspect & Reconcile)
-    const existingHsServer = discovery?.hotspotServers?.find(
-      (s) => s?.name === hsServerName || s?.interface === bridgeName,
+    // IDENTITY IS THE NAME ONLY. The old OR-match (`name === hsServerName ||
+    // interface === bridgeName`) also claimed a DIFFERENT server that merely
+    // sat on the same interface, so reconcile could silently re-bind that
+    // foreign server to this pool/profile (rule B forbids changing an
+    // unrelated server without proof). Now:
+    //   * a server carrying our name → normal reconcile (add / match / update)
+    //   * a foreign server already on our interface → explicit CONFLICT
+    //     (no command is emitted and nothing is rebound).
+    const sameNameHsServer = discovery?.hotspotServers?.find((s) => s?.name === hsServerName);
+    const foreignHsServerOnIface = discovery?.hotspotServers?.find(
+      (s) => s?.interface === bridgeName && s?.name !== hsServerName,
     );
-    const hsServerCmd = this.reconcileResource({
-      stage: 'HOTSPOT_SERVER',
-      resourceType: 'Hotspot Server',
-      identifier: hsServerName,
-      existingItem: existingHsServer,
-      isMatch: (s) =>
-        s.name === hsServerName &&
-        s.interface === bridgeName &&
-        !s.disabled &&
-        (!s.profile || s.profile === hsProfileName),
-      previousSummary: (s) => `iface=${s.interface}, prof=${s.profile ?? '-'}, disabled=${Boolean(s.disabled)}`,
-      desiredSummary: `iface=${bridgeName}, pool=${poolName}, prof=${hsProfileName}`,
-      addCommand: {
+    if (foreignHsServerOnIface) {
+      const foreignDesc = `iface=${foreignHsServerOnIface.interface ?? '-'}, name=${foreignHsServerOnIface.name ?? '-'}, prof=${foreignHsServerOnIface.profile ?? '-'}, disabled=${Boolean(foreignHsServerOnIface.disabled)}`;
+      const desiredDesc = `iface=${bridgeName}, pool=${poolName}, prof=${hsProfileName}, name=${hsServerName}`;
+      resourceAudits?.push({
         stage: 'HOTSPOT_SERVER',
-        command: `/ip/hotspot/add =name=${hsServerName} =interface=${bridgeName} =address-pool=${poolName} =profile=${hsProfileName} =disabled=no`,
-        description: `إنشاء خادم الهوتسبوت الرئيسي وتفعيله على (${bridgeName})`,
-      },
-      setCommand: (s) => {
-        const target = s.id ? `=.id=${s.id}` : `=.id=${s.name}`;
-        return {
+        resourceType: 'Hotspot Server',
+        identifier: hsServerName,
+        state: 'CONFLICT',
+        action: 'SKIP_CONFLICT',
+        reason: `توجد خدمة هوتسبوت أخرى (${foreignHsServerOnIface.name ?? 'بدون اسم'}) على الواجهة (${bridgeName}) — لن يُعاد ربطها ولا يُستبدل عشوائياً.`,
+        previousValue: foreignDesc,
+        desiredValue: desiredDesc,
+      });
+      reconcileConflicts?.push({
+        resource: `Hotspot Server:${hsServerName}`,
+        existingValue: foreignDesc,
+        proposedValue: desiredDesc,
+        details: `الواجهة (${bridgeName}) تشغلها بالفعل خدمة هوتسبوت أخرى (${foreignHsServerOnIface.name ?? 'بدون اسم'}). لن يتم تعديل خادم موجود ليخدم هذا الإعداد — اختر واجهة أخرى أو عالج الخادم الموجود يدوياً ثم أعد التزويد.`,
+        isOverridable: !hasActiveSubscribers,
+      });
+    } else {
+      const hsServerCmd = this.reconcileResource({
+        stage: 'HOTSPOT_SERVER',
+        resourceType: 'Hotspot Server',
+        identifier: hsServerName,
+        existingItem: sameNameHsServer,
+        isMatch: (s) =>
+          s.name === hsServerName &&
+          s.interface === bridgeName &&
+          !s.disabled &&
+          (!s.profile || s.profile === hsProfileName),
+        previousSummary: (s) => `iface=${s.interface}, prof=${s.profile ?? '-'}, disabled=${Boolean(s.disabled)}`,
+        desiredSummary: `iface=${bridgeName}, pool=${poolName}, prof=${hsProfileName}`,
+        addCommand: {
           stage: 'HOTSPOT_SERVER',
-          command: `/ip/hotspot/set ${target} =interface=${bridgeName} =address-pool=${poolName} =profile=${hsProfileName} =disabled=no`,
-          description: `تحديث خادم الهوتسبوت (${s.name}) ليرتبط بالجسر (${bridgeName})`,
-        };
-      },
-      hasActiveSubscribers,
-      allowSafeUpdate: allowOverwrite,
-      resourceAudits,
-      reconcileConflicts,
-    });
-    if (hsServerCmd) commands.push(hsServerCmd);
+          command: `/ip/hotspot/add =name=${hsServerName} =interface=${bridgeName} =address-pool=${poolName} =profile=${hsProfileName} =disabled=no`,
+          description: `إنشاء خادم الهوتسبوت الرئيسي وتفعيله على (${bridgeName})`,
+        },
+        setCommand: (s) => {
+          const target = s.id ? `=.id=${s.id}` : `=.id=${s.name}`;
+          return {
+            stage: 'HOTSPOT_SERVER',
+            command: `/ip/hotspot/set ${target} =interface=${bridgeName} =address-pool=${poolName} =profile=${hsProfileName} =disabled=no`,
+            description: `تحديث خادم الهوتسبوت (${s.name}) ليرتبط بالجسر (${bridgeName})`,
+          };
+        },
+        hasActiveSubscribers,
+        allowSafeUpdate: allowOverwrite,
+        resourceAudits,
+        reconcileConflicts,
+      });
+      if (hsServerCmd) commands.push(hsServerCmd);
+    }
 
-    // 11. Walled Garden Rules for SudaFi Platform and Gateway
-    commands.push({
-      stage: 'WALLED_GARDEN',
-      command: `/ip/hotspot/walled-garden/ip/add =dst-address=${cleanIp} =action=accept =comment=Allow Hotspot Gateway`,
-      description: `السماح بالوصول لبوابة الهوتسبوت بدون مصادقة مسبقة`,
-    });
+    // 11. Walled Garden Rules for SudaFi Platform and Gateway — CONDITIONAL
+    //     (rule B): a rule is added ONLY when discovery proves it is missing.
+    //     The old code pushed both `add` commands unconditionally, re-creating
+    //     entries that already existed on every provisioning run. If the lists
+    //     could not be read, nothing is emitted (no change without a proven
+    //     need) and an audit entry records why.
+    const wgIpEntries = discovery?.walledGarden?.ip;
+    const wgHostEntries = discovery?.walledGarden?.host;
+    if (!wgIpEntries || !wgHostEntries) {
+      resourceAudits?.push({
+        stage: 'WALLED_GARDEN',
+        resourceType: 'Walled Garden',
+        identifier: 'hotspot-access-rules',
+        state: 'VERIFICATION_FAILED',
+        action: 'SKIP_CONFLICT',
+        reason: 'تعذرت قراءة قواعد Walled Garden من الراوتر — لم يُصدر أي أمر إضافة دون إثبات أن القاعدة مفقودة (منع التكرار).',
+        desiredValue: `dst-address=${cleanIp} + dst-host=*sudafi*`,
+      });
+    } else {
+      const gatewayRuleExists = wgIpEntries.some(
+        (e) =>
+          String(e?.dstAddress ?? '').trim() === cleanIp &&
+          String(e?.action ?? 'accept').trim() !== 'block',
+      );
+      if (gatewayRuleExists) {
+        resourceAudits?.push({
+          stage: 'WALLED_GARDEN',
+          resourceType: 'Walled Garden IP',
+          identifier: cleanIp,
+          state: 'MATCHED',
+          action: 'USE_EXISTING',
+          reason: `قاعدة السماح لبوابة الهوتسبوت (${cleanIp}) موجودة مسبقاً؛ لن تُعاد إضافتها.`,
+          desiredValue: `dst-address=${cleanIp} =action=accept`,
+        });
+      } else {
+        commands.push({
+          stage: 'WALLED_GARDEN',
+          command: `/ip/hotspot/walled-garden/ip/add =dst-address=${cleanIp} =action=accept =comment=Allow Hotspot Gateway`,
+          description: `السماح بالوصول لبوابة الهوتسبوت بدون مصادقة مسبقة (القراءة أثبتت غياب القاعدة)`,
+        });
+      }
 
-    commands.push({
-      stage: 'WALLED_GARDEN',
-      command: `/ip/hotspot/walled-garden/add =dst-host=*sudafi* =action=allow =comment=Allow SudaFi Platform`,
-      description: `السماح بالوصول لسحابة SudaFi بدون حجب`,
-    });
+      const sudafiRuleExists = wgHostEntries.some((e) =>
+        String(e?.dstHost ?? '').toLowerCase().includes('sudafi'),
+      );
+      if (sudafiRuleExists) {
+        resourceAudits?.push({
+          stage: 'WALLED_GARDEN',
+          resourceType: 'Walled Garden Host',
+          identifier: '*sudafi*',
+          state: 'MATCHED',
+          action: 'USE_EXISTING',
+          reason: 'قاعدة السماح بمنصة SudaFi موجودة مسبقاً؛ لن تُعاد إضافتها.',
+          desiredValue: 'dst-host=*sudafi* =action=allow',
+        });
+      } else {
+        commands.push({
+          stage: 'WALLED_GARDEN',
+          command: `/ip/hotspot/walled-garden/add =dst-host=*sudafi* =action=allow =comment=Allow SudaFi Platform`,
+          description: `السماح بالوصول لسحابة SudaFi بدون حجب (القراءة أثبتت غياب القاعدة)`,
+        });
+      }
+    }
 
     // 12. Security Policies (Anti-Tethering TTL Lock, Management Protection, DNS Redirection, WAN Security)
     if (security.antiTethering !== false) {
@@ -4406,23 +4625,60 @@ export class RouterProvisioningService {
       }
     }
 
-    // Absolute safeguard: A provisioning preview on any router must never return 0 commands
+    // Absolute safeguard: a provisioning preview on any router must never
+    // return 0 commands — but the placeholder must NOT be a blind mutation
+    // either (rule B: no DNS / user-profile / firewall change without a
+    // proven need). Every safeguard entry is therefore emitted only when its
+    // current state was READ and differs; when everything is proven to match
+    // (or nothing could be read), a READ-ONLY verification command is returned
+    // instead, so the preview stays non-empty and honest.
     if (commands.length === 0) {
-      commands.push({
-        stage: 'HOTSPOT_PROFILE',
-        command: `/ip/hotspot/profile/set =.id=${hsProfileName} =hotspot-address=${cleanIp} =dns-name=${dnsName}`,
-        description: `مزامنة وتأكيد ملف تعريف خادم الهوتسبوت (${hsProfileName})`,
-      });
-      commands.push({
-        stage: 'DNS_SERVICE',
-        command: `/ip/dns/set =allow-remote-requests=yes =servers=8.8.8.8,1.1.1.1`,
-        description: 'مزامنة وتأكيد خدمة DNS للراوتر وصفحة الدخول',
-      });
-      commands.push({
-        stage: 'SECURITY_POLICIES',
-        command: `/ip/firewall/mangle/add =chain=postrouting =out-interface=${bridgeName} =action=change-ttl =new-ttl=set:1 =comment=SudaFi_Anti_Tethering_TTL`,
-        description: 'تأكيد تفعيل سياسة منع مشاركة الإنترنت (Anti-Tethering)',
-      });
+      const discoveryRead = Boolean(discovery);
+      const hsProfileItem = discovery?.hotspotServerProfiles?.find((p) => p?.name === hsProfileName);
+      const hsProfileNeedsSync =
+        discoveryRead &&
+        (!hsProfileItem ||
+          String(hsProfileItem.hotspotAddress ?? '').trim() !== cleanIp ||
+          String(hsProfileItem.dnsName ?? '').trim() !== dnsName);
+      const dnsNeedsSync = discoveryRead && dnsRead && !dnsAlreadyDesired;
+      const mangleAlreadyThere =
+        isClean ||
+        (Array.isArray(discovery?.mangleRules) &&
+          discovery!.mangleRules!.some(
+            (r) => r?.comment === 'SudaFi_Anti_Tethering_TTL' || (r?.chain === 'postrouting' && r?.action === 'change-ttl'),
+          ));
+      const mangleNeedsAdd = discoveryRead && !mangleAlreadyThere;
+
+      if (hsProfileNeedsSync) {
+        commands.push({
+          stage: 'HOTSPOT_PROFILE',
+          command: `/ip/hotspot/profile/set =name=${hsProfileName} =hotspot-address=${cleanIp} =dns-name=${dnsName}`,
+          description: `مزامنة وتأكيد ملف تعريف خادم الهوتسبوت (${hsProfileName})`,
+        });
+      }
+      if (dnsNeedsSync) {
+        commands.push({
+          stage: 'DNS_SERVICE',
+          command: `/ip/dns/set =allow-remote-requests=yes =servers=${desiredDnsServers.join(',')}`,
+          description: 'مزامنة وتأكيد خدمة DNS للراوتر وصفحة الدخول',
+        });
+      }
+      if (mangleNeedsAdd) {
+        commands.push({
+          stage: 'SECURITY_POLICIES',
+          command: `/ip/firewall/mangle/add =chain=postrouting =out-interface=${bridgeName} =action=change-ttl =new-ttl=set:1 =comment=SudaFi_Anti_Tethering_TTL`,
+          description: 'تأكيد تفعيل سياسة منع مشاركة الإنترنت (Anti-Tethering)',
+        });
+      }
+      if (commands.length === 0) {
+        commands.push({
+          stage: 'HOTSPOT_PROFILE',
+          command: `/ip/hotspot/profile/print`,
+          description: discoveryRead
+            ? 'معاينة فقط: كل الإعدادات المطلوبة موجودة مسبقاً على الراوتر — لا تغييرات مطلوبة (لم يُصدر أي أمر تعديل).'
+            : 'معاينة فقط: لا توجد قراءة لحالة الراوتر — لم يُصدر أي أمر تعديل دون حاجة مثبتة.',
+        });
+      }
     }
 
     return commands;

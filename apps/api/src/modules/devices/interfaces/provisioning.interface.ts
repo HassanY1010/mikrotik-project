@@ -74,11 +74,22 @@ export interface RouterDiscoverySnapshot {
   natRules: RouterNatRuleItem[];
   mangleRules?: Array<{ id?: string; chain?: string; action?: string; comment?: string; disabled?: boolean }>;
   filterRules?: Array<{ id?: string; chain?: string; action?: string; comment?: string; disabled?: boolean }>;
-  hotspotUserProfiles?: Array<{ id?: string; name: string; sharedUsers?: number; rateLimit?: string }>;
+  hotspotUserProfiles?: Array<{ id?: string; name: string; sharedUsers?: number; rateLimit?: string; keepaliveTimeout?: string }>;
   pools?: Array<{ id?: string; name: string; ranges?: string; comment?: string; nextPool?: string }>;
   dhcpNetworks?: Array<{ id?: string; address: string; gateway?: string; dnsServer?: string; comment?: string }>;
   hotspotServerProfiles?: Array<{ id?: string; name: string; hotspotAddress?: string; dnsName?: string; htmlDirectory?: string; loginBy?: string }>;
   dns?: { servers?: string[]; dynamicServers?: string[]; allowRemoteRequests?: boolean };
+  /**
+   * Walled-garden entries ALREADY present on the router (read during
+   * discovery). Used to prove a rule is missing before adding it — the
+   * provisioning step must never re-add an entry that already exists.
+   * Absent = the list could NOT be read (then no walled-garden change is
+   * emitted, because a change without a proven need is forbidden).
+   */
+  walledGarden?: {
+    ip?: Array<{ id?: string; dstAddress?: string; action?: string; comment?: string }>;
+    host?: Array<{ id?: string; dstHost?: string; action?: string; comment?: string }>;
+  };
   activeHotspotSessionsCount?: number;
   activeDhcpLeasesCount?: number;
   routes: RouterRouteItem[];

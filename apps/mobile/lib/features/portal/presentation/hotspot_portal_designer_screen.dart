@@ -277,9 +277,12 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
       final isLocalOnly = selectedRouter.isPrivateLan && selectedRouter.cloudStatus != 'ONLINE';
 
       // 2. Prepare payload
+      // applyToProfile is intentionally ABSENT (empty = discovery): the unified
+      // resolver targets the profile bound to the ENABLED Hotspot server and
+      // fails explicitly when none exists — no hardcoded profile name (such as
+      // the non-existent "hsprof1") is ever assumed to exist on the router.
       final Map<String, dynamic> payload = {
         'directoryName': 'hotspot',
-        'applyToProfile': 'hsprof1',
         'overwriteConfirmed': forceOverwrite,
         if (isLocalOnly) 'compileOnly': true,
       };
@@ -344,7 +347,9 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
             password: sessionPassword!,
             files: files,
             directoryName: 'hotspot',
-            applyToProfile: 'hsprof1',
+            // Empty target = unified discovery (profile bound to the enabled
+            // Hotspot server); a hardcoded name would be silently rejected.
+            applyToProfile: '',
             apiPort: selectedRouter.apiPort,
             useSsl: selectedRouter.useSsl,
             overwriteConfirmed: forceOverwrite,

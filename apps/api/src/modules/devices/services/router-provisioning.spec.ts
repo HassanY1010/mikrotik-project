@@ -783,8 +783,10 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
 
     it('should generate both default user profile and named user profile matching cards service', async () => {
       mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+      // The readable state DIFFERS from the desired one ⇒ the conditional
+      // `set` is emitted only now (rule B: no change without a proven need).
       mockMikrotikClient.listHotspotProfiles = jest.fn().mockResolvedValue([
-        { name: 'default', sharedUsers: 1 },
+        { name: 'default', sharedUsers: 2, keepaliveTimeout: '10m' },
       ]);
 
       const previewDto: ProvisionPreviewDto = {
@@ -800,11 +802,14 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
 
       const preview = await service.preview('tenant-001', 'dev-001', previewDto);
 
-      // 1. Check default profile set command
+      // 1. Check default profile set command (emitted because shared-users and
+      //    keepalive-timeout were read and differ from the desired values)
       const defaultProfileCmd = preview.generatedCommands.find((c) =>
         c.command.includes('/ip/hotspot/user/profile/set') && (c.command.includes('=.id=*0') || c.command.includes('=.id=default')),
       );
       expect(defaultProfileCmd).toBeDefined();
+      expect(defaultProfileCmd!.command).toContain('=shared-users=1');
+      expect(defaultProfileCmd!.command).toContain('=keepalive-timeout=2m');
 
       // 2. Check named user profile add command for cards
       const namedProfileCmd = preview.generatedCommands.find((c) =>
@@ -813,6 +818,33 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
       expect(namedProfileCmd).toBeDefined();
       expect(namedProfileCmd!.command).toContain('=rate-limit=5M/10M');
       expect(namedProfileCmd!.command).toContain('=shared-users=1');
+    });
+
+    it('should NOT touch the default user profile when the read state already matches (rule B)', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+      mockMikrotikClient.listHotspotProfiles = jest.fn().mockResolvedValue([
+        { name: 'default', sharedUsers: 1, keepaliveTimeout: '2m' },
+      ]);
+
+      const preview = await service.preview('tenant-001', 'dev-001', {
+        template: 'CUSTOM',
+        wan: { interface: 'ether1', mode: 'DHCP' },
+        lan: { bridgeName: 'bridge-hotspot', memberInterfaces: ['ether2'], gatewayIp: '10.5.50.1/24' },
+        hotspot: {
+          profileName: 'hsp-sudafi',
+          defaultRateLimit: '5M/10M',
+          dnsName: 'login.sudafi.net',
+        },
+      });
+
+      // No proven difference ⇒ no blind `set` against a guessed `*0` id
+      expect(
+        preview.generatedCommands.some((c) => c.command.includes('/ip/hotspot/user/profile/set')),
+      ).toBe(false);
+      const audit = (preview.resourceAudits ?? []).find(
+        (a) => a.resourceType === 'Hotspot User Profile' && a.identifier === 'default',
+      );
+      expect(audit?.action).toBe('USE_EXISTING');
     });
 
     it('should set horizon=1 on existing bridge member port if horizon is not set', async () => {
@@ -2251,7 +2283,12 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
             c.command.startsWith('/ip/hotspot/add'),
         );
 
-        expect(hotspotProfileCmds.length).toBeGreaterThanOrEqual(4);
+        // 3 instead of 4: the unconditional `/ip/hotspot/user/profile/set`
+        // against the guessed `*0` id is gone — the default user profile is
+        // only touched when its state was READ and differs (rule B). The
+        // remaining hotspot commands (profile add, named user profile add,
+        // server add) are still asserted to carry no unsupported =comment=.
+        expect(hotspotProfileCmds.length).toBeGreaterThanOrEqual(3);
         for (const cmd of hotspotProfileCmds) {
           expect(cmd.command).not.toContain('=comment=');
         }

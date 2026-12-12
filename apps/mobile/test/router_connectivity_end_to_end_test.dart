@@ -106,6 +106,16 @@ class _MockRouterOsBinaryServer {
   /// Extra hotspot profiles that must never be touched by a single-profile
   /// publish (name -> html-directory).
   final Map<String, String> extraProfiles = {};
+  /// Extra ENABLED Hotspot servers returned by /ip/hotspot/print (ambiguity
+  /// scenarios for the unified target resolver).
+  final List<Map<String, String>> extraHotspotServers = [];
+  /// When true, the ONLY Hotspot server present is DISABLED.
+  bool hotspotServerDisabled = false;
+  /// When true, /ip/hotspot/print returns no rows at all (no server at all).
+  bool hideHotspotServers = false;
+  /// When true, /ip/hotspot/print fails — a read failure must never be
+  /// swallowed into a "pick anything" fallback.
+  bool failHotspotServerRead = false;
   /// Seed an existing file on the mock router (name must include directories,
   /// e.g. `hotspot-staging/login.html`).
   void seedFile(String name, int size) {
@@ -334,6 +344,34 @@ class _MockRouterOsBinaryServer {
       final name = id != null ? _fileNamesById[id] : null;
       if (name != null && contentBytes != null) {
         _fileSizes[name] = contentBytes;
+      }
+      socket.add(_encodeSentence(['!done']));
+      return;
+    }
+
+    if (cmd == '/ip/hotspot/print') {
+      if (failHotspotServerRead) {
+        socket.add(_encodeSentence(['!trap', '=message=hotspot server list read failed']));
+        socket.add(_encodeSentence(['!done']));
+        return;
+      }
+      if (!hideHotspotServers) {
+        // One ENABLED server bound to the profile under test — the unified
+        // resolver refuses to publish without this binding.
+        socket.add(_encodeSentence([
+          '!re',
+          '=.id=*s1',
+          '=name=hs-sudafi',
+          '=interface=bridge-local',
+          '=profile=hsprof1',
+          if (hotspotServerDisabled) '=disabled=yes',
+        ]));
+        for (final s in extraHotspotServers) {
+          socket.add(_encodeSentence([
+            '!re',
+            ...s.entries.map((e) => '=${e.key}=${e.value}'),
+          ]));
+        }
       }
       socket.add(_encodeSentence(['!done']));
       return;
@@ -1091,6 +1129,7 @@ void main() {
     Future<Map<String, dynamic>> publish({
       bool overwriteConfirmed = false,
       String applyToProfile = 'hsprof1',
+      String? clientInterface,
     }) {
       final discovery = MikrotikDiscoveryService();
       return discovery.publishPortalLocally(
@@ -1100,6 +1139,7 @@ void main() {
         files: portalFiles,
         directoryName: 'hotspot',
         applyToProfile: applyToProfile,
+        clientInterface: clientInterface,
         apiPort: rosServer.port,
         overwriteConfirmed: overwriteConfirmed,
       );
@@ -1365,6 +1405,142 @@ void main() {
       // profile/set command was ever issued.
       expect(rosServer._profileHtmlDirectory, 'hotspot');
       expect(didSwitchProfile(), isFalse);
+    });
+
+    // --- Unified target resolution: the mandatory publish states -----------
+    // (mirror of apps/api/src/modules/portal/hotspot-target-resolution.spec.ts)
+
+    test('resolution: no Hotspot server at all → NO_HOTSPOT_SERVER, nothing written', () async {
+      rosServer.hideHotspotServers = true;
+
+      final ex = await expectPublishFailure(publish(applyToProfile: ''));
+
+      expect(ex.code, 'NO_HOTSPOT_SERVER');
+      expect(ex.message, contains('لا يوجد أي Hotspot Server'));
+      expect(didUpload(), isFalse);
+      expect(didSwitchProfile(), isFalse);
+      expect(rosServer._profileHtmlDirectory, 'hotspot');
+    });
+
+    test('resolution: only a DISABLED server → NO_HOTSPOT_SERVER (profile ≠ service)', () async {
+      rosServer.hotspotServerDisabled = true;
+
+      final ex = await expectPublishFailure(publish(applyToProfile: ''));
+
+      expect(ex.code, 'NO_HOTSPOT_SERVER');
+      expect(ex.message, contains('معطّل'));
+      expect(didUpload(), isFalse);
+      expect(rosServer._profileHtmlDirectory, 'hotspot');
+    });
+
+    test('resolution: profile exists but no server binds it → PROFILE_NOT_BOUND_TO_SERVER', () async {
+      rosServer.extraProfiles['orphan'] = 'hotspot';
+
+      final ex = await expectPublishFailure(publish(applyToProfile: 'orphan'));
+
+      expect(ex.code, 'PROFILE_NOT_BOUND_TO_SERVER');
+      expect(ex.message, contains('وجود البروفايل وحده ليس دليلاً'));
+      expect(didUpload(), isFalse);
+      expect(rosServer.extraProfiles['orphan'], 'hotspot');
+    });
+
+    test('resolution: a requested profile that does not exist is never substituted', () async {
+      final ex = await expectPublishFailure(publish(applyToProfile: 'ghost-profile'));
+
+      expect(ex.code, 'REQUESTED_PROFILE_NOT_FOUND');
+      expect(ex.message, contains('ghost-profile'));
+      expect(ex.message, contains('hsprof1'));
+      expect(didUpload(), isFalse);
+    });
+
+    test('resolution: servers on DIFFERENT profiles → AMBIGUOUS_SERVER (no first-wins)', () async {
+      rosServer.extraProfiles['hsprof2'] = 'hotspot';
+      rosServer.extraHotspotServers.add({
+        '.id': '*s2',
+        'name': 'hs-second',
+        'interface': 'wlan2',
+        'profile': 'hsprof2',
+      });
+
+      final ex = await expectPublishFailure(publish(applyToProfile: ''));
+
+      expect(ex.code, 'AMBIGUOUS_SERVER');
+      expect(ex.candidates, hasLength(2));
+      expect(didUpload(), isFalse);
+      expect(didSwitchProfile(), isFalse);
+    });
+
+    test('resolution: clientInterface removes the ambiguity instead of guessing', () async {
+      rosServer.extraProfiles['hsprof2'] = 'hotspot';
+      rosServer.extraHotspotServers.add({
+        '.id': '*s2',
+        'name': 'hs-second',
+        'interface': 'wlan2',
+        'profile': 'hsprof2',
+      });
+
+      final res = await publish(applyToProfile: '', clientInterface: 'bridge-local');
+
+      expect(res['success'], isTrue);
+      expect(res['profileUpdated'], 'hsprof1');
+      expect(res['serverInterface'], 'bridge-local');
+      expect(res['serverAmbiguous'], isFalse);
+    });
+
+    test('resolution: clientInterface that no server serves → INTERFACE_NOT_SERVED', () async {
+      final ex = await expectPublishFailure(
+        publish(applyToProfile: '', clientInterface: 'wlan9'),
+      );
+
+      expect(ex.code, 'INTERFACE_NOT_SERVED');
+      expect(ex.message, contains('bridge-local'));
+      expect(ex.candidates, isNotEmpty);
+      expect(didUpload(), isFalse);
+    });
+
+    test('resolution: a failed server-list read is never swallowed → ROUTER_READ_FAILED', () async {
+      rosServer.failHotspotServerRead = true;
+
+      final ex = await expectPublishFailure(publish(applyToProfile: ''));
+
+      expect(ex.code, 'ROUTER_READ_FAILED');
+      expect(ex.message, contains('لم يتم تغيير html-directory'));
+      expect(didUpload(), isFalse);
+      expect(didSwitchProfile(), isFalse);
+      expect(rosServer._profileHtmlDirectory, 'hotspot');
+    });
+
+    test('resolution: several servers on the SAME profile publish safely and REPORT it', () async {
+      rosServer.extraHotspotServers.add({
+        '.id': '*s2',
+        'name': 'hs-second',
+        'interface': 'wlan2',
+        'profile': 'hsprof1',
+      });
+
+      final res = await publish(applyToProfile: '');
+
+      expect(res['success'], isTrue);
+      expect(res['profileUpdated'], 'hsprof1');
+      expect(res['serverAmbiguous'], isTrue);
+      // No arbitrary single-server pick is ever reported.
+      expect(res['serverInterface'], isNull);
+      expect(
+        (res['resolutionNotes'] as List).join(' '),
+        contains('لم يتم اختيار خادم واحد عشوائياً'),
+      );
+    });
+
+    test('P0 no false success: unproven HTTP/auth stages are labelled, never claimed', () async {
+      final res = await publish();
+
+      expect(res['success'], isTrue);
+      final v = res['verification'] as Map<String, dynamic>;
+
+      // This environment has no reachable portal and no credential round-trip.
+      expect(v['authentication']['status'], 'NOT_TESTED');
+      expect(v['fullyOperational'], isFalse);
+      expect(res['message'], contains('لا يعني أن البوابة تعمل بالكامل'));
     });
   });
 }

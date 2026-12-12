@@ -301,6 +301,7 @@ export class CommandExecutor {
             directoryName: directory,
             files,
             applyToProfile: payload?.applyToProfile,
+            clientInterface: payload?.clientInterface,
             // Forward the user's explicit overwrite consent; without this the
             // worker would (correctly) refuse to replace existing staging files.
             overwriteConfirmed: payload?.overwriteConfirmed === true,

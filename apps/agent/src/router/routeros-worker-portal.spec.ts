@@ -1,4 +1,5 @@
 import { RouterOsWorker } from './routeros-worker';
+import { isPortalFullyOperational } from '@mikrotik-saas/shared-types';
 
 /**
  * Stateful fake RouterOS command layer for publishHotspotPortal.
@@ -32,11 +33,42 @@ interface FakeRouterState {
   rollbackReadBackValue?: string;
   /** Create a file under this directory during upload (concurrent change). */
   spawnOverrideDirOnUpload?: string;
+  /**
+   * Returned as `contents` on `?name=` file reads — drives the content
+   * read-back verification stage (byte size alone is never enough).
+   */
+  contentsValue?: string;
+  /** When true the only Hotspot server present is DISABLED. */
+  serverDisabled?: boolean;
+  /** Extra enabled servers (ambiguity scenarios). */
+  extraServers?: Array<{ name?: string; interface?: string; profile: string }>;
+  /** Extra profiles visible to /ip/hotspot/profile/print. */
+  extraProfiles?: Array<{ id: string; name: string; htmlDirectory?: string }>;
+  /** Make /ip/hotspot/profile/print fail (read failure is never swallowed). */
+  failProfileRead?: boolean;
+  /** Make /ip/hotspot/print fail (read failure is never swallowed). */
+  failServerRead?: boolean;
 }
+
+/**
+ * A resolution failure must never mutate the router. Read-only discovery
+ * commands (file print, hotspot profile print, hotspot server print) are
+ * expected and harmless.
+ */
+const expectNoWrites = (commands: string[][]) => {
+  expect(commands.some((c) => c[0] === '/file/add')).toBe(false);
+  expect(commands.some((c) => c[0] === '/file/set')).toBe(false);
+  expect(commands.some((c) => c[0] === '/ip/hotspot/profile/add')).toBe(false);
+  expect(commands.some((c) => c[0] === '/ip/hotspot/profile/set')).toBe(false);
+  expect(commands.some((c) => c[0] === '/ip/hotspot/server/add')).toBe(false);
+};
 
 const makeState = (overrides: Partial<FakeRouterState> = {}): FakeRouterState => ({
   files: new Map(),
   profiles: [{ id: '*1', name: 'hsprof1', htmlDirectory: 'hotspot' }],
+  // Default: an ENABLED Hotspot server bound to the profile under test —
+  // the unified resolver refuses to publish without that binding.
+  activeServerProfile: 'hsprof1',
   persistSet: true,
   truncateWrites: false,
   inflateWrites: false,
@@ -52,6 +84,15 @@ const makeWorker = (state: FakeRouterState) => {
     username: 'admin',
     password: 'secret',
   });
+  // Never touch the network from unit tests: the default probe would issue a
+  // real HTTP request to the configured host.
+  worker.pageProbe = {
+    probe: async () => ({
+      status: 'NOT_TESTED',
+      url: 'http://stub/login.html',
+      detail: 'Stubbed probe — no network access in unit tests.',
+    }),
+  };
 
   const commands: string[][] = [];
   const idByName = new Map<string, string>();
@@ -99,7 +140,12 @@ const makeWorker = (state: FakeRouterState) => {
           return [
             {
               type: '!re',
-              attributes: { '.id': idFor(name), name, ...sizeAttr(name, state.files.get(name)!) },
+              attributes: {
+                '.id': idFor(name),
+                name,
+                ...sizeAttr(name, state.files.get(name)!),
+                ...(state.contentsValue !== undefined ? { contents: state.contentsValue } : {}),
+              },
             },
           ];
         }
@@ -157,6 +203,7 @@ const makeWorker = (state: FakeRouterState) => {
     }
 
     if (cmd === '/ip/hotspot/profile/print') {
+      if (state.failProfileRead) throw new Error('profile list read failed');
       // Read print AFTER a restore attempt (2nd profile/set).
       if (setCount >= 2 && !rollbackPrintConsumed) {
         rollbackPrintConsumed = true;
@@ -172,7 +219,18 @@ const makeWorker = (state: FakeRouterState) => {
         const verifyValue = state.verifyReadBackValue;
         return profileRows(() => verifyValue);
       }
-      return profileRows(() => undefined);
+      return [
+        ...profileRows(() => undefined),
+        ...(state.extraProfiles ?? []).map((p) => ({
+          type: '!re',
+          attributes: {
+            '.id': p.id,
+            name: p.name,
+            'html-directory': p.htmlDirectory ?? 'hotspot',
+            'html-directory-override': '',
+          },
+        })),
+      ];
     }
 
     if (cmd === '/ip/hotspot/profile/set') {
@@ -195,9 +253,43 @@ const makeWorker = (state: FakeRouterState) => {
     }
 
     if (cmd === '/ip/hotspot/print') {
-      return state.activeServerProfile
-        ? [{ type: '!re', attributes: { profile: state.activeServerProfile } }]
-        : [];
+      if (state.failServerRead) throw new Error('hotspot server list read failed');
+      if (state.serverDisabled) {
+        return [
+          {
+            type: '!re',
+            attributes: {
+              '.id': '*s1',
+              name: 'hs-sudafi',
+              interface: 'bridge-local',
+              profile: state.activeServerProfile ?? state.profiles[0]?.name ?? 'hsprof1',
+              disabled: 'yes',
+            },
+          },
+        ];
+      }
+      if (!state.activeServerProfile) return [];
+      const servers = [
+        {
+          type: '!re',
+          attributes: {
+            '.id': '*s1',
+            name: 'hs-sudafi',
+            interface: 'bridge-local',
+            profile: state.activeServerProfile,
+          },
+        },
+      ];
+      const extras = (state.extraServers ?? []).map((s, i) => ({
+        type: '!re',
+        attributes: {
+          '.id': `*x${i + 1}`,
+          name: s.name ?? `extra-${i + 1}`,
+          interface: s.interface ?? `ether-x${i + 1}`,
+          profile: s.profile,
+        },
+      }));
+      return [...servers, ...extras];
     }
 
     return [{ type: '!done' }];
@@ -254,7 +346,7 @@ describe('RouterOsWorker.publishHotspotPortal (unified publish path)', () => {
     expect(state.files.get('hotspot-staging/login.html')).toBe(Buffer.byteLength(loginHtml, 'utf8'));
   });
 
-  it('falls back to the canonical profile when no profile was requested and none is active', async () => {
+  it('discovers the profile bound to the enabled Hotspot server when no profile is requested', async () => {
     const state = makeState({
       profiles: [
         { id: '*1', name: 'default', htmlDirectory: 'hotspot' },
@@ -268,14 +360,17 @@ describe('RouterOsWorker.publishHotspotPortal (unified publish path)', () => {
       files: [{ name: 'login.html', content: loginHtml }],
     });
 
-    expect(result.profileResolution).toBe('canonical');
-    expect(result.profileUpdated).toBe('default');
+    // Discovery follows the ENABLED server binding — never a "first profile
+    // wins" or canonical-name fallback.
+    expect(result.profileResolution).toBe('bound-server');
+    expect(result.serverInterface).toBe('bridge-local');
+    expect(result.profileUpdated).toBe('hsprof1');
     expect(result.profileSwitchVerified).toBe(true);
-    expect(state.profiles[0].htmlDirectory).toBe('hotspot-staging');
-    expect(state.profiles[1].htmlDirectory).toBe('hotspot'); // untouched
+    expect(state.profiles[1].htmlDirectory).toBe('hotspot-staging');
+    expect(state.profiles[0].htmlDirectory).toBe('hotspot'); // untouched
   });
 
-  it('resolves via the active hotspot server when applyToProfile does not exist', async () => {
+  it('rejects an explicit profile that does not exist instead of substituting another one', async () => {
     const state = makeState({
       profiles: [
         { id: '*1', name: 'default', htmlDirectory: 'hotspot' },
@@ -283,19 +378,21 @@ describe('RouterOsWorker.publishHotspotPortal (unified publish path)', () => {
       ],
       activeServerProfile: 'hsprof1',
     });
-    const { worker } = makeWorker(state);
+    const { worker, commands } = makeWorker(state);
 
-    const result = await worker.publishHotspotPortal({
-      directoryName: 'hotspot',
-      files: [{ name: 'login.html', content: loginHtml }],
-      applyToProfile: 'missing-profile',
-    });
+    await expect(
+      worker.publishHotspotPortal({
+        directoryName: 'hotspot',
+        files: [{ name: 'login.html', content: loginHtml }],
+        applyToProfile: 'missing-profile',
+      }),
+    ).rejects.toThrow('[hotspot-resolution:REQUESTED_PROFILE_NOT_FOUND]');
 
-    expect(result.published).toBe(true);
-    expect(result.profileResolution).toBe('active-server');
-    expect(result.profileUpdated).toBe('hsprof1');
-    expect(state.profiles[1].htmlDirectory).toBe('hotspot-staging');
-    expect(state.profiles[0].htmlDirectory).toBe('hotspot'); // untouched
+    // Nothing was written and no profile was touched
+    expect(commands.some((c) => c[0] === '/file/add')).toBe(false);
+    expect(commands.some((c) => c[0] === '/ip/hotspot/profile/set')).toBe(false);
+    expect(state.profiles[0].htmlDirectory).toBe('hotspot');
+    expect(state.profiles[1].htmlDirectory).toBe('hotspot');
   });
 
   it('refuses to publish when the router exposes no hotspot profile (no false success)', async () => {
@@ -307,11 +404,239 @@ describe('RouterOsWorker.publishHotspotPortal (unified publish path)', () => {
         directoryName: 'hotspot',
         files: [{ name: 'login.html', content: loginHtml }],
       }),
-    ).rejects.toThrow('No Hotspot Profile could be resolved');
+    ).rejects.toThrow('[hotspot-resolution:NO_BOUND_HOTSPOT_SERVER]');
 
     // Resolution runs before upload: nothing was written and no switch attempted
     expect(commands.some((c) => c[0] === '/file/add')).toBe(false);
     expect(commands.some((c) => c[0] === '/ip/hotspot/profile/set')).toBe(false);
+  });
+
+  it('refuses to publish when there is no Hotspot server at all (profile ≠ service)', async () => {
+    const state = makeState({ activeServerProfile: undefined });
+    const { worker, commands } = makeWorker(state);
+
+    await expect(
+      worker.publishHotspotPortal({
+        directoryName: 'hotspot',
+        files: [{ name: 'login.html', content: loginHtml }],
+      }),
+    ).rejects.toThrow('[hotspot-resolution:NO_HOTSPOT_SERVER]');
+
+    // Fail-closed BEFORE any write: no upload, no profile switch.
+    expectNoWrites(commands);
+    expect(state.profiles[0].htmlDirectory).toBe('hotspot');
+  });
+
+  it('refuses to publish when the only Hotspot server is disabled', async () => {
+    const state = makeState({ serverDisabled: true });
+    const { worker, commands } = makeWorker(state);
+
+    await expect(
+      worker.publishHotspotPortal({
+        directoryName: 'hotspot',
+        files: [{ name: 'login.html', content: loginHtml }],
+      }),
+    ).rejects.toThrow('[hotspot-resolution:NO_HOTSPOT_SERVER]');
+
+    expectNoWrites(commands);
+    expect(state.profiles[0].htmlDirectory).toBe('hotspot');
+  });
+
+  it('refuses to publish when the requested profile is not bound to any server', async () => {
+    const state = makeState({
+      profiles: [
+        { id: '*1', name: 'hsprof1', htmlDirectory: 'hotspot' },
+        { id: '*2', name: 'orphan', htmlDirectory: 'hotspot' },
+      ],
+      activeServerProfile: 'other-profile',
+    });
+    const { worker, commands } = makeWorker(state);
+
+    await expect(
+      worker.publishHotspotPortal({
+        directoryName: 'hotspot',
+        files: [{ name: 'login.html', content: loginHtml }],
+        applyToProfile: 'orphan',
+      }),
+    ).rejects.toThrow('[hotspot-resolution:PROFILE_NOT_BOUND_TO_SERVER]');
+
+    expectNoWrites(commands);
+    expect(state.profiles[1].htmlDirectory).toBe('hotspot');
+  });
+
+  it('refuses to publish when several enabled servers make the target ambiguous', async () => {
+    const state = makeState({
+      profiles: [
+        { id: '*1', name: 'hsprof1', htmlDirectory: 'hotspot' },
+        { id: '*2', name: 'hsprof2', htmlDirectory: 'hotspot' },
+      ],
+      activeServerProfile: 'hsprof1',
+      extraServers: [{ name: 'second', profile: 'hsprof2' }],
+    });
+    const { worker, commands } = makeWorker(state);
+
+    await expect(
+      worker.publishHotspotPortal({
+        directoryName: 'hotspot',
+        files: [{ name: 'login.html', content: loginHtml }],
+      }),
+    ).rejects.toThrow('[hotspot-resolution:AMBIGUOUS_SERVER]');
+
+    expectNoWrites(commands);
+    expect(state.profiles[0].htmlDirectory).toBe('hotspot');
+    expect(state.profiles[1].htmlDirectory).toBe('hotspot');
+  });
+
+  it('disambiguates a multi-server router through clientInterface', async () => {
+    const state = makeState({
+      profiles: [
+        { id: '*1', name: 'hsprof1', htmlDirectory: 'hotspot' },
+        { id: '*2', name: 'hsprof2', htmlDirectory: 'hotspot' },
+      ],
+      activeServerProfile: 'hsprof1',
+      extraServers: [{ name: 'second', interface: 'wlan2', profile: 'hsprof2' }],
+    });
+    const { worker } = makeWorker(state);
+
+    const result = await worker.publishHotspotPortal({
+      directoryName: 'hotspot',
+      files: [{ name: 'login.html', content: loginHtml }],
+      clientInterface: 'wlan2',
+    });
+
+    expect(result.published).toBe(true);
+    expect(result.serverInterface).toBe('wlan2');
+    expect(result.profileUpdated).toBe('hsprof2');
+    expect(state.profiles[1].htmlDirectory).toBe('hotspot-staging');
+    expect(state.profiles[0].htmlDirectory).toBe('hotspot');
+  });
+
+  it('fails loudly when the profile list cannot be read (no silent fallback)', async () => {
+    const state = makeState({ failProfileRead: true });
+    const { worker, commands } = makeWorker(state);
+
+    await expect(
+      worker.publishHotspotPortal({
+        directoryName: 'hotspot',
+        files: [{ name: 'login.html', content: loginHtml }],
+      }),
+    ).rejects.toThrow('[hotspot-resolution:ROUTER_READ_FAILED]');
+
+    expectNoWrites(commands);
+    expect(state.profiles[0].htmlDirectory).toBe('hotspot');
+  });
+
+  it('fails loudly when the Hotspot server list cannot be read (no silent fallback)', async () => {
+    const state = makeState({ failServerRead: true });
+    const { worker, commands } = makeWorker(state);
+
+    await expect(
+      worker.publishHotspotPortal({
+        directoryName: 'hotspot',
+        files: [{ name: 'login.html', content: loginHtml }],
+      }),
+    ).rejects.toThrow('[hotspot-resolution:ROUTER_READ_FAILED]');
+
+    expectNoWrites(commands);
+    expect(state.profiles[0].htmlDirectory).toBe('hotspot');
+  });
+
+  it('returns a staged verification report (upload, content, binding, switch, http probe)', async () => {
+    const state = makeState({ contentsValue: loginHtml });
+    const { worker } = makeWorker(state);
+    worker.pageProbe = {
+      probe: async () => ({
+        status: 'PASS',
+        url: 'http://192.168.1.114/login.html',
+        detail: 'HTTP 200 with a login form.',
+      }),
+    };
+
+    const result = await worker.publishHotspotPortal({
+      directoryName: 'hotspot',
+      files: [{ name: 'login.html', content: loginHtml }],
+    });
+
+    const v = result.verification;
+    expect(v).toBeDefined();
+    expect(v?.filesUploaded.status).toBe('PASS');
+    expect(v?.filesVerifiedBySize.status).toBe('PASS');
+    expect(v?.filesVerifiedByContent.status).toBe('PASS');
+    expect(v?.profileBoundToServer.status).toBe('PASS');
+    expect(v?.htmlDirectorySwitch.status).toBe('PASS');
+    expect(v?.pageServedOverHttp.status).toBe('PASS');
+    // Authentication is NEVER claimed without a real credential round-trip.
+    expect(v?.authentication.status).toBe('NOT_TESTED');
+    expect(isPortalFullyOperational(v!)).toBe(false);
+  });
+
+  it('never fails a publish because the HTTP probe could not run', async () => {
+    const state = makeState({ contentsValue: loginHtml });
+    const { worker } = makeWorker(state);
+    worker.pageProbe = {
+      probe: async () => ({
+        status: 'NOT_TESTED',
+        url: 'http://192.168.1.114/login.html',
+        detail: 'Could not reach the router from the Agent.',
+      }),
+    };
+
+    const result = await worker.publishHotspotPortal({
+      directoryName: 'hotspot',
+      files: [{ name: 'login.html', content: loginHtml }],
+    });
+
+    expect(result.published).toBe(true); // publish is never failed by the probe
+    expect(result.verification?.pageServedOverHttp.status).toBe('NOT_TESTED');
+    expect(result.verification?.pageServedOverHttp.detail).toContain('Could not reach');
+  });
+
+  it('labels the probe stage FAIL (without failing the publish) when no portal answers', async () => {
+    const state = makeState({ contentsValue: loginHtml });
+    const { worker } = makeWorker(state);
+    worker.pageProbe = {
+      probe: async () => ({
+        status: 'FAIL',
+        url: 'http://192.168.1.114/login.html',
+        detail: 'The address answers but no HTTP portal service is listening on port 80 (ECONNREFUSED).',
+      }),
+    };
+
+    const result = await worker.publishHotspotPortal({
+      directoryName: 'hotspot',
+      files: [{ name: 'login.html', content: loginHtml }],
+    });
+
+    expect(result.published).toBe(true);
+    expect(result.verification?.pageServedOverHttp.status).toBe('FAIL');
+    expect(result.message).toContain('FAIL');
+    expect(isPortalFullyOperational(result.verification!)).toBe(false);
+  });
+
+  it('never claims success when the stored content differs from what was sent', async () => {
+    const state = makeState({ contentsValue: '<html>stale</html>' });
+    const { worker } = makeWorker(state);
+
+    await expect(
+      worker.publishHotspotPortal({
+        directoryName: 'hotspot',
+        files: [{ name: 'login.html', content: loginHtml }],
+      }),
+    ).rejects.toThrow('[content-verification]');
+  });
+
+  it('treats a missing contents attribute as NOT_TESTED, never as a pass', async () => {
+    const state = makeState(); // contentsValue undefined -> no contents attr
+    const { worker } = makeWorker(state);
+
+    const result = await worker.publishHotspotPortal({
+      directoryName: 'hotspot',
+      files: [{ name: 'login.html', content: loginHtml }],
+    });
+
+    expect(result.published).toBe(true);
+    expect(result.verification?.filesVerifiedByContent.status).toBe('NOT_TESTED');
+    expect(result.verification?.filesVerifiedByContent.detail).toContain('contents');
   });
 
   it('aborts before the profile switch when the router stores a truncated file', async () => {

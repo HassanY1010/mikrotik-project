@@ -471,7 +471,31 @@ export class MockRouterWorker implements IRouterWorker {
       profileUpdated: profileName,
       profileSwitchVerified: true,
       profileUpdatedHtmlDirectory: stagingDir,
-      profileResolution: payload.applyToProfile ? 'requested' : 'canonical',
+      profileResolution: payload.applyToProfile ? 'requested' : 'bound-server',
+      serverInterface: null,
+      serverAmbiguous: false,
+      resolutionNotes: ['Mock router: resolution simulated by the fake worker.'],
+      verification: {
+        filesUploaded: { status: 'PASS', detail: `Mock upload of ${written.length} file(s).` },
+        filesVerifiedBySize: { status: 'PASS', detail: 'Mock byte-size verification.' },
+        filesVerifiedByContent: {
+          status: 'NOT_TESTED',
+          detail: 'Mock router does not expose the contents attribute.',
+        },
+        profileBoundToServer: {
+          status: 'PASS',
+          detail: `Mock profile "${profileName}" bound to a mock server.`,
+        },
+        htmlDirectorySwitch: { status: 'PASS', detail: 'Mock read-back confirmed the staging directory.' },
+        pageServedOverHttp: {
+          status: 'NOT_TESTED',
+          detail: 'Mock router: no HTTP probe is performed.',
+        },
+        authentication: {
+          status: 'NOT_TESTED',
+          detail: 'Mock router: no authentication round-trip is performed.',
+        },
+      },
       loginHtmlExpectedBytes,
       loginHtmlVerifiedBytes: loginHtmlExpectedBytes,
       originalProfileName: profileName,
@@ -481,7 +505,7 @@ export class MockRouterWorker implements IRouterWorker {
       // Mock success path: no rollback was attempted (and none is claimed).
       rollbackAttempted: false,
       rollbackVerified: false,
-      message: `Successfully published ${written.length} files to directory "${stagingDir}"`,
+      message: `Mock publish: ${written.length} file(s) written to "${stagingDir}" and the mock profile "${profileName}" switched. Page serving over HTTP and authentication were NOT tested (mock router).`,
     };
   }
 

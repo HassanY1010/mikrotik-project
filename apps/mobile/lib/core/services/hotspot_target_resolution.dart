@@ -1,0 +1,346 @@
+// =============================================================================
+// UNIFIED HOTSPOT TARGET RESOLUTION (Flutter mirror)
+// =============================================================================
+// Line-for-line mirror of
+//   packages/shared-types/src/hotspot-target-resolution.ts
+// consumed by the API (portal.service.ts) and the LAN Agent
+// (routeros-worker.ts). Dart cannot import TypeScript, so this mirror is
+// covered by its own suite: apps/mobile/test/hotspot_target_resolution_test.dart
+//
+// Rules enforced (identical on all three paths):
+//   1. A read failure of either list is a HARD failure (ROUTER_READ_FAILED) —
+//      never swallowed, never degraded into a "pick anything" fallback.
+//   2. A profile that merely exists is never proof that Hotspot serves:
+//      it must be referenced by an ENABLED Hotspot Server.
+//   3. Disabled servers are ignored.
+//   4. Several servers on DIFFERENT profiles = AMBIGUOUS_SERVER (refused),
+//      unless disambiguated by clientInterface / an explicit profile name.
+//      "First record wins" selection never happens.
+//   5. Several servers sharing the ONE resolved profile is reported
+//      (serverAmbiguous) instead of pretending a single server was targeted.
+// =============================================================================
+
+/// Raw RouterOS `!re` attributes (values are strings on the wire).
+typedef RouterAttributes = Map<String, String?>;
+
+class HotspotResolutionCodes {
+  static const String routerReadFailed = 'ROUTER_READ_FAILED';
+  static const String noHotspotServer = 'NO_HOTSPOT_SERVER';
+  static const String noBoundHotspotServer = 'NO_BOUND_HOTSPOT_SERVER';
+  static const String requestedProfileNotFound = 'REQUESTED_PROFILE_NOT_FOUND';
+  static const String profileNotBoundToServer = 'PROFILE_NOT_BOUND_TO_SERVER';
+  static const String ambiguousServer = 'AMBIGUOUS_SERVER';
+  static const String interfaceNotServed = 'INTERFACE_NOT_SERVED';
+
+  const HotspotResolutionCodes._();
+}
+
+const String _noChangeNote = ' لم يتم تغيير html-directory ولن يُعلَّم النشر كناجح.';
+
+const Set<String> _trueValues = {'yes', 'true', '1', 'enabled'};
+
+bool _isDisabled(RouterAttributes attrs) {
+  final raw = (attrs['disabled'] ?? '').trim().toLowerCase();
+  return _trueValues.contains(raw);
+}
+
+String _clean(RouterAttributes attrs, String key) => (attrs[key] ?? '').trim();
+
+class HotspotResolutionFailure {
+  HotspotResolutionFailure({
+    required this.code,
+    required this.message,
+    this.candidates = const [],
+  });
+
+  final String code;
+  final String message;
+  final List<Map<String, String>> candidates;
+}
+
+class ResolvedHotspotTarget {
+  ResolvedHotspotTarget({
+    required this.resolution,
+    required this.profile,
+    required this.profileName,
+    required this.htmlDirectory,
+    required this.htmlDirectoryOverride,
+    required this.servers,
+    required this.serverAmbiguous,
+    required this.notes,
+  });
+
+  /// 'requested' | 'bound-server'
+  final String resolution;
+  final RouterAttributes profile;
+  final String profileName;
+  final String htmlDirectory;
+  final String htmlDirectoryOverride;
+  final List<RouterAttributes> servers;
+  final bool serverAmbiguous;
+  final List<String> notes;
+
+  String get profileId => _clean(profile, '.id');
+
+  /// The single server, or null when several servers share the profile
+  /// (never an arbitrary "first" pick).
+  RouterAttributes? get primaryServer => servers.length == 1 ? servers.first : null;
+
+  String? get serverName {
+    final s = primaryServer;
+    if (s == null) return null;
+    final n = _clean(s, 'name');
+    return n.isEmpty ? null : n;
+  }
+
+  String? get serverInterface {
+    final s = primaryServer;
+    if (s == null) return null;
+    final i = _clean(s, 'interface');
+    return i.isEmpty ? null : i;
+  }
+}
+
+class HotspotResolutionResult {
+  HotspotResolutionResult.success(this.target) : failure = null;
+
+  HotspotResolutionResult.fail(this.failure) : target = null;
+
+  final ResolvedHotspotTarget? target;
+  final HotspotResolutionFailure? failure;
+
+  bool get ok => target != null;
+}
+
+List<Map<String, String>> _toCandidates(List<RouterAttributes> servers) => servers
+    .map(
+      (s) => <String, String>{
+        'server': _clean(s, 'name').isEmpty ? _clean(s, '.id') : _clean(s, 'name'),
+        'interface': _clean(s, 'interface'),
+        'profile': _clean(s, 'profile'),
+      },
+    )
+    .toList();
+
+HotspotResolutionResult resolveHotspotTarget({
+  required bool profilesReadOk,
+  required bool serversReadOk,
+  required List<RouterAttributes> profiles,
+  required List<RouterAttributes> servers,
+  String? requestedProfileName,
+  String? clientInterface,
+}) {
+  final requested = (requestedProfileName ?? '').trim();
+  final iface = (clientInterface ?? '').trim();
+
+  // Rule 1: read failures are fatal — a silent fallback is a false success.
+  if (!profilesReadOk || !serversReadOk) {
+    final which = !profilesReadOk && !serversReadOk
+        ? 'قائمة الخوادم وقائمة البروفايلات'
+        : !profilesReadOk
+            ? 'قائمة البروفايلات'
+            : 'قائمة خوادم الهوتسبوت';
+    return HotspotResolutionResult.fail(
+      HotspotResolutionFailure(
+        code: HotspotResolutionCodes.routerReadFailed,
+        message: 'تعذر قراءة $which من الراوتر عبر RouterOS API — لا يمكن تحديد هدف النشر بدون قراءة موثقة.$_noChangeNote',
+      ),
+    );
+  }
+
+  final enabledServers = servers.where((s) => !_isDisabled(s)).toList();
+  if (enabledServers.isEmpty) {
+    final total = servers.length;
+    return HotspotResolutionResult.fail(
+      HotspotResolutionFailure(
+        code: HotspotResolutionCodes.noHotspotServer,
+        message: total == 0
+            ? 'لا يوجد أي Hotspot Server على الراوتر — النشر لن يؤدي لعرض صفحة الدخول إطلاقاً.$_noChangeNote شغّل التزويد (Provisioning) لإنشاء خادم هوتسبوت أولاً.'
+            : 'جميع خوادم الهوتسبوت المعطّلة على الراوتر ($total معطّل) — لا يوجد خادم نشط يقدم صفحة الدخول.$_noChangeNote فعّل خادم هوتسبوت أو أعد التزويد ثم أعد النشر.',
+      ),
+    );
+  }
+
+  // Profiles that cannot be targeted (no name / no .id) are not usable targets.
+  final profileByName = <String, RouterAttributes>{};
+  for (final p in profiles) {
+    final name = _clean(p, 'name');
+    final id = _clean(p, '.id');
+    if (name.isNotEmpty && id.isNotEmpty) profileByName[name] = p;
+  }
+
+  final bound = enabledServers.where((s) {
+    final pName = _clean(s, 'profile');
+    return pName.isNotEmpty && profileByName.containsKey(pName);
+  }).toList();
+
+  var candidates = bound;
+  late final String resolution;
+
+  if (requested.isNotEmpty) {
+    final requestedProfile = profileByName[requested];
+    if (requestedProfile == null) {
+      final known = profileByName.keys.take(8).join('، ');
+      return HotspotResolutionResult.fail(
+        HotspotResolutionFailure(
+          code: HotspotResolutionCodes.requestedProfileNotFound,
+          message: 'البروفايل المطلوب ($requested) غير موجود على الراوتر.$_noChangeNote البروفايلات المتاحة: ${known.isEmpty ? 'لا توجد' : known}. اترك الحقل فارغاً للالتحام التلقائي بالخادم النشط أو اكتب اسماً صحيحاً.',
+        ),
+      );
+    }
+    candidates = bound.where((s) => _clean(s, 'profile') == requested).toList();
+    if (candidates.isEmpty) {
+      final boundNames = bound.map((s) => _clean(s, 'profile')).toSet().join('، ');
+      return HotspotResolutionResult.fail(
+        HotspotResolutionFailure(
+          code: HotspotResolutionCodes.profileNotBoundToServer,
+          message: 'البروفايل ($requested) موجود لكن لا يرتبط به أي خادم هوتسبوت نشط — وجود البروفايل وحده ليس دليلاً على أن الصفحة ستُقدَّم.$_noChangeNote الخوادم النشطة مرتبطة بالبروفايلات: ${boundNames.isEmpty ? 'لا يوجد' : boundNames}.',
+        ),
+      );
+    }
+    resolution = 'requested';
+  } else {
+    if (bound.isEmpty) {
+      return HotspotResolutionResult.fail(
+        HotspotResolutionFailure(
+          code: HotspotResolutionCodes.noBoundHotspotServer,
+          message: 'يوجد ${enabledServers.length} خادم هوتسبوت نشط لكن لا واحد منها يشير إلى بروفايل موجود على الراوتر (تسمية غير متطابقة).$_noChangeNote راجع اسم البروفايل في /ip/hotspot/print أو أعد التزويد.',
+        ),
+      );
+    }
+    resolution = 'bound-server';
+  }
+
+  // Interface filter: only when the caller actually knows the client interface.
+  if (iface.isNotEmpty) {
+    final onInterface = candidates.where((s) => _clean(s, 'interface') == iface).toList();
+    if (onInterface.isEmpty) {
+      final available = candidates.map((s) => _clean(s, 'interface')).toSet().map((v) => v.isEmpty ? '(غير محدد)' : v).join('، ');
+      return HotspotResolutionResult.fail(
+        HotspotResolutionFailure(
+          code: HotspotResolutionCodes.interfaceNotServed,
+          message: 'لا يوجد خادم هوتسبوت نشط على الواجهة ($iface) المحددة لشبكة العملاء — الواجهات المتاحة: $available.$_noChangeNote اختر الواجهة الصحيحة أو اترك الحقل فارغاً.',
+          candidates: _toCandidates(candidates),
+        ),
+      );
+    }
+    candidates = onInterface;
+  }
+
+  // Rule 4: different profiles = ambiguous = refused (no arbitrary pick).
+  final distinctProfiles = candidates.map((s) => _clean(s, 'profile')).toSet().toList();
+  if (distinctProfiles.length > 1) {
+    return HotspotResolutionResult.fail(
+      HotspotResolutionFailure(
+        code: HotspotResolutionCodes.ambiguousServer,
+        message: 'تعدد خوادم هوتسبوت نشطة مرتبطة ببروفايلات مختلفة (${distinctProfiles.join('، ')}) — لا يمكن اختيار واحد منها عشوائياً.$_noChangeNote حدّد البروفايل المطلوب أو واجهة شبكة العملاء لإزالة الغموض.',
+        candidates: _toCandidates(candidates),
+      ),
+    );
+  }
+
+  final profileName = distinctProfiles.first;
+  final profile = profileByName[profileName];
+  if (profile == null) {
+    return HotspotResolutionResult.fail(
+      HotspotResolutionFailure(
+        code: HotspotResolutionCodes.routerReadFailed,
+        message: 'تعذر قراءة بيانات البروفايل ($profileName) من الراوتر.$_noChangeNote',
+      ),
+    );
+  }
+
+  final notes = <String>[];
+  if (requested.isNotEmpty && resolution == 'requested') {
+    notes.add('تم احترام البروفايل المطلوب صراحةً ($requested).');
+  }
+  if (requested.isEmpty) {
+    notes.add('تم اكتشاف البروفايل ($profileName) عبر الخادم النشط المرتبط به.');
+  }
+
+  final serverAmbiguous = candidates.length > 1;
+  if (serverAmbiguous) {
+    final ifaces = candidates
+        .map((s) => _clean(s, 'interface'))
+        .toSet()
+        .map((v) => v.isEmpty ? '(غير محدد)' : v)
+        .join('، ');
+    notes.add(
+      'تنبيه: ${candidates.length} خوادم نشطة مرتبطة بالبروفايل ($profileName) على الواجهات ($ifaces) — لم يتم اختيار خادم واحد عشوائياً؛ تغيير html-directory على البروفايل ينطبق على الجميع.',
+    );
+  }
+
+  return HotspotResolutionResult.success(
+    ResolvedHotspotTarget(
+      resolution: resolution,
+      profile: profile,
+      profileName: profileName,
+      htmlDirectory: _clean(profile, 'html-directory').isEmpty ? 'hotspot' : _clean(profile, 'html-directory'),
+      htmlDirectoryOverride: _clean(profile, 'html-directory-override'),
+      servers: candidates,
+      serverAmbiguous: serverAmbiguous,
+      notes: notes,
+    ),
+  );
+}
+
+// -----------------------------------------------------------------------------
+// Staged, honestly-labelled publish verification (mirrors the TS contract)
+// -----------------------------------------------------------------------------
+
+class PublishVerificationStage {
+  PublishVerificationStage(this.status, [this.detail]);
+
+  static const String pass = 'PASS';
+  static const String fail = 'FAIL';
+  static const String notTested = 'NOT_TESTED';
+
+  final String status;
+  final String? detail;
+
+  Map<String, dynamic> toJson() => {'status': status, if (detail != null) 'detail': detail};
+}
+
+PublishVerificationStage notTestedStage(String reason) => PublishVerificationStage(PublishVerificationStage.notTested, reason);
+
+const String notTestedNoFieldAccess = 'لم يُجرَ اختبار ميداني: لا يوجد اتصال بالراوتر من موقع التنفيذ.';
+
+class HotspotPublishVerification {
+  HotspotPublishVerification({
+    required this.filesUploaded,
+    required this.filesVerifiedBySize,
+    required this.filesVerifiedByContent,
+    required this.profileBoundToServer,
+    required this.htmlDirectorySwitch,
+    required this.pageServedOverHttp,
+    required this.authentication,
+  });
+
+  final PublishVerificationStage filesUploaded;
+  final PublishVerificationStage filesVerifiedBySize;
+  final PublishVerificationStage filesVerifiedByContent;
+  final PublishVerificationStage profileBoundToServer;
+  final PublishVerificationStage htmlDirectorySwitch;
+  final PublishVerificationStage pageServedOverHttp;
+  final PublishVerificationStage authentication;
+
+  bool get fullyOperational =>
+      filesUploaded.status == PublishVerificationStage.pass &&
+      filesVerifiedBySize.status == PublishVerificationStage.pass &&
+      filesVerifiedByContent.status == PublishVerificationStage.pass &&
+      profileBoundToServer.status == PublishVerificationStage.pass &&
+      htmlDirectorySwitch.status == PublishVerificationStage.pass &&
+      pageServedOverHttp.status == PublishVerificationStage.pass &&
+      authentication.status == PublishVerificationStage.pass;
+
+  Map<String, dynamic> toJson() => {
+        'filesUploaded': filesUploaded.toJson(),
+        'filesVerifiedBySize': filesVerifiedBySize.toJson(),
+        'filesVerifiedByContent': filesVerifiedByContent.toJson(),
+        'profileBoundToServer': profileBoundToServer.toJson(),
+        'htmlDirectorySwitch': htmlDirectorySwitch.toJson(),
+        'pageServedOverHttp': pageServedOverHttp.toJson(),
+        'authentication': authentication.toJson(),
+        'fullyOperational': fullyOperational,
+      };
+}
