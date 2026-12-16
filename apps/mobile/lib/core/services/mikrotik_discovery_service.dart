@@ -943,6 +943,73 @@ class MikrotikDiscoveryService {
 
   /// Discovers physical interfaces, bridges, IP addresses, and resources directly
   /// from a live MikroTik router on the local network (LAN / Wi-Fi) using REST API.
+  /// Maps a REST discovery endpoint to its snapshot collection key (the
+  /// backend's tracked collection names). Only these 17 collections gate
+  /// unique-resource creation decisions downstream.
+  static const Map<String, String> _restCollectionKeys = {
+    '/interface': 'interfaces',
+    '/interface/bridge': 'bridges',
+    '/interface/bridge/port': 'bridgePorts',
+    '/ip/address': 'ipAddresses',
+    '/ip/route': 'routes',
+    '/ip/dhcp-server': 'dhcpServers',
+    '/ip/dhcp-server/network': 'dhcpNetworks',
+    '/ip/dhcp-client': 'dhcpClients',
+    '/ip/pool': 'pools',
+    '/ip/hotspot': 'hotspotServers',
+    '/ip/hotspot/profile': 'hotspotServerProfiles',
+    '/ip/hotspot/user/profile': 'hotspotUserProfiles',
+    '/ip/firewall/nat': 'natRules',
+    '/ip/firewall/filter': 'filterRules',
+    '/ip/firewall/mangle': 'mangleRules',
+    // PPPoE clients: gates the smart PPPoE planning path — only an 'OK' read
+    // may prove the router has no PPPoE client (fail closed on FAILED).
+    '/interface/pppoe-client': 'pppoeClients',
+    // Active Hotspot sessions: gates the backend's CLEAN_SETUP foreign-server
+    // cleanup — only an 'OK' read carrying a PROVEN count may authorise a
+    // removal (fail closed on FAILED/NOT_READ).
+    '/ip/hotspot/active': 'activeHotspotSessions',
+  };
+
+  /// Maps a Binary API print path to its snapshot collection key.
+  static const Map<String, String> _binaryCollectionKeys = {
+    '/interface/print': 'interfaces',
+    '/interface/bridge/print': 'bridges',
+    '/interface/bridge/port/print': 'bridgePorts',
+    '/ip/address/print': 'ipAddresses',
+    '/ip/route/print': 'routes',
+    '/ip/dhcp-server/print': 'dhcpServers',
+    '/ip/dhcp-server/network/print': 'dhcpNetworks',
+    '/ip/dhcp-client/print': 'dhcpClients',
+    '/ip/pool/print': 'pools',
+    '/ip/hotspot/print': 'hotspotServers',
+    '/ip/hotspot/profile/print': 'hotspotServerProfiles',
+    '/ip/hotspot/user/profile/print': 'hotspotUserProfiles',
+    '/ip/firewall/nat/print': 'natRules',
+    '/ip/firewall/filter/print': 'filterRules',
+    '/ip/firewall/mangle/print': 'mangleRules',
+    // PPPoE clients: gates the smart PPPoE planning path — only an 'OK' read
+    // may prove the router has no PPPoE client (fail closed on FAILED).
+    '/interface/pppoe-client/print': 'pppoeClients',
+    // Active Hotspot sessions: gates the backend's CLEAN_SETUP foreign-server
+    // cleanup — only an 'OK' read carrying a PROVEN count may authorise a
+    // removal (fail closed on FAILED/NOT_READ).
+    '/ip/hotspot/active/print': 'activeHotspotSessions',
+  };
+
+  /// Builds the per-collection read state for the 17 tracked collections:
+  /// a collection is 'FAILED' only when its read was attempted and errored,
+  /// otherwise 'OK' (the read ran and its result — possibly empty — stands).
+  static Map<String, String> _collectionReadsFromFailures(
+    Map<String, String> endpointToKey,
+    bool Function(String source) isFailed,
+  ) {
+    return {
+      for (final entry in endpointToKey.entries)
+        entry.value: isFailed(entry.key) ? 'FAILED' : 'OK',
+    };
+  }
+
   Future<RouterDiscoverySnapshotModel> discoverLocally({
     required String host,
     required String username,
@@ -1038,6 +1105,13 @@ class MikrotikDiscoveryService {
           fetchEndpoint('/ip/dns'),
           fetchEndpoint('/system/resource/cpu'),
           fetchEndpoint('/system/ntp/client/servers'),
+          // Appended last so the composite result indices above stay stable.
+          fetchEndpoint('/interface/pppoe-client'),
+          // Active Hotspot sessions (index 20 — appended after the composite
+          // keys). A failed fetch yields [] here, but
+          // `_collectionReadsFromFailures` records 'FAILED' for it, so an
+          // empty list is never mistaken for proven absence.
+          fetchEndpoint('/ip/hotspot/active'),
         ]);
 
         final resRaw = normalizeResourceResponse(results[0]);
@@ -1057,6 +1131,17 @@ class MikrotikDiscoveryService {
         final filterRulesRaw = normalizeList(results[14]);
         final mangleRulesRaw = normalizeList(results[15]);
         final dnsRaw = results[16] is Map<String, dynamic> ? results[16] as Map<String, dynamic> : null;
+        // PPPoE clients (index 19 — appended after the composite keys). A
+        // failed fetch yields [] here, but `_collectionReadsFromFailures`
+        // records 'FAILED' for it, so an empty list is never mistaken for
+        // proven absence.
+        final pppoeClientsRaw = normalizeList(results[19]);
+
+        // Active Hotspot sessions (index 20): the count is recorded ONLY when
+        // the read succeeded — a FAILED read yields `null` (unknown state),
+        // never a fake "0 sessions" that could authorise a cleanup.
+        final activeSessionsReadFailed = endpointErrors.containsKey('/ip/hotspot/active');
+        final hsActiveRaw = activeSessionsReadFailed ? null : normalizeList(results[20]);
 
         // NTP servers table (ROS7) is OPTIONAL: a failed read (e.g. ROS6, no such table)
         // must not mark the whole discovery incomplete, but it must leave the NTP state
@@ -1097,6 +1182,12 @@ class MikrotikDiscoveryService {
         final coreComplete = coreEndpoints.every((ep) => !endpointErrors.containsKey(ep));
 
         if (ifacesRaw.isNotEmpty && coreComplete) {
+          // Per-collection read state: only a collection whose endpoint did
+          // not error may later prove absence of an object.
+          final collectionReads = _collectionReadsFromFailures(
+            _restCollectionKeys,
+            endpointErrors.containsKey,
+          );
           return _buildDiscoverySnapshotFromRaw(
             resRaw: resRaw,
             ifacesRaw: ifacesRaw,
@@ -1114,11 +1205,14 @@ class MikrotikDiscoveryService {
             natRulesRaw: natRulesRaw,
             filterRulesRaw: filterRulesRaw,
             mangleRulesRaw: mangleRulesRaw,
+            pppoeClientsRaw: pppoeClientsRaw,
+            activeHotspotSessionsCount: hsActiveRaw?.length,
             dnsRaw: dnsRaw,
             ntpServersRaw: ntpServersRaw,
             rosVersion: rosVersion,
             isComplete: endpointErrors.isEmpty,
             avgCpuLoad: avgCpuLoad,
+            collectionReads: collectionReads,
           );
         }
       } catch (err) {
@@ -1180,6 +1274,16 @@ class MikrotikDiscoveryService {
     required List<Map<String, dynamic>> natRulesRaw,
     required List<Map<String, dynamic>> filterRulesRaw,
     required List<Map<String, dynamic>> mangleRulesRaw,
+    /// Raw rows of `/interface/pppoe-client`. Always a real read result:
+    /// `[]` means the read ran and proved the table empty (the per-collection
+    /// read state in `collectionReads` decides whether absence is provable —
+    /// a FAILED read is recorded there, never as a successful empty list).
+    required List<Map<String, dynamic>> pppoeClientsRaw,
+    /// Proven count of ACTIVE Hotspot sessions; `null` means the read failed
+    /// (unknown state) — the per-collection read state in `collectionReads`
+    /// carries 'FAILED' then, so the backend never treats "unread" as
+    /// "nobody is connected".
+    int? activeHotspotSessionsCount,
     required Map<String, dynamic>? dnsRaw,
     /// Raw rows of `/system/ntp/client/servers`; `null` means the read was not
     /// possible (unknown state), `[]` means the table is genuinely empty.
@@ -1187,6 +1291,7 @@ class MikrotikDiscoveryService {
     required String rosVersion,
     required bool isComplete,
     int? avgCpuLoad,
+    Map<String, String>? collectionReads,
   }) {
     final normalizedBridgePorts = normalizeRawEntriesWithIds(bridgePortsRaw);
     final normalizedRoutes = normalizeRawEntriesWithIds(routesRaw);
@@ -1199,6 +1304,7 @@ class MikrotikDiscoveryService {
     final normalizedNatRules = normalizeRawEntriesWithIds(natRulesRaw);
     final normalizedFilterRules = normalizeRawEntriesWithIds(filterRulesRaw);
     final normalizedMangleRules = normalizeRawEntriesWithIds(mangleRulesRaw);
+    final normalizedPppoeClients = normalizeRawEntriesWithIds(pppoeClientsRaw);
 
     final ifaces = ifacesRaw.map((m) {
       return RouterInterfaceModel(
@@ -1263,14 +1369,17 @@ class MikrotikDiscoveryService {
       natRules: normalizedNatRules,
       filterRules: normalizedFilterRules,
       mangleRules: normalizedMangleRules,
+      pppoeClients: normalizedPppoeClients,
       routes: normalizedRoutes,
       hotspotProfiles: normalizedHsProfiles,
       hotspotUserProfiles: normalizedHsUserProfiles,
+      activeHotspotSessionsCount: activeHotspotSessionsCount,
       dns: dnsRaw,
       ntpServers: ntpServersRaw,
       snapshotHash: computedHash,
       discoveredAt: now,
       isComplete: isComplete,
+      collectionReads: collectionReads,
     );
   }
 
@@ -1294,11 +1403,17 @@ class MikrotikDiscoveryService {
         throw Exception('بيانات تسجيل الدخول غير صحيحة عبر منفذ Binary API ($apiPort).');
       }
 
+      // Paths whose read was attempted and failed. A failed non-required read
+      // must never masquerade as an empty table: it is recorded here and
+      // surfaced as 'FAILED' in collectionReads (and as isComplete=false).
+      final failedPrints = <String>{};
+
       Future<List<Map<String, dynamic>>> printList(String path, {bool required = false}) async {
         try {
           final rows = await binClient.sendCommand([path]);
           return rows.map((r) => Map<String, dynamic>.from(r)).toList();
         } catch (e) {
+          failedPrints.add(path);
           if (required) rethrow;
           return [];
         }
@@ -1338,6 +1453,18 @@ class MikrotikDiscoveryService {
       final natRulesRaw = await printList('/ip/firewall/nat/print');
       final filterRulesRaw = await printList('/ip/firewall/filter/print');
       final mangleRulesRaw = await printList('/ip/firewall/mangle/print');
+      // PPPoE clients: gates the smart PPPoE planning path. A failed print
+      // lands in `failedPrints` -> 'FAILED' in collectionReads (and
+      // isComplete=false) — never a silently "read" empty table.
+      final pppoeClientsRaw = await printList('/interface/pppoe-client/print');
+      // Active Hotspot sessions: gates the backend's CLEAN_SETUP foreign-
+      // server cleanup. The count is recorded ONLY for a proven read — a
+      // failed print lands in `failedPrints` -> 'FAILED' in collectionReads
+      // and yields a `null` count (never a fake "0 sessions").
+      final hsActiveRaw = await printList('/ip/hotspot/active/print');
+      final activeHotspotSessionsCount = failedPrints.contains('/ip/hotspot/active/print')
+          ? null
+          : hsActiveRaw.length;
       final dnsRows = await printList('/ip/dns/print');
       // NTP servers table (ROS7): failure => UNKNOWN state (null), never "no servers".
       List<Map<String, dynamic>>? ntpServersRaw;
@@ -1351,6 +1478,14 @@ class MikrotikDiscoveryService {
       if (ifacesRaw.isEmpty) {
         throw Exception('تعذر قراءة واجهات الشبكة من الراوتر عبر Binary API.');
       }
+
+      // Per-collection read state: only a collection whose print did not error
+      // may later prove absence of an object. Any failed print also means the
+      // snapshot is not complete (same rule as the REST path).
+      final collectionReads = _collectionReadsFromFailures(
+        _binaryCollectionKeys,
+        failedPrints.contains,
+      );
 
       return _buildDiscoverySnapshotFromRaw(
         resRaw: resList.isNotEmpty ? resList.first : {},
@@ -1369,11 +1504,14 @@ class MikrotikDiscoveryService {
         natRulesRaw: natRulesRaw,
         filterRulesRaw: filterRulesRaw,
         mangleRulesRaw: mangleRulesRaw,
+        pppoeClientsRaw: pppoeClientsRaw,
+        activeHotspotSessionsCount: activeHotspotSessionsCount,
         dnsRaw: dnsRows.isNotEmpty ? dnsRows.first : null,
         ntpServersRaw: ntpServersRaw,
         rosVersion: rosVersion,
-        isComplete: true,
+        isComplete: failedPrints.isEmpty,
         avgCpuLoad: avgCpuLoad,
+        collectionReads: collectionReads,
       );
     } finally {
       await binClient.close();

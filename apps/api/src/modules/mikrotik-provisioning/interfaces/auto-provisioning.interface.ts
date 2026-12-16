@@ -26,12 +26,33 @@ import type {
   RouterboardInfo,
   HotspotProfileItem,
 } from '../../../core/mikrotik/interfaces/mikrotik-client.interface';
+import type { CollectionReadMap } from '../../../core/discovery/collection-read.util';
 
 export interface DiscoveryCompletenessReport {
   isComplete: boolean;
   failedCoreQueries: string[];
   failedOptionalQueries: string[];
   warnings: string[];
+  /**
+   * Authoritative per-collection read state ('OK' | 'FAILED' | 'NOT_READ').
+   * Only collections proven 'OK' may authorize creation of unique resources;
+   * a missing entry is treated as NOT_READ (never as proven absence).
+   */
+  collectionReads?: CollectionReadMap;
+}
+
+/** A resource that could not be safely resolved while planning. */
+export interface ResourceResolutionIssue {
+  /** DISCOVERY_UNKNOWN: collection could not be read. CONFLICT: existing resource differs. */
+  kind: 'DISCOVERY_UNKNOWN' | 'CONFLICT';
+  /** Discovery collection key (e.g. 'pools', 'dhcpServers'). */
+  collection: string;
+  /** Human readable resource type (e.g. 'IP Pool'). */
+  resourceType: string;
+  /** Resource identifier involved (e.g. pool name). */
+  identifier: string;
+  /** Detailed Arabic reason surfaced to the operator. */
+  message: string;
 }
 
 export type RouterOsMajorFamily = 'ROS6' | 'ROS7' | 'UNKNOWN';
@@ -171,6 +192,18 @@ export interface FullRouterDiscoveryReport {
    */
   ntpServers?: RouterNtpServerItem[];
   ntpServersReadFailed?: boolean;
+  /**
+   * Count of ACTIVE Hotspot sessions observed at discovery time.
+   * Invariant: the count is present only when the read actually succeeded —
+   * the authoritative OK/FAILED/NOT_READ state travels in
+   * `discoveryCompleteness.collectionReads['activeHotspotSessions']`.
+   *
+   *  - `undefined` -> the sessions table was never read / could not be read:
+   *    nothing may be deleted on the assumption "nobody is connected".
+   *  - `number`    -> proven count; ONLY `0` may authorise the CLEAN_SETUP
+   *    foreign Hotspot-server cleanup (base-routeros.adapter).
+   */
+  activeHotspotSessionsCount?: number;
   existingBackups: RouterBackupItem[];
   discoveryCompleteness?: DiscoveryCompletenessReport;
   wanRoleAmbiguous: boolean;
@@ -257,6 +290,8 @@ export interface AutoProvisioningPlan {
   totalPlannedCommands: number;
   canProceed: boolean;
   blockedReasons: string[];
+  /** Fail-closed resource resolution issues (unknown reads / explicit conflicts). */
+  resolutionIssues?: ResourceResolutionIssue[];
   warnings: Array<{ code: string; severity: 'INFO' | 'WARNING' | 'CRITICAL'; message: string; suggestedAction?: string }>;
   requiresBackup: boolean;
   createdAt: string;

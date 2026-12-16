@@ -156,9 +156,12 @@ export class RouterOs7Adapter extends BaseRouterOsAdapter {
         ? String(config.hotspot?.sharedUsers || 1)
         : '1';
     const keepalive = config.hotspot?.keepaliveTimeout?.trim() || '2m';
+    const userProfilesRead = this.collectionRead(discovery, 'hotspotUserProfiles');
 
-    if (isClean) {
-      // Scoped cleanup: remove old non-default user profiles to avoid card collisions
+    if (isClean && userProfilesRead === 'OK' && this.areActiveSessionsProvenClear(discovery)) {
+      // Scoped cleanup: remove old non-default user profiles to avoid card
+      // collisions — only on a router PROVEN to have zero active sessions
+      // (users of a surviving foreign server may still be using them).
       for (const p of discovery.hotspotUserProfiles) {
         if (p.name !== 'default' && p.name !== hsProfileName && p.id && isValidRouterOsId(p.id)) {
           cmds.push(
@@ -174,9 +177,20 @@ export class RouterOs7Adapter extends BaseRouterOsAdapter {
       }
     }
 
-    const existingProf = !isClean
-      ? discovery.hotspotUserProfiles.find((p) => p.name === hsProfileName)
-      : undefined;
+    // Existence/update decision requires a proven read; an unreadable list can
+    // never prove that the user profile is absent (CLEAN_SETUP included).
+    if (userProfilesRead !== 'OK') {
+      this.pushResolutionIssue(input, {
+        kind: 'DISCOVERY_UNKNOWN',
+        collection: 'hotspotUserProfiles',
+        resourceType: 'Hotspot User Profile',
+        identifier: hsProfileName,
+        message: `تعذر قراءة بروفايلات المشتركين من الراوتر (الحالة: ${userProfilesRead}) — لا يمكن إثبات غياب البروفايل (${hsProfileName}) أو مطابقته، ولم تُخطط أي إضافة أو تعديل له.`,
+      });
+      return cmds;
+    }
+
+    const existingProf = discovery.hotspotUserProfiles.find((p) => p.name === hsProfileName);
 
     const useCanonicalCardEngine =
       config.hotspot?.enableLocalUsageScript === true ||

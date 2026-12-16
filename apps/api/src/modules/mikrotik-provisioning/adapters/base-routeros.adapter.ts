@@ -6,9 +6,16 @@ import type {
   FullRouterDiscoveryReport,
   PlannedCommandSpec,
   ProvisioningStageId,
+  ResourceResolutionIssue,
   RouterOsMajorFamily,
 } from '../interfaces/auto-provisioning.interface';
 import { isValidIpv4Cidr, isValidRouterOsId } from '../../../core/security/snapshot-integrity.util';
+import { resolveReportCollectionReads } from '../../../core/discovery/collection-read.util';
+import {
+  findOverlappingPool,
+  parseRouterOsRangeList,
+  routerOsRangesEqual,
+} from '../../../core/mikrotik/ip-range.util';
 import { maskExecutionWords } from '../utils/secret-redactor.util';
 import { CANONICAL_DEFAULTS } from '../constants/canonical-scripts';
 
@@ -74,6 +81,58 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     return `${base}.10-${base}.254`;
   }
 
+  /** Records a fail-closed resource resolution issue on the planning input. */
+  protected pushResolutionIssue(
+    input: AdapterStageCommandInput,
+    issue: ResourceResolutionIssue,
+  ): void {
+    input.resolutionIssues?.push(issue);
+  }
+
+  /** Authoritative read state of a discovery collection for this report. */
+  protected collectionRead(
+    discovery: FullRouterDiscoveryReport,
+    collection: string,
+  ): 'OK' | 'FAILED' | 'NOT_READ' {
+    return resolveReportCollectionReads(discovery, collection);
+  }
+
+  /**
+   * Active Hotspot sessions state (OK / FAILED / NOT_READ) for this report.
+   * The CLEAN_SETUP cleanup may only remove a foreign Hotspot server after a
+   * proven 'OK' read that recorded a ZERO count — an unread or failed read
+   * can never prove that nobody is currently connected (fail-closed).
+   */
+  protected activeSessionsState(
+    discovery: FullRouterDiscoveryReport,
+  ): 'OK' | 'FAILED' | 'NOT_READ' {
+    return this.collectionRead(discovery, 'activeHotspotSessions');
+  }
+
+  /** True only when a successful read proved the router has ZERO active sessions. */
+  protected areActiveSessionsProvenClear(discovery: FullRouterDiscoveryReport): boolean {
+    return (
+      this.activeSessionsState(discovery) === 'OK' &&
+      typeof discovery.activeHotspotSessionsCount === 'number' &&
+      discovery.activeHotspotSessionsCount === 0
+    );
+  }
+
+  /** Dependencies that reference the given IP pool (DHCP / Hotspot servers). */
+  protected collectPoolDependencies(
+    discovery: FullRouterDiscoveryReport,
+    poolName: string,
+  ): string[] {
+    const deps: string[] = [];
+    for (const ds of discovery.dhcpServers || []) {
+      if (ds.addressPool === poolName) deps.push(`DHCP:${ds.name}`);
+    }
+    for (const hs of discovery.hotspotServers || []) {
+      if (hs.addressPool === poolName) deps.push(`Hotspot:${hs.name}`);
+    }
+    return deps;
+  }
+
   protected isCleanTemplate(discovery: FullRouterDiscoveryReport, template?: string): boolean {
     return (template || 'CLEAN_SETUP') === 'CLEAN_SETUP' && discovery.interfaces.length >= 0;
   }
@@ -82,8 +141,10 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     const { config, discovery } = input;
     let order = input.startOrder;
     const cmds: PlannedCommandSpec[] = [];
-    const isClean = (config.template || 'CLEAN_SETUP') === 'CLEAN_SETUP';
     const wanIface = config.wan.interface.trim();
+    const dhcpClientsRead = this.collectionRead(discovery, 'dhcpClients');
+    const ipAddressesRead = this.collectionRead(discovery, 'ipAddresses');
+    const routesRead = this.collectionRead(discovery, 'routes');
 
     if (config.wan.renameInterfaceTo && config.wan.renameInterfaceTo.trim() !== wanIface) {
       const targetName = config.wan.renameInterfaceTo.trim();
@@ -106,8 +167,17 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     const effectiveWan = config.wan.renameInterfaceTo?.trim() || wanIface;
 
     if (config.wan.mode === 'DHCP') {
-      const exists = !isClean && discovery.dhcpClients.some((c) => c.interface === effectiveWan);
-      if (!exists) {
+      // Existence check independent of the template; an unreadable collection
+      // can never prove that the DHCP client is absent.
+      if (dhcpClientsRead !== 'OK') {
+        this.pushResolutionIssue(input, {
+          kind: 'DISCOVERY_UNKNOWN',
+          collection: 'dhcpClients',
+          resourceType: 'DHCP Client',
+          identifier: effectiveWan,
+          message: `تعذر قراءة عملاء DHCP من الراوتر (الحالة: ${dhcpClientsRead}) — لا يمكن إثبات غياب عميل DHCP على (${effectiveWan})، ولم تُخطط أي إضافة له.`,
+        });
+      } else if (!discovery.dhcpClients.some((c) => c.interface === effectiveWan)) {
         cmds.push(
           this.makeCmd(
             order++,
@@ -132,37 +202,56 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
         );
       }
     } else if (config.wan.mode === 'PPPOE') {
-      cmds.push(
-        this.makeCmd(
-          order++,
-          'WAN',
-          `إنشاء اتصال PPPoE Client على (${effectiveWan})`,
-          [
-            '/interface/pppoe-client/add',
-            '=name=pppoe-out1',
-            `=interface=${effectiveWan}`,
-            `=user=${config.wan.pppoeUser ?? ''}`,
-            `=password=${config.wan.pppoePassword ?? ''}`,
-            '=add-default-route=yes',
-            '=use-peer-dns=yes',
-            '=disabled=no',
-            '=comment=SudaFi WAN PPPoE',
-          ],
-          {
-            idempotent: false,
-            safeToRetry: false,
-            createdResourceType: 'pppoe-client',
-          },
-        ),
-      );
+      // Unique resource name: only planned when discovery proves absence.
+      const pppoeRead = this.collectionRead(discovery, 'pppoeClients');
+      if (pppoeRead !== 'OK') {
+        this.pushResolutionIssue(input, {
+          kind: 'DISCOVERY_UNKNOWN',
+          collection: 'pppoeClients',
+          resourceType: 'PPPoE Client',
+          identifier: 'pppoe-out1',
+          message: `تعذر قراءة اتصالات PPPoE من الراوتر (الحالة: ${pppoeRead}) — لا يمكن إثبات غياب اتصال (pppoe-out1)، ولم تُخطط أي إضافة له.`,
+        });
+      } else if (!discovery.pppoeClients?.some((p) => p.name === 'pppoe-out1')) {
+        cmds.push(
+          this.makeCmd(
+            order++,
+            'WAN',
+            `إنشاء اتصال PPPoE Client على (${effectiveWan})`,
+            [
+              '/interface/pppoe-client/add',
+              '=name=pppoe-out1',
+              `=interface=${effectiveWan}`,
+              `=user=${config.wan.pppoeUser ?? ''}`,
+              `=password=${config.wan.pppoePassword ?? ''}`,
+              '=add-default-route=yes',
+              '=use-peer-dns=yes',
+              '=disabled=no',
+              '=comment=SudaFi WAN PPPoE',
+            ],
+            {
+              idempotent: false,
+              safeToRetry: false,
+              createdResourceType: 'pppoe-client',
+            },
+          ),
+        );
+      }
     } else if (config.wan.mode === 'STATIC') {
       if (config.wan.staticIp) {
-        const exists =
-          !isClean &&
-          discovery.ipAddresses.some(
+        if (ipAddressesRead !== 'OK') {
+          this.pushResolutionIssue(input, {
+            kind: 'DISCOVERY_UNKNOWN',
+            collection: 'ipAddresses',
+            resourceType: 'IP Address',
+            identifier: `${config.wan.staticIp}@${effectiveWan}`,
+            message: `تعذر قراءة عناوين IP من الراوتر (الحالة: ${ipAddressesRead}) — لا يمكن إثبات غياب العنوان الثابت (${config.wan.staticIp})، ولم تُخطط أي إضافة له.`,
+          });
+        } else if (
+          !discovery.ipAddresses.some(
             (ip) => ip.interface === effectiveWan && ip.address === config.wan.staticIp,
-          );
-        if (!exists) {
+          )
+        ) {
           cmds.push(
             this.makeCmd(
               order++,
@@ -180,14 +269,21 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
         }
       }
       if (config.wan.staticGateway) {
-        const routeExists =
-          !isClean &&
-          discovery.routes.some(
+        if (routesRead !== 'OK') {
+          this.pushResolutionIssue(input, {
+            kind: 'DISCOVERY_UNKNOWN',
+            collection: 'routes',
+            resourceType: 'IP Route',
+            identifier: `0.0.0.0/0 via ${config.wan.staticGateway}`,
+            message: `تعذر قراءة المسارات من الراوتر (الحالة: ${routesRead}) — لا يمكن إثبات غياب المسار الافتراضي عبر (${config.wan.staticGateway})، ولم تُخطط أي إضافة له.`,
+          });
+        } else if (
+          !discovery.routes.some(
             (r) =>
               (r.dstAddress === '0.0.0.0/0' || r.dstAddress === '0.0.0.0') &&
               r.gateway === config.wan.staticGateway,
-          );
-        if (!routeExists) {
+          )
+        ) {
           cmds.push(
             this.makeCmd(
               order++,
@@ -216,8 +312,11 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     const bridgeName = (config.lan.bridgeName || CANONICAL_DEFAULTS.BRIDGE_NAME).trim();
     const isClean = (config.template || 'CLEAN_SETUP') === 'CLEAN_SETUP';
     const memberPorts = (config.lan.memberInterfaces || []).map((p) => p.trim()).filter(Boolean);
+    const bridgesRead = this.collectionRead(discovery, 'bridges');
+    const bridgePortsRead = this.collectionRead(discovery, 'bridgePorts');
+    const lanIpAddressesRead = this.collectionRead(discovery, 'ipAddresses');
 
-    if (isClean) {
+    if (isClean && lanIpAddressesRead === 'OK' && bridgePortsRead === 'OK') {
       // Safe per-ID removal ONLY for non-management static direct IPs & non-target bridge ports
       for (const port of memberPorts) {
         const directIps = discovery.ipAddresses.filter((ip) => ip.interface === port);
@@ -281,8 +380,15 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
       }
     }
 
-    const bridgeExists = !isClean && discovery.bridges.some((b) => b.name === bridgeName);
-    if (!bridgeExists) {
+    if (bridgesRead !== 'OK') {
+      this.pushResolutionIssue(input, {
+        kind: 'DISCOVERY_UNKNOWN',
+        collection: 'bridges',
+        resourceType: 'Bridge',
+        identifier: bridgeName,
+        message: `تعذر قراءة الواجهات الجسرية من الراوتر (الحالة: ${bridgesRead}) — لا يمكن إثبات غياب الجسر (${bridgeName})، ولم تُخطط أي إضافة له.`,
+      });
+    } else if (!discovery.bridges.some((b) => b.name === bridgeName)) {
       const bridgeWords = [
         '/interface/bridge/add',
         `=name=${bridgeName}`,
@@ -302,10 +408,20 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
 
     // Bind member ports safely (with optional horizon=1 client isolation)
     const horizonEnabled = config.securityPolicies?.clientIsolation !== false;
+    if (memberPorts.length > 0 && bridgePortsRead !== 'OK') {
+      this.pushResolutionIssue(input, {
+        kind: 'DISCOVERY_UNKNOWN',
+        collection: 'bridgePorts',
+        resourceType: 'Bridge Port',
+        identifier: memberPorts.join(', '),
+        message: `تعذر قراءة منافذ الجسر من الراوتر (الحالة: ${bridgePortsRead}) — لا يمكن إثبات غياب المنافذ (${memberPorts.join(', ')}) في الجسر (${bridgeName})، ولم تُخطط أي إضافة لها.`,
+      });
+      return cmds;
+    }
     for (const port of memberPorts) {
-      const existsOnTarget =
-        !isClean &&
-        discovery.bridgePorts.find((bp) => bp.bridge === bridgeName && bp.interface === port);
+      const existsOnTarget = discovery.bridgePorts.find(
+        (bp) => bp.bridge === bridgeName && bp.interface === port,
+      );
 
       if (!existsOnTarget) {
         const words = ['/interface/bridge/port/add', `=bridge=${bridgeName}`, `=interface=${port}`];
@@ -345,13 +461,25 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
   buildIpAddressingCommands(input: AdapterStageCommandInput): PlannedCommandSpec[] {
     const { config, discovery } = input;
     const bridgeName = (config.lan.bridgeName || CANONICAL_DEFAULTS.BRIDGE_NAME).trim();
-    const isClean = (config.template || 'CLEAN_SETUP') === 'CLEAN_SETUP';
     const gatewayIp = (config.lan.gatewayIp || CANONICAL_DEFAULTS.GATEWAY_IP).trim();
-    const exists =
-      !isClean &&
-      discovery.ipAddresses.some(
-        (ip) => ip.interface === bridgeName && ip.address === gatewayIp,
-      );
+
+    // The gateway address may only be planned from a proven read; an unknown
+    // read can never prove that the address is absent (CLEAN_SETUP included).
+    const ipAddressesRead = this.collectionRead(discovery, 'ipAddresses');
+    if (ipAddressesRead !== 'OK') {
+      this.pushResolutionIssue(input, {
+        kind: 'DISCOVERY_UNKNOWN',
+        collection: 'ipAddresses',
+        resourceType: 'IP Address',
+        identifier: `${gatewayIp}@${bridgeName}`,
+        message: `تعذر قراءة عناوين IP من الراوتر (الحالة: ${ipAddressesRead}) — لا يمكن إثبات غياب عنوان البوابة (${gatewayIp}) على (${bridgeName})، ولم تُخطط أي إضافة له.`,
+      });
+      return [];
+    }
+
+    const exists = discovery.ipAddresses.some(
+      (ip) => ip.interface === bridgeName && ip.address === gatewayIp,
+    );
 
     if (exists) return [];
 
@@ -394,7 +522,95 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
 
     const isClean = (config.template || 'CLEAN_SETUP') === 'CLEAN_SETUP';
 
-    if (isClean) {
+    const poolsRead = this.collectionRead(discovery, 'pools');
+    const dhcpServersRead = this.collectionRead(discovery, 'dhcpServers');
+    const dhcpNetworksRead = this.collectionRead(discovery, 'dhcpNetworks');
+
+    // Unknown reads are hard issues up front: no DHCP-stage creation or
+    // removal may be planned from state we could not prove.
+    if (dhcpServersRead !== 'OK') {
+      this.pushResolutionIssue(input, {
+        kind: 'DISCOVERY_UNKNOWN',
+        collection: 'dhcpServers',
+        resourceType: 'DHCP Server',
+        identifier: dhcpServerName,
+        message: `تعذر قراءة قائمة خوادم DHCP من الراوتر (الحالة: ${dhcpServersRead}) — لا يمكن إثبات غياب الخادم (${dhcpServerName}) أو مطابقته، ولم تُخطط أي إضافة أو إزالة في مرحلة DHCP.`,
+      });
+    }
+    if (dhcpNetworksRead !== 'OK') {
+      this.pushResolutionIssue(input, {
+        kind: 'DISCOVERY_UNKNOWN',
+        collection: 'dhcpNetworks',
+        resourceType: 'DHCP Network',
+        identifier: networkCidr,
+        message: `تعذر قراءة شبكات DHCP من الراوتر (الحالة: ${dhcpNetworksRead}) — لا يمكن إثبات غياب شبكة (${networkCidr})، ولم تُخطط أي إضافة لها.`,
+      });
+    }
+
+    // ---- IP Pool: verified resolution. CLEAN_SETUP NEVER bypasses this. ----
+    // poolAllowed = proven absent (CREATE planned) or proven present & matching (REUSE).
+    let poolAllowed = false;
+    const existingPool = discovery.pools.find((p) => p.name === poolName);
+    if (poolsRead !== 'OK') {
+      this.pushResolutionIssue(input, {
+        kind: 'DISCOVERY_UNKNOWN',
+        collection: 'pools',
+        resourceType: 'IP Pool',
+        identifier: poolName,
+        message: `تعذر قراءة قائمة IP Pools من الراوتر (الحالة: ${poolsRead}) — لا يمكن إثبات غياب النطاق (${poolName}) أو مطابقته، ولم تُخطط أي إضافة أو تعديل للـPool.`,
+      });
+    } else if (existingPool) {
+      const existingRanges = String(existingPool.ranges || '').trim();
+      if (routerOsRangesEqual(existingRanges, poolRange)) {
+        // Exact match: reuse silently — no /ip/pool/add, no /ip/pool/set.
+        poolAllowed = true;
+      } else {
+        const deps = this.collectPoolDependencies(discovery, poolName);
+        this.pushResolutionIssue(input, {
+          kind: 'CONFLICT',
+          collection: 'pools',
+          resourceType: 'IP Pool',
+          identifier: poolName,
+          message: `النطاق (${poolName}) موجود مسبقاً بنطاق مختلف (${existingRanges || 'غير محدد'}) والمطلوب (${poolRange})${deps.length ? ` — الارتباطات: [${deps.join('، ')}]` : ''}. لن يتم حذفه أو تعديل نطاقه تلقائياً.`,
+        });
+      }
+    } else {
+      // Proven absent — still must not overlap any other existing pool.
+      const target = parseRouterOsRangeList(poolRange);
+      if (target.invalid.length > 0) {
+        this.pushResolutionIssue(input, {
+          kind: 'CONFLICT',
+          collection: 'pools',
+          resourceType: 'IP Pool',
+          identifier: poolName,
+          message: `نطاق الـPool المطلوب (${poolRange}) غير صالح كنطاق IPv4 — تم إيقاف إنشاء النطاق (${poolName}).`,
+        });
+      } else {
+        const overlap = findOverlappingPool(discovery.pools, target.intervals, poolName);
+        if (overlap) {
+          this.pushResolutionIssue(input, {
+            kind: 'CONFLICT',
+            collection: 'pools',
+            resourceType: 'IP Pool',
+            identifier: poolName,
+            message: `لا يمكن إنشاء النطاق (${poolName}: ${poolRange})${overlap.unparseable ? ' (تعذّر تحليل نطاق قائم)' : ''} لأنه يتداخل مع الـPool القائم (${overlap.name}: ${overlap.token}).`,
+          });
+        } else {
+          cmds.push(
+            this.makeCmd(
+              order++,
+              'DHCP',
+              `إنشاء نطاق عناوين IP Pool (${poolName}: ${poolRange})`,
+              ['/ip/pool/add', `=name=${poolName}`, `=ranges=${poolRange}`, '=comment=SudaFi Hotspot Pool'],
+              { createdResourceType: 'ip-pool' },
+            ),
+          );
+          poolAllowed = true;
+        }
+      }
+    }
+
+    if (isClean && dhcpServersRead === 'OK') {
       // Scoped cleanup: remove previous conflicting DHCP servers on target bridge/ports
       for (const ds of discovery.dhcpServers) {
         if (
@@ -416,19 +632,27 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
       }
     }
 
-    if (isClean || !discovery.pools.some((p) => p.name === poolName)) {
-      cmds.push(
-        this.makeCmd(
-          order++,
-          'DHCP',
-          `إنشاء نطاق عناوين IP Pool (${poolName}: ${poolRange})`,
-          ['/ip/pool/add', `=name=${poolName}`, `=ranges=${poolRange}`, '=comment=SudaFi Hotspot Pool'],
-          { createdResourceType: 'ip-pool' },
-        ),
-      );
-    }
-
-    if (isClean || !discovery.dhcpServers.some((s) => s.name === dhcpServerName)) {
+    // ---- DHCP Server: reuse on exact functional match, conflict otherwise. ----
+    const existingDhcpServer = discovery.dhcpServers.find((s) => s.name === dhcpServerName);
+    if (existingDhcpServer) {
+      const mismatches: string[] = [];
+      if (existingDhcpServer.interface && existingDhcpServer.interface !== bridgeName) {
+        mismatches.push(`الواجهة (${existingDhcpServer.interface} ≠ ${bridgeName})`);
+      }
+      if (existingDhcpServer.addressPool && existingDhcpServer.addressPool !== poolName) {
+        mismatches.push(`مصدر العناوين (${existingDhcpServer.addressPool} ≠ ${poolName})`);
+      }
+      if (mismatches.length > 0) {
+        this.pushResolutionIssue(input, {
+          kind: 'CONFLICT',
+          collection: 'dhcpServers',
+          resourceType: 'DHCP Server',
+          identifier: dhcpServerName,
+          message: `خادم DHCP (${dhcpServerName}) موجود بإعدادات مختلفة: ${mismatches.join('، ')} — لن يتم تعديله أو حذفه تلقائياً.`,
+        });
+      }
+      // else: functional match → REUSE (no command).
+    } else if (dhcpServersRead === 'OK' && poolAllowed) {
       cmds.push(
         this.makeCmd(
           order++,
@@ -447,8 +671,23 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
         ),
       );
     }
+    // poolAllowed === false (pool blocked) → dependent add withheld; the pool
+    // issue already blocks the plan.
 
-    if (isClean || !discovery.dhcpNetworks.some((n) => n.address === networkCidr)) {
+    // ---- DHCP Network: reuse on address match, conflict on gateway change. ----
+    const existingDhcpNetwork = discovery.dhcpNetworks.find((n) => n.address === networkCidr);
+    if (existingDhcpNetwork) {
+      if (existingDhcpNetwork.gateway && existingDhcpNetwork.gateway !== cleanGatewayIp) {
+        this.pushResolutionIssue(input, {
+          kind: 'CONFLICT',
+          collection: 'dhcpNetworks',
+          resourceType: 'DHCP Network',
+          identifier: networkCidr,
+          message: `شبكة DHCP (${networkCidr}) موجودة ببوابة مختلفة (${existingDhcpNetwork.gateway} ≠ ${cleanGatewayIp}) — لن يتم تعديلها تلقائياً.`,
+        });
+      }
+      // else: functional match → REUSE (dns/domain/comment differences are left untouched).
+    } else if (dhcpNetworksRead === 'OK') {
       cmds.push(
         this.makeCmd(
           order++,
@@ -497,13 +736,22 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     const bridgeName = (config.lan.bridgeName || 'bridge-hotspot').trim();
     const wanIface = (config.wan.renameInterfaceTo || config.wan.interface).trim();
     const sec = config.securityPolicies || {};
-    const isClean = (config.template || 'CLEAN_SETUP') === 'CLEAN_SETUP';
+    const mangleRead = this.collectionRead(discovery, 'mangleRules');
+    const filterRead = this.collectionRead(discovery, 'filterRules');
 
     if (sec.antiTethering !== false) {
-      const exists =
-        !isClean &&
-        discovery.mangleRules.some((r) => r.comment === 'SudaFi_Anti_Tethering_TTL');
-      if (!exists) {
+      // Existence check is independent of the template: a rule that already
+      // exists is reused (never duplicated), and an unreadable collection can
+      // never prove absence.
+      if (mangleRead !== 'OK') {
+        this.pushResolutionIssue(input, {
+          kind: 'DISCOVERY_UNKNOWN',
+          collection: 'mangleRules',
+          resourceType: 'Mangle Rule',
+          identifier: 'SudaFi_Anti_Tethering_TTL',
+          message: `تعذر قراءة قواعد Mangle من الراوتر (الحالة: ${mangleRead}) — لا يمكن إثبات غياب قاعدة منع تثبيت TTL، ولم تُخطط أي إضافة لها.`,
+        });
+      } else if (!discovery.mangleRules.some((r) => r.comment === 'SudaFi_Anti_Tethering_TTL')) {
         cmds.push(
           this.makeCmd(
             order++,
@@ -525,10 +773,15 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     }
 
     if (sec.protectManagementAccess !== false) {
-      const exists =
-        !isClean &&
-        discovery.filterRules.some((r) => r.comment === 'SudaFi_Drop_Subscriber_Admin_Ports');
-      if (!exists) {
+      if (filterRead !== 'OK') {
+        this.pushResolutionIssue(input, {
+          kind: 'DISCOVERY_UNKNOWN',
+          collection: 'filterRules',
+          resourceType: 'Filter Rule',
+          identifier: 'SudaFi_Drop_Subscriber_Admin_Ports',
+          message: `تعذر قراءة قواعد Firewall Filter من الراوتر (الحالة: ${filterRead}) — لا يمكن إثبات غياب قاعدة حجب منافذ الإدارة للمشتركين، ولم تُخطط أي إضافة لها.`,
+        });
+      } else if (!discovery.filterRules.some((r) => r.comment === 'SudaFi_Drop_Subscriber_Admin_Ports')) {
         cmds.push(
           this.makeCmd(
             order++,
@@ -550,47 +803,57 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     }
 
     if (sec.protectWanAccess) {
-      const acceptExists =
-        !isClean &&
-        discovery.filterRules.some((r) => r.comment === 'SudaFi_Accept_Established_Related');
-      if (!acceptExists) {
-        cmds.push(
-          this.makeCmd(
-            order++,
-            'FIREWALL',
-            'السماح للاتصالات القائمة (established,related) لحماية جلسة الإدارة عن بُعد',
-            [
-              '/ip/firewall/filter/add',
-              '=chain=input',
-              '=connection-state=established,related',
-              '=action=accept',
-              '=comment=SudaFi_Accept_Established_Related',
-            ],
-            { createdResourceType: 'firewall-filter' },
-          ),
+      if (filterRead !== 'OK') {
+        this.pushResolutionIssue(input, {
+          kind: 'DISCOVERY_UNKNOWN',
+          collection: 'filterRules',
+          resourceType: 'Filter Rule',
+          identifier: 'SudaFi_Accept_Established_Related / SudaFi_Drop_WAN_Admin_Ports',
+          message: `تعذر قراءة قواعد Firewall Filter من الراوتر (الحالة: ${filterRead}) — لا يمكن إثبات غياب قواعد حماية WAN/الجلسة الإدارية، ولم تُخطط أي إضافة لها.`,
+        });
+      } else {
+        const acceptExists = discovery.filterRules.some(
+          (r) => r.comment === 'SudaFi_Accept_Established_Related',
         );
-      }
-      const wanDropExists =
-        !isClean &&
-        discovery.filterRules.some((r) => r.comment === 'SudaFi_Drop_WAN_Admin_Ports');
-      if (!wanDropExists) {
-        cmds.push(
-          this.makeCmd(
-            order++,
-            'FIREWALL',
-            `حجب منافذ الإدارة غير المصرح بها من جهة WAN (${wanIface})`,
-            [
-              '/ip/firewall/filter/add',
-              '=chain=input',
-              `=in-interface=${wanIface}`,
-              '=protocol=tcp',
-              '=dst-port=22,23,8291,8728,8729',
-              '=action=drop',
-              '=comment=SudaFi_Drop_WAN_Admin_Ports',
-            ],
-            { createdResourceType: 'firewall-filter' },
-          ),
+        if (!acceptExists) {
+          cmds.push(
+            this.makeCmd(
+              order++,
+              'FIREWALL',
+              'السماح للاتصالات القائمة (established,related) لحماية جلسة الإدارة عن بُعد',
+              [
+                '/ip/firewall/filter/add',
+                '=chain=input',
+                '=connection-state=established,related',
+                '=action=accept',
+                '=comment=SudaFi_Accept_Established_Related',
+              ],
+              { createdResourceType: 'firewall-filter' },
+            ),
+          );
+        }
+        const wanDropExists = discovery.filterRules.some(
+          (r) => r.comment === 'SudaFi_Drop_WAN_Admin_Ports',
         );
+        if (!wanDropExists) {
+          cmds.push(
+            this.makeCmd(
+              order++,
+              'FIREWALL',
+              `حجب منافذ الإدارة غير المصرح بها من جهة WAN (${wanIface})`,
+              [
+                '/ip/firewall/filter/add',
+                '=chain=input',
+                `=in-interface=${wanIface}`,
+                '=protocol=tcp',
+                '=dst-port=22,23,8291,8728,8729',
+                '=action=drop',
+                '=comment=SudaFi_Drop_WAN_Admin_Ports',
+              ],
+              { createdResourceType: 'firewall-filter' },
+            ),
+          );
+        }
       }
     }
 
@@ -604,13 +867,20 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     const bridgeName = (config.lan.bridgeName || 'bridge-hotspot').trim();
     const wanIface = (config.wan.renameInterfaceTo || config.wan.interface).trim();
     const outIface = config.wan.mode === 'PPPOE' ? 'pppoe-out1' : wanIface;
-    const isClean = (config.template || 'CLEAN_SETUP') === 'CLEAN_SETUP';
+    const natRead = this.collectionRead(discovery, 'natRules');
 
     if (config.wan.enableNat !== false) {
-      const natExists =
-        !isClean &&
-        discovery.natRules.some((r) => r.action === 'masquerade' && r.outInterface === outIface);
-      if (!natExists) {
+      if (natRead !== 'OK') {
+        this.pushResolutionIssue(input, {
+          kind: 'DISCOVERY_UNKNOWN',
+          collection: 'natRules',
+          resourceType: 'NAT Rule',
+          identifier: `masquerade@${outIface}`,
+          message: `تعذر قراءة قواعد NAT من الراوتر (الحالة: ${natRead}) — لا يمكن إثبات غياب قاعدة Masquerade على (${outIface})، ولم تُخطط أي إضافة لها.`,
+        });
+      } else if (
+        !discovery.natRules.some((r) => r.action === 'masquerade' && r.outInterface === outIface)
+      ) {
         cmds.push(
           this.makeCmd(
             order++,
@@ -630,43 +900,53 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     }
 
     if (config.securityPolicies?.forceRouterDns !== false) {
-      if (isClean || !discovery.natRules.some((r) => r.comment === 'SudaFi_Force_DNS_UDP')) {
-        cmds.push(
-          this.makeCmd(
-            order++,
-            'NAT',
-            'إعادة توجيه طلبات DNS (UDP 53) إلى كاش الراوتر',
-            [
-              '/ip/firewall/nat/add',
-              '=chain=dstnat',
-              `=in-interface=${bridgeName}`,
-              '=protocol=udp',
-              '=dst-port=53',
-              '=action=redirect',
-              '=comment=SudaFi_Force_DNS_UDP',
-            ],
-            { createdResourceType: 'firewall-nat' },
-          ),
-        );
-      }
-      if (isClean || !discovery.natRules.some((r) => r.comment === 'SudaFi_Force_DNS_TCP')) {
-        cmds.push(
-          this.makeCmd(
-            order++,
-            'NAT',
-            'إعادة توجيه طلبات DNS (TCP 53) لمنع تجاوز صفحة الدخول',
-            [
-              '/ip/firewall/nat/add',
-              '=chain=dstnat',
-              `=in-interface=${bridgeName}`,
-              '=protocol=tcp',
-              '=dst-port=53',
-              '=action=redirect',
-              '=comment=SudaFi_Force_DNS_TCP',
-            ],
-            { createdResourceType: 'firewall-nat' },
-          ),
-        );
+      if (natRead !== 'OK') {
+        this.pushResolutionIssue(input, {
+          kind: 'DISCOVERY_UNKNOWN',
+          collection: 'natRules',
+          resourceType: 'NAT Rule',
+          identifier: 'SudaFi_Force_DNS_UDP/TCP',
+          message: `تعذر قراءة قواعد NAT من الراوتر (الحالة: ${natRead}) — لا يمكن إثبات غياب قواعد إعادة توجيه DNS (Force DNS)، ولم تُخطط أي إضافة لها.`,
+        });
+      } else {
+        if (!discovery.natRules.some((r) => r.comment === 'SudaFi_Force_DNS_UDP')) {
+          cmds.push(
+            this.makeCmd(
+              order++,
+              'NAT',
+              'إعادة توجيه طلبات DNS (UDP 53) إلى كاش الراوتر',
+              [
+                '/ip/firewall/nat/add',
+                '=chain=dstnat',
+                `=in-interface=${bridgeName}`,
+                '=protocol=udp',
+                '=dst-port=53',
+                '=action=redirect',
+                '=comment=SudaFi_Force_DNS_UDP',
+              ],
+              { createdResourceType: 'firewall-nat' },
+            ),
+          );
+        }
+        if (!discovery.natRules.some((r) => r.comment === 'SudaFi_Force_DNS_TCP')) {
+          cmds.push(
+            this.makeCmd(
+              order++,
+              'NAT',
+              'إعادة توجيه طلبات DNS (TCP 53) لمنع تجاوز صفحة الدخول',
+              [
+                '/ip/firewall/nat/add',
+                '=chain=dstnat',
+                `=in-interface=${bridgeName}`,
+                '=protocol=tcp',
+                '=dst-port=53',
+                '=action=redirect',
+                '=comment=SudaFi_Force_DNS_TCP',
+              ],
+              { createdResourceType: 'firewall-nat' },
+            ),
+          );
+        }
       }
     }
 
@@ -689,24 +969,85 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     const loginBy = config.hotspot?.loginBy?.trim() || 'mac,cookie,http-chap,http-pap,mac-cookie';
     const cookieLifetime = config.hotspot?.cookieLifetime?.trim() || CANONICAL_DEFAULTS.COOKIE_TIMEOUT;
     const isClean = (config.template || 'CLEAN_SETUP') === 'CLEAN_SETUP';
+    const hsProfilesRead = this.collectionRead(discovery, 'hotspotServerProfiles');
+    const hsServersRead = this.collectionRead(discovery, 'hotspotServers');
 
-    if (isClean) {
-      // Scoped cleanup of prior conflicting hotspot servers to prevent duplicate running instances
-      for (const hs of discovery.hotspotServers) {
-        if (hs.name !== hsServerName && hs.id && isValidRouterOsId(hs.id)) {
-          cmds.push(
-            this.makeCmd(
-              order++,
-              'HOTSPOT',
-              `إزالة خادم الهوتسبوت السابق (${hs.name}) لتفادي تكرار وتشابك البرمجة`,
-              ['/ip/hotspot/remove', `=.id=${hs.id}`],
-              { safeToRetry: false },
-            ),
-          );
+    // ---- CLEAN_SETUP removal safety: two hard gates ----
+    // 1. SCOPE: only a foreign server on the INTENDED interface (bridgeName)
+    //    conflicts with this plan; a foreign server on ANOTHER interface
+    //    belongs to a different site/segment and is never touched here.
+    // 2. SESSIONS: a removal may run only after a proven 'OK' read recorded
+    //    ZERO active Hotspot sessions — an unread/failed read or any active
+    //    session withholds the removal (never delete config that may be in
+    //    use right now; the survivor then surfaces as an explicit conflict).
+    const activeSessionsState = this.activeSessionsState(discovery);
+    const activeSessionsClear = this.areActiveSessionsProvenClear(discovery);
+    const mayRemoveForeign = isClean && activeSessionsClear;
+    const isRemovableForeignServer = (
+      hs: (typeof discovery.hotspotServers)[number],
+    ): boolean =>
+      hs.name !== hsServerName &&
+      hs.interface === bridgeName &&
+      Boolean(hs.id) &&
+      isValidRouterOsId(hs.id as string);
+
+    if (isClean && hsServersRead === 'OK') {
+      // Scoped cleanup of prior conflicting hotspot servers to prevent duplicate
+      // running instances — restricted to the intended interface AND to a
+      // router proven idle (see gates above).
+      if (activeSessionsClear) {
+        for (const hs of discovery.hotspotServers) {
+          if (isRemovableForeignServer(hs)) {
+            cmds.push(
+              this.makeCmd(
+                order++,
+                'HOTSPOT',
+                `إزالة خادم الهوتسبوت السابق (${hs.name}) لتفادي تكرار وتشابك البرمجة`,
+                ['/ip/hotspot/remove', `=.id=${hs.id}`],
+                { safeToRetry: false },
+              ),
+            );
+          }
+        }
+      } else {
+        // A foreign server whose removal was WITHHELD must be surfaced — but
+        // only when the sessions read itself is UNKNOWN (§3 vocabulary). When
+        // the read SUCCEEDED and recorded active sessions, the explicit
+        // survivor conflict below already carries the block (with the count).
+        const sessionsProvenKnown =
+          activeSessionsState === 'OK' &&
+          typeof discovery.activeHotspotSessionsCount === 'number';
+        const withheld = discovery.hotspotServers.find(isRemovableForeignServer);
+        if (withheld && !sessionsProvenKnown) {
+          this.pushResolutionIssue(input, {
+            kind: 'DISCOVERY_UNKNOWN',
+            collection: 'activeHotspotSessions',
+            resourceType: 'Active Hotspot Sessions',
+            identifier: withheld.name || hsServerName,
+            message: `تعذر قراءة الجلسات النشطة للهوتسبوت من الراوتر (الحالة: ${activeSessionsState}) — لا يمكن إثبات خلو الخادم الأجنبي (${withheld.name || 'بدون اسم'}) من المستخدمين، وأُلغي حذفه لحماية الإعداد القائم.`,
+          });
         }
       }
+    }
+    if (isClean && hsServersRead === 'OK' && hsProfilesRead === 'OK' && activeSessionsClear) {
+      // A server-profile referenced by any server this plan KEEPS (ours, a
+      // foreign server on another interface, or a withheld survivor) is in
+      // use and must never be removed — the router must be proven idle, AND
+      // the server list itself must have been read ('OK'): an unknown server
+      // discovery can never prove that a profile is unreferenced (§4
+      // fail-closed — withheld profile deletion is already surfaced as the
+      // hotspotServers DISCOVERY_UNKNOWN issue below).
+      const keptServers = discovery.hotspotServers.filter(
+        (hs) => !isRemovableForeignServer(hs),
+      );
       for (const prof of discovery.hotspotServerProfiles) {
-        if (prof.name !== 'default' && prof.name !== serverProfileName && prof.id && isValidRouterOsId(prof.id)) {
+        if (
+          prof.name !== 'default' &&
+          prof.name !== serverProfileName &&
+          !keptServers.some((s) => s.profile === prof.name) &&
+          prof.id &&
+          isValidRouterOsId(prof.id)
+        ) {
           cmds.push(
             this.makeCmd(
               order++,
@@ -720,51 +1061,165 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
       }
     }
 
-    const srvProfileExists =
-      !isClean && discovery.hotspotServerProfiles.some((p) => p.name === serverProfileName);
-    if (!srvProfileExists) {
-      cmds.push(
-        this.makeCmd(
-          order++,
-          'HOTSPOT',
-          `إنشاء ملف تعريف خادم الهوتسبوت (${serverProfileName}) مع تفعيل Cookie (${cookieLifetime})`,
-          [
-            '/ip/hotspot/profile/add',
-            `=name=${serverProfileName}`,
-            `=hotspot-address=${cleanGatewayIp}`,
-            `=dns-name=${dnsName}`,
-            `=html-directory=${htmlDir}`,
-            `=login-by=${loginBy}`,
-            `=http-cookie-lifetime=${cookieLifetime}`,
-            '=use-radius=no',
-          ],
-          { createdResourceType: 'hotspot-profile' },
-        ),
+    // ---- Server profile: existence check independent of the template. ----
+    if (hsProfilesRead !== 'OK') {
+      this.pushResolutionIssue(input, {
+        kind: 'DISCOVERY_UNKNOWN',
+        collection: 'hotspotServerProfiles',
+        resourceType: 'Hotspot Server Profile',
+        identifier: serverProfileName,
+        message: `تعذر قراءة ملفات تعريف الهوتسبوت من الراوتر (الحالة: ${hsProfilesRead}) — لا يمكن إثبات غياب الملف (${serverProfileName})، ولم تُخطط أي إضافة له.`,
+      });
+    } else {
+      const existingProfile = discovery.hotspotServerProfiles.find(
+        (p) => p.name === serverProfileName,
       );
+      if (!existingProfile) {
+        cmds.push(
+          this.makeCmd(
+            order++,
+            'HOTSPOT',
+            `إنشاء ملف تعريف خادم الهوتسبوت (${serverProfileName}) مع تفعيل Cookie (${cookieLifetime})`,
+            [
+              '/ip/hotspot/profile/add',
+              `=name=${serverProfileName}`,
+              `=hotspot-address=${cleanGatewayIp}`,
+              `=dns-name=${dnsName}`,
+              `=html-directory=${htmlDir}`,
+              `=login-by=${loginBy}`,
+              `=http-cookie-lifetime=${cookieLifetime}`,
+              '=use-radius=no',
+            ],
+            { createdResourceType: 'hotspot-profile' },
+          ),
+        );
+      } else {
+        // §7/§10 — attribute-aware reuse, mirroring the advanced path's
+        // reconcile of the same profile (hotspot-address / dns-name /
+        // html-directory): the old existence-only check silently reused a
+        // profile carrying a DIFFERENT hotspot address or login domain. The
+        // smart path never plans `/ip/hotspot/profile/set`, so a mismatch
+        // cannot be silently fixed — it must surface as an explicit conflict.
+        // Unrelated profile settings (login-by, cookie, radius, ...) are
+        // preserved untouched — never rewritten.
+        const profMismatches: string[] = [];
+        if (String(existingProfile.hotspotAddress || '').trim() !== cleanGatewayIp) {
+          profMismatches.push(`العنوان (${existingProfile.hotspotAddress || 'غير محدد'} ≠ ${cleanGatewayIp})`);
+        }
+        if (String(existingProfile.dnsName || '').trim() !== dnsName) {
+          profMismatches.push(`الدومين (${existingProfile.dnsName || 'غير محدد'} ≠ ${dnsName})`);
+        }
+        if (
+          existingProfile.htmlDirectory &&
+          String(existingProfile.htmlDirectory).trim() !== htmlDir
+        ) {
+          profMismatches.push(`مجلد القوالب (${existingProfile.htmlDirectory} ≠ ${htmlDir})`);
+        }
+        if (profMismatches.length > 0) {
+          this.pushResolutionIssue(input, {
+            kind: 'CONFLICT',
+            collection: 'hotspotServerProfiles',
+            resourceType: 'Hotspot Server Profile',
+            identifier: serverProfileName,
+            message: `ملف تعريف خادم الهوتسبوت (${serverProfileName}) موجود بإعدادات مختلفة: ${profMismatches.join('، ')} — لن يتم تعديله أو حذفه تلقائياً.`,
+          });
+        }
+        // else: functional match → REUSE (no command).
+      }
     }
 
-    const hsServerExists =
-      !isClean &&
-      discovery.hotspotServers.some(
-        (s) => s.name === hsServerName || s.interface === bridgeName,
+    // ---- Hotspot server: existence check independent of the template. ----
+    // Identity is the NAME + interface/profile attributes (mirrors the
+    // advanced path's gate): the old `name === ours || interface === bridge`
+    // OR-match silently REUSED a foreign server sitting on the intended
+    // interface — the requested server was never created and no conflict was
+    // reported (§7 forbids both silent no-ops and silent repurposing). Now:
+    //   * a foreign server surviving this plan on our interface → explicit
+    //     CONFLICT (CLEAN_SETUP removed foreign servers with a valid id ONLY
+    //     when scoped to this interface and the router was proven idle —
+    //     otherwise the survivor conflicts; nothing is rebound or deleted)
+    //   * a server carrying our name → reuse when interface/profile match,
+    //     explicit CONFLICT on mismatch (the smart path never plans `set`,
+    //     so a mismatch cannot be silently fixed — it must be surfaced)
+    //   * proven absence → add
+    if (hsServersRead !== 'OK') {
+      this.pushResolutionIssue(input, {
+        kind: 'DISCOVERY_UNKNOWN',
+        collection: 'hotspotServers',
+        resourceType: 'Hotspot Server',
+        identifier: hsServerName,
+        message: `تعذر قراءة خوادم الهوتسبوت من الراوتر (الحالة: ${hsServersRead}) — لا يمكن إثبات غياب الخادم (${hsServerName}) على (${bridgeName})، ولم تُخطط أي إضافة له.`,
+      });
+    } else {
+      const foreignSurvivorOnIface = discovery.hotspotServers.find(
+        (s) =>
+          s.name !== hsServerName &&
+          s.interface === bridgeName &&
+          !(mayRemoveForeign && s.id && isValidRouterOsId(s.id)),
       );
-    if (!hsServerExists) {
-      cmds.push(
-        this.makeCmd(
-          order++,
-          'HOTSPOT',
-          `تشغيل خادم الهوتسبوت (${hsServerName}) على (${bridgeName})`,
-          [
-            '/ip/hotspot/add',
-            `=name=${hsServerName}`,
-            `=interface=${bridgeName}`,
-            `=address-pool=${poolName}`,
-            `=profile=${serverProfileName}`,
-            '=disabled=no',
-          ],
-          { createdResourceType: 'hotspot-server' },
-        ),
-      );
+      const sameNameServer = discovery.hotspotServers.find((s) => s.name === hsServerName);
+      if (foreignSurvivorOnIface) {
+        // When the survivor was a removable candidate whose deletion was
+        // withheld by the sessions gate, say so explicitly — the operator
+        // must see WHY the documented CLEAN_SETUP cleanup did not run.
+        const wasRemovable =
+          isClean &&
+          Boolean(foreignSurvivorOnIface.id) &&
+          isValidRouterOsId(foreignSurvivorOnIface.id as string);
+        let sessionsNote = '';
+        if (wasRemovable && !activeSessionsClear) {
+          const sessionsCount = discovery.activeHotspotSessionsCount;
+          const sessionsProvenKnown =
+            activeSessionsState === 'OK' && typeof sessionsCount === 'number';
+          sessionsNote = sessionsProvenKnown
+            ? ` — ولم يُحذف لوجود جلسات نشطة وقت الاكتشاف (${sessionsCount})`
+            : activeSessionsState !== 'OK'
+              ? ` — ولم يُحذف لتعذر إثبات خلو الجلسات النشطة (الحالة: ${activeSessionsState})`
+              : ' — ولم يُحذف لتعذر إثبات خلو الجلسات النشطة (العدّاد غير متاح رغم نجاح القراءة)';
+        }
+        this.pushResolutionIssue(input, {
+          kind: 'CONFLICT',
+          collection: 'hotspotServers',
+          resourceType: 'Hotspot Server',
+          identifier: hsServerName,
+          message: `خادم هوتسبوت آخر (${foreignSurvivorOnIface.name || 'بدون اسم'}) يشغل الواجهة (${bridgeName}) ولن يُعاد ربطه أو حذفه أو استبداله تلقائياً${sessionsNote} — عالج الخادم الموجود يدوياً ثم أعد التزويد.`,
+        });
+      } else if (sameNameServer) {
+        const mismatches: string[] = [];
+        if (sameNameServer.interface && sameNameServer.interface !== bridgeName) {
+          mismatches.push(`الواجهة (${sameNameServer.interface} ≠ ${bridgeName})`);
+        }
+        if (sameNameServer.profile && sameNameServer.profile !== serverProfileName) {
+          mismatches.push(`الملف التعريفي (${sameNameServer.profile} ≠ ${serverProfileName})`);
+        }
+        if (mismatches.length > 0) {
+          this.pushResolutionIssue(input, {
+            kind: 'CONFLICT',
+            collection: 'hotspotServers',
+            resourceType: 'Hotspot Server',
+            identifier: hsServerName,
+            message: `خادم الهوتسبوت (${hsServerName}) موجود بإعدادات مختلفة: ${mismatches.join('، ')} — لن يتم تعديله أو حذفه تلقائياً.`,
+          });
+        }
+        // else: functional match → REUSE (no command).
+      } else {
+        cmds.push(
+          this.makeCmd(
+            order++,
+            'HOTSPOT',
+            `تشغيل خادم الهوتسبوت (${hsServerName}) على (${bridgeName})`,
+            [
+              '/ip/hotspot/add',
+              `=name=${hsServerName}`,
+              `=interface=${bridgeName}`,
+              `=address-pool=${poolName}`,
+              `=profile=${serverProfileName}`,
+              '=disabled=no',
+            ],
+            { createdResourceType: 'hotspot-server' },
+          ),
+        );
+      }
     }
 
     cmds.push(

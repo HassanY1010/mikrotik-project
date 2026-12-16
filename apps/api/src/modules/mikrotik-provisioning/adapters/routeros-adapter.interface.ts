@@ -1,6 +1,7 @@
 import type {
   FullRouterDiscoveryReport,
   PlannedCommandSpec,
+  ResourceResolutionIssue,
   RouterCapabilities,
   RouterOsMajorFamily,
 } from '../interfaces/auto-provisioning.interface';
@@ -11,6 +12,13 @@ export interface AdapterStageCommandInput {
   discovery: FullRouterDiscoveryReport;
   capabilities: RouterCapabilities;
   startOrder: number;
+  /**
+   * Fail-closed collector: adapters push resource resolution issues here
+   * (unknown discovery reads or explicit conflicts) instead of silently
+   * planning blind creation commands. The planner turns these into blocked
+   * reasons so an unresolved resource can never be executed.
+   */
+  resolutionIssues?: ResourceResolutionIssue[];
 }
 
 export interface IRouterOsAdapter {

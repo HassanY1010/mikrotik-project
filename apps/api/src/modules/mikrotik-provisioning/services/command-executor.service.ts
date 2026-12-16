@@ -12,6 +12,8 @@ import { PrismaService } from '../../../core/database/prisma.service';
 import { MikrotikClientFactory } from '../../../core/mikrotik/mikrotik-client.factory';
 import type { IMikrotikClient } from '../../../core/mikrotik/interfaces/mikrotik-client.interface';
 import { isValidRouterOsId } from '../../../core/security/snapshot-integrity.util';
+import { classifyRouterOsDuplicateError } from '../../../core/mikrotik/routeros-error.util';
+import { routerOsRangesEqual } from '../../../core/mikrotik/ip-range.util';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { DevicesService } from '../../devices/devices.service';
 import {
@@ -457,11 +459,16 @@ export class CommandExecutorService implements OnModuleInit {
           continue;
         }
 
-        // Dependency verification
-        const unmetDep = stage.dependsOn.find((dep) => {
-          const depStage = plan.stages.find((s) => s.stage === dep);
-          return depStage?.status === 'PLANNED' && failedOrSkippedStages.has(dep);
-        });
+        // Dependency verification.
+        // `failedOrSkippedStages` holds exactly the stages that could NOT run
+        // (SKIPPED_UNSUPPORTED, cascaded skips, hard failures). The previous
+        // `depStage.status === 'PLANNED'` guard excluded SKIPPED_UNSUPPORTED
+        // stages — the only state ever recorded here before a return — which
+        // made this cascade dead code and let a dependent stage execute
+        // against a prerequisite that was never created. Membership in the set
+        // alone is the authoritative "dependency not satisfied" signal;
+        // SKIPPED_EXISTING dependencies are deliberately absent (already there).
+        const unmetDep = stage.dependsOn.find((dep) => failedOrSkippedStages.has(dep));
         if (unmetDep) {
           if (stepId) {
             await this.prisma.provisioningStep.update({
@@ -557,25 +564,17 @@ export class CommandExecutorService implements OnModuleInit {
             const dur = Date.now() - cmdStart;
             const errMsg = cmdErr instanceof Error ? cmdErr.message : String(cmdErr);
 
-            // Idempotent safe acceptance if resource already exists on router
-            if (/already exists|already have|failure: already/i.test(errMsg) && cmd.idempotent) {
-              skippedCount++;
-              if (cmdLogId) {
-                await this.loggerService.markCommandFinished(
-                  cmdLogId,
-                  'SKIPPED',
-                  dur,
-                  'ALREADY_EXISTS',
-                  errMsg,
-                );
-              }
-              continue;
-            }
-
-            // RouterOS `failure: duplicate address` is NEVER accepted as success on its own:
-            // it must be confirmed by re-reading the target table on the router.
-            if (/duplicate address/i.test(errMsg) && cmd.idempotent) {
-              const verdict = await this.verifyDuplicateAddressResolved(client, cmd);
+            // Unified duplicate-resource handling: classify the raw RouterOS
+            // wording with the shared taxonomy (`failure: pool with such name
+            // exists`, `already have ... with this name`, `already exists`,
+            // `failure: duplicate address`, ...) — the old inline regex missed
+            // the production `with such name exists` wording entirely — and
+            // accept the error as success ONLY after a fresh router read
+            // proves the desired object already holds. A duplicate error by
+            // itself is never evidence: it may name a different/stale object.
+            const duplicate = classifyRouterOsDuplicateError(errMsg);
+            if (duplicate.isDuplicate && cmd.idempotent) {
+              const verdict = await this.verifyDuplicateResourceExists(client, cmd);
               if (verdict === 'VERIFIED') {
                 skippedCount++;
                 if (cmdLogId) {
@@ -584,7 +583,7 @@ export class CommandExecutorService implements OnModuleInit {
                     'SKIPPED',
                     dur,
                     'ALREADY_EXISTS_VERIFIED',
-                    `${errMsg} — تم التحقق الفعلي من وجود العنصر على الراوتر.`,
+                    `${errMsg} — تم التحقق الفعلي من وجود العنصر المطابق على الراوتر بقراءة طازجة (variant=${duplicate.variant}).`,
                   );
                 }
                 continue;
@@ -592,8 +591,8 @@ export class CommandExecutorService implements OnModuleInit {
               failedCount++;
               stageError =
                 verdict === 'NOT_FOUND'
-                  ? `فشل تنفيذ [${cmd.commandMasked}]: تلقيت الخطأ "duplicate address" لكن التحقق الفعلي من الراوتر لم يجد العنصر المطلوب — لم يُعتبر نجاحاً. الخطأ الأصلي: ${errMsg}`
-                  : `فشل تنفيذ [${cmd.commandMasked}]: تلقيت الخطأ "duplicate address" وتعذر التحقق من حالة الراوتر (فشلت القراءة) — لم يُعتبر نجاحاً. الخطأ الأصلي: ${errMsg}`;
+                  ? `فشل تنفيذ [${cmd.commandMasked}]: تلقيت خطأ تكرار (${duplicate.variant}) لكن القراءة الطازجة من الراوتر لم تجد العنصر المطلوب — لم يُعتبر نجاحاً. الخطأ الأصلي: ${errMsg}`
+                  : `فشل تنفيذ [${cmd.commandMasked}]: تلقيت خطأ تكرار (${duplicate.variant}) وتعذر التحقق من حالة الراوتر (فشلت القراءة أو لا يوجد معرّف فريد للأمر) — لم يُعتبر نجاحاً. الخطأ الأصلي: ${errMsg}`;
               if (cmdLogId) {
                 await this.loggerService.markCommandFinished(
                   cmdLogId,
@@ -1307,13 +1306,26 @@ export class CommandExecutorService implements OnModuleInit {
   }
 
   /**
-   * Re-reads the target table after a RouterOS `failure: duplicate address` error and
+   * Re-reads the target table after a RouterOS duplicate-resource error and
    * reports whether the exact target of the failed `/add` really exists on the router:
-   *  - 'VERIFIED'  -> row found: the duplicate is genuine, the desired state already holds
-   *  - 'NOT_FOUND' -> table readable but row absent: a real failure, must not be success
-   *  - 'UNKNOWN'   -> table unreadable (or command not address-verifiable): must not be success
+   *  - 'VERIFIED'  -> row found WITH matching identifying attributes: the duplicate
+   *                   is genuine, the desired state already holds
+   *  - 'NOT_FOUND' -> table readable but no matching row (or attributes differ):
+   *                   a real failure, must not be success
+   *  - 'UNKNOWN'   -> table unreadable (or command has no stable identity): must not be success
+   *
+   * Identity selection mirrors RouterOS duplicate wordings AND the resources
+   * that carry no `name` at all: name conflicts (`with such name exists` /
+   * `already have ... with this name`) are proven by `name`, address conflicts
+   * (`failure: duplicate address`) by `address`, and firewall/NAT/mangle/
+   * walled-garden rules — which are identified solely by their comment — by
+   * `comment`. A row that matches the identity but disagrees on any identifying
+   * attribute the print actually exposes (interface, address-pool, profile,
+   * ranges, ...) is NOT our desired resource: success requires fresh proof of
+   * existence AND attribute match (§8). `ranges` is compared semantically
+   * (equivalent notations describe the same address set).
    */
-  private async verifyDuplicateAddressResolved(
+  private async verifyDuplicateResourceExists(
     client: IMikrotikClient,
     cmd: PlannedCommandSpec,
   ): Promise<'VERIFIED' | 'NOT_FOUND' | 'UNKNOWN'> {
@@ -1328,11 +1340,54 @@ export class CommandExecutorService implements OnModuleInit {
       const idx = w.indexOf('=', 1);
       if (idx > 1) attrs.set(w.slice(1, idx), w.slice(idx + 1));
     }
+    const name = attrs.get('name');
     const address = attrs.get('address');
-    if (!address) return 'UNKNOWN';
+    const comment = attrs.get('comment');
+    // Identity priority: name > address > comment > (bridge + interface).
+    // No identity → verification is impossible → UNKNOWN (never success).
+    let matchRow: ((row: Record<string, unknown>) => boolean) | undefined;
+    const identityKeys: string[] = [];
+    if (name) {
+      matchRow = (row) => String(row.name ?? '').trim() === name;
+      identityKeys.push('name');
+    } else if (address) {
+      matchRow = (row) => String(row.address ?? '').trim() === address;
+      identityKeys.push('address');
+    } else if (comment) {
+      matchRow = (row) => String(row.comment ?? '').trim() === comment;
+      identityKeys.push('comment');
+    } else if (attrs.has('bridge') && attrs.has('interface')) {
+      matchRow = (row) =>
+        String(row.bridge ?? '').trim() === attrs.get('bridge') &&
+        String(row.interface ?? '').trim() === attrs.get('interface');
+      identityKeys.push('bridge', 'interface');
+    }
+    if (!matchRow) return 'UNKNOWN';
     try {
       const rows = this.normalizeRawPrintRows(await client.runRawCommand([`${basePath}/print`]));
-      return rows.some((row) => row.address === address) ? 'VERIFIED' : 'NOT_FOUND';
+      const found = rows.find((row) => matchRow!(row));
+      if (!found) return 'NOT_FOUND';
+      // Existence proven — now verify the identifying attributes the add
+      // requested. Attributes the print does not expose are skipped (they can
+      // neither prove nor disprove a match); any exposed attribute that
+      // disagrees means a DIFFERENT resource carries this identity.
+      // RouterOS `yes/no` booleans may arrive as real booleans from typed
+      // harnesses — normalize both sides so `disabled=no` matches `false`
+      // and never produces a false mismatch.
+      const norm = (v: unknown): string => {
+        const s = String(v ?? '').trim().toLowerCase();
+        return s === 'yes' ? 'true' : s === 'no' ? 'false' : s;
+      };
+      for (const [key, expected] of attrs) {
+        if (identityKeys.includes(key)) continue;
+        if (!(key in found)) continue;
+        const equal =
+          key === 'ranges'
+            ? routerOsRangesEqual(String(found[key] ?? '').trim(), String(expected).trim())
+            : norm(found[key]) === norm(expected);
+        if (!equal) return 'NOT_FOUND';
+      }
+      return 'VERIFIED';
     } catch {
       return 'UNKNOWN';
     }

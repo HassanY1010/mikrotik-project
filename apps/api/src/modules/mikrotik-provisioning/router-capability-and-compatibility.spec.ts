@@ -58,7 +58,12 @@ function makeDiscoveryReport(overrides: {
     ? [{ id: '*bp1', bridge: 'bridge-hotspot', interface: 'ether2', disabled: false }]
     : [];
   const hotspotServers: any[] = overrides.existingHotspot
-    ? [{ id: '*hs1', name: 'hs-sudafi', interface: 'bridge-hotspot', profile: 'hsprof1', disabled: false }]
+    ? // Profile mirrors the plan's effective desired profile (the Case 7 dto
+      // override omits serverProfileName, so the adapter falls back to the
+      // canonical 'Mikrotik'): the fixture describes a router already carrying
+      // the state this plan intends, so the server is REUSED (§7 identity =
+      // name + interface/profile), never re-added and never wiped.
+      [{ id: '*hs1', name: 'hs-sudafi', interface: 'bridge-hotspot', profile: 'Mikrotik', disabled: false }]
     : [];
   const filterRules = Array.from({ length: overrides.customFirewallCount || 0 }, (_, idx) => ({
     id: `*fr${idx}`,

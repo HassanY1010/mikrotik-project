@@ -95,6 +95,12 @@ class RouterDiscoverySnapshotModel {
   final List<Map<String, dynamic>> dhcpClients;
   final List<Map<String, dynamic>> dhcpNetworks;
   final List<Map<String, dynamic>> pools;
+  /// PPPoE clients read from `/interface/pppoe-client` at discovery time.
+  /// `null` = the read did not happen (legacy snapshots) and must stay
+  /// NOT_READ downstream — it is omitted from `toJson` so field presence can
+  /// never fake a proven empty collection. A real read always yields a list
+  /// (possibly `[]`), with its OK/FAILED state recorded in `collectionReads`.
+  final List<Map<String, dynamic>>? pppoeClients;
   final List<Map<String, dynamic>> natRules;
   final List<Map<String, dynamic>> filterRules;
   final List<Map<String, dynamic>> mangleRules;
@@ -105,9 +111,27 @@ class RouterDiscoverySnapshotModel {
   /// Raw rows of the ROS7 `/system/ntp/client/servers` table.
   /// `null` = read not possible / unknown state (must never be treated as empty).
   final List<Map<String, dynamic>>? ntpServers;
+  /// Proven count of ACTIVE Hotspot sessions read from `/ip/hotspot/active`
+  /// at discovery time. `null` = the read failed or never ran (unknown
+  /// state) and the field is OMITTED from `toJson`, so the backend can never
+  /// mistake "unread" for "nobody is connected" when deciding whether its
+  /// CLEAN_SETUP cleanup may remove a foreign Hotspot server.
+  final int? activeHotspotSessionsCount;
   final String? snapshotHash;
   final DateTime? discoveredAt;
   final bool isComplete;
+
+  /// Per-collection read state captured at discovery time, keyed by the
+  /// backend's snapshot collection keys (interfaces, pools, natRules, ...):
+  ///
+  ///  - 'OK'       -> the read succeeded (an empty list is proven absence).
+  ///  - 'FAILED'   -> the read was attempted and failed (state UNKNOWN).
+  ///  - 'NOT_READ' -> the read was never attempted.
+  ///
+  /// Only 'OK' may authorize proving that a unique resource is absent. `null`
+  /// means the snapshot carries no read metadata (legacy snapshots); the
+  /// backend then falls back to field presence.
+  final Map<String, String>? collectionReads;
 
   const RouterDiscoverySnapshotModel({
     required this.interfaces,
@@ -122,6 +146,7 @@ class RouterDiscoverySnapshotModel {
     this.dhcpClients = const [],
     this.dhcpNetworks = const [],
     this.pools = const [],
+    this.pppoeClients,
     this.natRules = const [],
     this.filterRules = const [],
     this.mangleRules = const [],
@@ -130,9 +155,11 @@ class RouterDiscoverySnapshotModel {
     this.hotspotUserProfiles = const [],
     this.dns,
     this.ntpServers,
+    this.activeHotspotSessionsCount,
     this.snapshotHash,
     this.discoveredAt,
     this.isComplete = true,
+    this.collectionReads,
   });
 
   factory RouterDiscoverySnapshotModel.fromJson(Map<String, dynamic> json) {
@@ -170,6 +197,7 @@ class RouterDiscoverySnapshotModel {
       dhcpClients: parseMapList(json['dhcpClients']),
       dhcpNetworks: parseMapList(json['dhcpNetworks']),
       pools: parseMapList(json['pools']),
+      pppoeClients: json['pppoeClients'] is List ? parseMapList(json['pppoeClients']) : null,
       natRules: parseMapList(json['natRules']),
       filterRules: parseMapList(json['filterRules']),
       mangleRules: parseMapList(json['mangleRules']),
@@ -178,10 +206,31 @@ class RouterDiscoverySnapshotModel {
       hotspotUserProfiles: parseMapList(json['hotspotUserProfiles']),
       dns: json['dns'] as Map<String, dynamic>?,
       ntpServers: json['ntpServers'] is List ? parseMapList(json['ntpServers']) : null,
+      // Malformed / absent value stays null (unknown state) — never coerced.
+      activeHotspotSessionsCount:
+          json['activeHotspotSessionsCount'] is num
+              ? (json['activeHotspotSessionsCount'] as num).toInt()
+              : null,
       snapshotHash: json['snapshotHash'] as String?,
       discoveredAt: json['discoveredAt'] != null ? DateTime.tryParse(json['discoveredAt'].toString()) : null,
       isComplete: json['isComplete'] as bool? ?? true,
+      collectionReads: normalizeCollectionReads(json['collectionReads']),
     );
+  }
+
+  /// Validates untrusted `collectionReads` metadata: only the three known
+  /// states survive, malformed entries are dropped (never mistaken for a
+  /// successful read), and an absent/empty map yields null.
+  static Map<String, String>? normalizeCollectionReads(dynamic raw) {
+    if (raw is! Map) return null;
+    const validStates = {'OK', 'FAILED', 'NOT_READ'};
+    final out = <String, String>{};
+    raw.forEach((key, value) {
+      if (key is String && value is String && validStates.contains(value)) {
+        out[key] = value;
+      }
+    });
+    return out.isEmpty ? null : out;
   }
 
   Map<String, dynamic> toJson() => {
@@ -193,6 +242,9 @@ class RouterDiscoverySnapshotModel {
     'dhcpClients': dhcpClients,
     'dhcpNetworks': dhcpNetworks,
     'pools': pools,
+    // Omitted when the PPPoE table was never read: the backend then keeps
+    // NOT_READ instead of treating field presence as a proven empty list.
+    if (pppoeClients != null) 'pppoeClients': pppoeClients,
     'natRules': natRules,
     'filterRules': filterRules,
     'mangleRules': mangleRules,
@@ -204,6 +256,10 @@ class RouterDiscoverySnapshotModel {
     // Omitted when the NTP table could not be read: the API then treats the NTP
     // state as UNKNOWN instead of falsely assuming "router has no servers".
     if (ntpServers != null) 'ntpServers': ntpServers,
+    // Omitted when the sessions table could not be read: the backend then
+    // keeps the state UNKNOWN instead of assuming "0 sessions online".
+    if (activeHotspotSessionsCount != null)
+      'activeHotspotSessionsCount': activeHotspotSessionsCount,
     'resource': {
       'version': version,
       'cpuLoad': cpuLoad,
@@ -212,6 +268,7 @@ class RouterDiscoverySnapshotModel {
     if (snapshotHash != null) 'snapshotHash': snapshotHash,
     if (discoveredAt != null) 'discoveredAt': discoveredAt!.toIso8601String(),
     'isComplete': isComplete,
+    if (collectionReads != null) 'collectionReads': collectionReads,
   };
 }
 

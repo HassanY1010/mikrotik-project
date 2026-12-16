@@ -9,6 +9,33 @@ import { PlanSigningService } from '../../../core/security/signing.service';
 import { ProvisionPreviewDto } from '../dto/provision-preview.dto';
 import { ProvisionApplyDto } from '../dto/provision-apply.dto';
 import { isValidIpv4Cidr } from '../../../core/security/snapshot-integrity.util';
+import { attributeMatches } from './provisioning-verification';
+
+/**
+ * وصف صريح لحالة قراءة المجموعات (metadata الجديد `collectionReads`):
+ * كل المجموعات تمت قراءتها من الراوتر بنجاح. لقطات الاختبار اليدوية
+ * الناقصة (بلا بعض الحقول) لا تعني "قراءة فاشلة" — الإعلان الصريح هنا
+ * يمنع اعتبار الحقول الغائبة NOT_READ وحجب الخطة، مع بقاء القاعدة
+ * سليمة: أي قائمة غير مقروءة فعلاً تبقى تُصنَّف NOT_READ وتحجب الإنشاء.
+ */
+const ALL_COLLECTIONS_READ_OK: Record<string, 'OK'> = {
+  interfaces: 'OK',
+  bridges: 'OK',
+  bridgePorts: 'OK',
+  ipAddresses: 'OK',
+  dhcpClients: 'OK',
+  dhcpServers: 'OK',
+  dhcpNetworks: 'OK',
+  natRules: 'OK',
+  mangleRules: 'OK',
+  filterRules: 'OK',
+  routes: 'OK',
+  pools: 'OK',
+  hotspotServers: 'OK',
+  hotspotServerProfiles: 'OK',
+  hotspotUserProfiles: 'OK',
+  pppoeClients: 'OK',
+};
 
 describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () => {
   let service: RouterProvisioningService;
@@ -440,6 +467,71 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
       expect(bridgeStage?.error).toContain('مطابقة للخطة');
 
       // Restore the baseline mock state expected by the tests that follow.
+      mockMikrotikClient.listMangleRules = jest.fn().mockResolvedValue([]);
+      mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([]);
+      mockMikrotikClient.executeCommand = jest.fn().mockResolvedValue([]);
+    });
+
+    it('C3: duplicate at execution with an equivalent-notated pool is MATCHED_EXISTING — never a /ip/pool/set', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      // Stale discovery says the pool is absent (so the add is planned), while
+      // the live router already carries it — written as split intervals that
+      // describe the SAME address set as the desired range.
+      const fakeRouter = new FakeRouterOs({
+        seed: {
+          '/ip/pool': [
+            {
+              name: 'hs-pool-sudafi',
+              // Same address set as 10.5.50.10-10.5.50.254, written as split
+              // intervals — plus the comment this tool writes, modelling a pool
+              // provisioned by an earlier run of this same engine.
+              ranges: '10.5.50.10-10.5.50.200,10.5.50.201-10.5.50.254',
+              comment: 'SudaFi Hotspot Pool',
+            },
+          ],
+        },
+      });
+      mockMikrotikClient.runRawCommand = jest.fn(fakeRouter.runRawCommand);
+      mockMikrotikClient.listIpPools = jest.fn().mockResolvedValue([]);
+      mockMikrotikClient.listHotspotServers = jest.fn().mockResolvedValue([
+        { name: 'hs-sudafi', interface: 'bridge-hotspot', disabled: false, invalid: false },
+      ]);
+      mockMikrotikClient.listMangleRules = jest.fn().mockResolvedValue([
+        { chain: 'postrouting', action: 'change-ttl', comment: 'SudaFi_Anti_Tethering_TTL', disabled: false },
+      ]);
+      mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([
+        { chain: 'input', action: 'drop', comment: 'SudaFi_Drop_Subscriber_Admin_Ports', disabled: false },
+      ]);
+      mockMikrotikClient.executeCommand = jest.fn().mockResolvedValue([
+        { type: '!re', attributes: { name: 'hotspot/login.html', size: '4096' } },
+        { type: '!re', attributes: { name: 'hotspot/alogin.html', size: '1024' } },
+      ]);
+
+      const dto: ProvisionApplyDto = {
+        ...applyDto,
+        lan: { ...applyDto.lan, poolRange: '10.5.50.10-10.5.50.254' },
+      };
+      const result = await service.apply('tenant-001', 'dev-001', dto, 'user-01');
+
+      const poolStage = result.executedStages.find((s) =>
+        String(s.command ?? '').includes('/ip/pool/add'),
+      );
+      expect(poolStage).toBeDefined();
+      expect(poolStage?.action).toBe('MATCHED_EXISTING');
+      expect(poolStage?.status).toBe('SKIPPED_VERIFIED');
+      expect(String(poolStage?.error)).toContain('مطابق');
+
+      // Semantic equality short-circuits before any rewrite: neither the
+      // engine nor the router ever sees a /ip/pool/set for this pool.
+      expect(
+        result.executedStages.some((s) => String(s.command ?? '').includes('/ip/pool/set')),
+      ).toBe(false);
+      expect(fakeRouter.commandLog.some((w) => w[0] === '/ip/pool/set')).toBe(false);
+      expect(result.success).toBe(true);
+
+      // Restore the baseline mock state expected by the tests that follow.
+      delete (mockMikrotikClient as { listIpPools?: unknown }).listIpPools;
       mockMikrotikClient.listMangleRules = jest.fn().mockResolvedValue([]);
       mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([]);
       mockMikrotikClient.executeCommand = jest.fn().mockResolvedValue([]);
@@ -1859,6 +1951,7 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
           { id: '*2', address: '10.5.50.1/24', interface: 'ether3' },
         ],
         hotspotServers: [{ name: 'hs-old' }],
+        collectionReads: ALL_COLLECTIONS_READ_OK,
       };
 
       it('should generate PRE_CLEANUP commands and permit canProceed=true for real L009 in CLEAN_SETUP', async () => {
@@ -2156,6 +2249,7 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
             { '.id': '*9', address: '10.5.50.1/24', interface: 'ether2' },
           ],
           hotspotServers: [{ name: 'hs-old' }],
+          collectionReads: ALL_COLLECTIONS_READ_OK,
         };
 
         const preview = await service.preview('tenant-001', 'dev-001', {
@@ -2220,6 +2314,7 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
             { '.id': '*1', address: '192.168.88.1/24', interface: 'LAN' },
             { '.id': '*2', address: '10.5.50.1/24', interface: 'bridge-hotspot' },
           ],
+          collectionReads: ALL_COLLECTIONS_READ_OK,
         };
 
         const preview = await service.preview('tenant-001', 'dev-001', {
@@ -2272,6 +2367,7 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
             bridges: [],
             bridgePorts: [],
             ipAddresses: [{ '.id': '*1', address: '192.168.88.1/24', interface: 'ether1' }],
+            collectionReads: ALL_COLLECTIONS_READ_OK,
           },
           discoveredAt: new Date().toISOString(),
         });
@@ -4446,6 +4542,7 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
 
         const arraySlavesSnapshot = {
           ...baseValidSnapshot,
+          collectionReads: ALL_COLLECTIONS_READ_OK,
           interfaces: [
             { name: 'ether1', type: 'ether' },
             { name: 'ether2', type: 'ether' },
@@ -4960,6 +5057,7 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
         dhcpServers: [],
         natRules: [],
         hotspotServers: [{ name: 'Mikrotik', interface: 'LAN' }],
+        collectionReads: ALL_COLLECTIONS_READ_OK,
       };
 
       it('should reconcile stale DB host (192.168.88.1) when connectedHost (10.0.0.1) or confirmedManagementHost exists in discovery', async () => {
@@ -5165,6 +5263,1033 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
       });
     });
   });
+
+  /**
+   * Regressions for the production `failure: pool with such name exists` defect
+   * on the ADVANCED path:
+   *  - `discover()` must record the read state it actually observed (a query
+   *    that threw is FAILED, not "the router has no pools");
+   *  - a pool list that was not proven readable may never authorize `/ip/pool/add`.
+   */
+  describe('Advanced path: collection read integrity & fail-closed IP Pool creation', () => {
+    /** Every key tracked by RouterProvisioningService.SNAPSHOT_COLLECTION_KEYS. */
+    const ALL_COLLECTIONS_READ_OK: Record<string, 'OK'> = {
+      interfaces: 'OK',
+      bridges: 'OK',
+      bridgePorts: 'OK',
+      ipAddresses: 'OK',
+      dhcpClients: 'OK',
+      dhcpServers: 'OK',
+      dhcpNetworks: 'OK',
+      natRules: 'OK',
+      mangleRules: 'OK',
+      filterRules: 'OK',
+      routes: 'OK',
+      pools: 'OK',
+      hotspotServers: 'OK',
+      hotspotServerProfiles: 'OK',
+      hotspotUserProfiles: 'OK',
+      pppoeClients: 'OK',
+      // Active Hotspot sessions read: tracked by SNAPSHOT_COLLECTION_KEYS.
+      // The ADVANCED path never removes anything, so it does not require a
+      // proven count — the key is tracked here for completeness of this list.
+      activeHotspotSessions: 'OK',
+    };
+
+    afterEach(() => {
+      delete (mockMikrotikClient as { listIpPools?: unknown }).listIpPools;
+    });
+
+    function baseSnapshot(overrides?: Record<string, unknown>) {
+      return {
+        resource: { uptime: '15d', version: '7.15.2', cpuLoad: 5, freeMemory: 120000000, totalMemory: 256000000, freeHdd: 30000000, totalHdd: 64000000 },
+        interfaces: [
+          { name: 'ether1', type: 'ether', running: true, disabled: false },
+          { name: 'ether2', type: 'ether', running: true, disabled: false },
+          { name: 'ether3', type: 'ether', running: false, disabled: false },
+          { name: 'ether4', type: 'ether', running: false, disabled: false },
+          { name: 'ether5', type: 'ether', running: false, disabled: false },
+        ],
+        bridges: [],
+        bridgePorts: [],
+        ipAddresses: [{ address: '192.168.88.1/24', interface: 'ether2', disabled: false }],
+        dhcpClients: [],
+        dhcpServers: [],
+        dhcpNetworks: [],
+        natRules: [],
+        mangleRules: [],
+        filterRules: [],
+        routes: [
+        {
+          dstAddress: '0.0.0.0/0',
+          gateway: '192.168.1.1',
+          'gateway-status': '192.168.1.1 reachable via ether1',
+          active: true,
+          disabled: false,
+        },
+      ],
+        hotspotServers: [],
+        hotspotServerProfiles: [],
+        hotspotUserProfiles: [],
+        pools: [],
+        collectionReads: { ...ALL_COLLECTIONS_READ_OK },
+        discoveredAt: new Date().toISOString(),
+        ...overrides,
+      };
+    }
+
+    function previewDto(snapshot: Record<string, unknown>): ProvisionPreviewDto {
+      return {
+        template: 'CLEAN_SETUP',
+        wan: { interface: 'ether1', mode: 'DHCP', enableNat: true },
+        lan: {
+          bridgeName: 'bridge-hotspot',
+          memberInterfaces: ['ether3', 'ether4', 'ether5'],
+          gatewayIp: '10.5.50.1/24',
+          poolRange: '10.5.50.10-10.5.50.254',
+        },
+        hotspot: { serverName: 'hs-sudafi', profileName: 'hsp-sudafi', dnsName: 'login.sudafi.net' },
+        snapshot: snapshot as unknown as ProvisionPreviewDto['snapshot'],
+        discoveredAt: new Date().toISOString(),
+      };
+    }
+
+    it('discover() records a FAILED pool read while still returning an empty list (empty ≠ unread)', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+      mockMikrotikClient.listIpPools = jest
+        .fn()
+        .mockRejectedValue(new Error('failure: permission denied (pool read blocked)'));
+
+      const snapshot = await service.discover('tenant-001', 'dev-001');
+
+      // The fallback list is empty, but the metadata says we do NOT know why.
+      expect(snapshot.pools).toEqual([]);
+      expect(snapshot.collectionReads?.pools).toBe('FAILED');
+      // Unaffected collections keep their real, successful state.
+      expect(snapshot.collectionReads?.bridges).toBe('OK');
+      expect(snapshot.collectionReads?.natRules).toBe('OK');
+      expect(snapshot.collectionReads?.interfaces).toBe('OK');
+    });
+
+    it('discover() records OK and carries the rows for a successful pool read', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+      mockMikrotikClient.listIpPools = jest.fn().mockResolvedValue([
+        { id: '*1', name: 'hs-pool-sudafi', ranges: '10.5.50.10-10.5.50.254' },
+      ]);
+
+      const snapshot = await service.discover('tenant-001', 'dev-001');
+
+      expect(snapshot.collectionReads?.pools).toBe('OK');
+      expect(snapshot.pools).toHaveLength(1);
+      expect((snapshot.pools as Array<{ name: string }>)[0].name).toBe('hs-pool-sudafi');
+    });
+
+    it('blocks /ip/pool/add with a non-overridable conflict when the pool list read FAILED', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            pools: [],
+            collectionReads: { ...ALL_COLLECTIONS_READ_OK, pools: 'FAILED' },
+          }),
+        ),
+      );
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/add'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/set'))).toBe(false);
+
+      const audit = preview.resourceAudits?.find((a) => a.identifier === 'hs-pool-sudafi');
+      expect(audit?.state).toBe('CONFLICT');
+      expect(audit?.action).toBe('SKIP_CONFLICT');
+      expect(audit?.reason).toContain('تعذر قراءة قائمة');
+
+      const conflict = preview.conflicts.find((c) => c.resource === 'IP Pool:hs-pool-sudafi');
+      expect(conflict).toBeDefined();
+      expect(conflict?.isOverridable).toBe(false);
+      expect(conflict?.details).toContain('تعذر إثبات غياب');
+      expect(preview.canProceed).toBe(false);
+    });
+
+    it('plans /ip/pool/add only when the pool list was read and proved the pool absent', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview('tenant-001', 'dev-001', previewDto(baseSnapshot()));
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/add'))).toBe(true);
+
+      const audit = preview.resourceAudits?.find((a) => a.identifier === 'hs-pool-sudafi');
+      expect(audit?.state).toBe('MISSING');
+      expect(audit?.action).toBe('CREATE');
+      expect(preview.conflicts.some((c) => c.resource === 'IP Pool:hs-pool-sudafi')).toBe(false);
+      expect(preview.canProceed).toBe(true);
+    });
+
+    it('reuses an existing matching pool: no /ip/pool/add and no /ip/pool/set on a re-run', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            pools: [{ id: '*1', name: 'hs-pool-sudafi', ranges: '10.5.50.10-10.5.50.254' }],
+          }),
+        ),
+      );
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/add'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/set'))).toBe(false);
+
+      const audit = preview.resourceAudits?.find((a) => a.identifier === 'hs-pool-sudafi');
+      expect(audit?.state).toBe('MATCHED');
+      expect(audit?.action).toBe('USE_EXISTING');
+      expect(preview.canProceed).toBe(true);
+    });
+
+    // ------------------------------------------------------------------
+    // C2 — overlap gate: a NEW pool may never overlap another discovered
+    // pool. Classification mirrors the smart path (CONFLICT + SKIP_CONFLICT
+    // + non-overridable); the other pool is never deleted or modified.
+    // ------------------------------------------------------------------
+    it('C2: blocks /ip/pool/add when the desired range overlaps another discovered pool', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            // Overlaps the desired 10.5.50.10-10.5.50.254 on 10.5.50.100-150.
+            pools: [{ id: '*2', name: 'guest-pool', ranges: '10.5.50.100-10.5.50.150' }],
+          }),
+        ),
+      );
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/add'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/set'))).toBe(false);
+
+      const audit = preview.resourceAudits?.find((a) => a.identifier === 'hs-pool-sudafi');
+      expect(audit?.state).toBe('CONFLICT');
+      expect(audit?.action).toBe('SKIP_CONFLICT');
+      expect(audit?.reason).toContain('يتداخل');
+
+      const conflict = preview.conflicts.find((c) => c.resource === 'IP Pool:hs-pool-sudafi');
+      expect(conflict).toBeDefined();
+      expect(conflict?.isOverridable).toBe(false);
+      expect(conflict?.details).toContain('يتداخل');
+      // The overlapping pool itself is untouched — no removal, no rewrite.
+      expect(
+        preview.generatedCommands.some(
+          (c) => c.command.includes('/ip/pool/set') && c.command.includes('guest-pool'),
+        ),
+      ).toBe(false);
+      expect(preview.canProceed).toBe(false);
+    });
+
+    it('C2: plans /ip/pool/add when the other discovered pools do NOT overlap', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            pools: [{ id: '*2', name: 'guest-pool', ranges: '192.168.77.10-192.168.77.50' }],
+          }),
+        ),
+      );
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/add'))).toBe(true);
+      const audit = preview.resourceAudits?.find((a) => a.identifier === 'hs-pool-sudafi');
+      expect(audit?.state).toBe('MISSING');
+      expect(audit?.action).toBe('CREATE');
+      expect(preview.conflicts.some((c) => c.resource === 'IP Pool:hs-pool-sudafi')).toBe(false);
+      expect(preview.canProceed).toBe(true);
+    });
+
+    it('C2: an unproven pools read (NOT_READ) blocks the add — never treated as "no overlap"', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            pools: [],
+            collectionReads: { ...ALL_COLLECTIONS_READ_OK, pools: 'NOT_READ' },
+          }),
+        ),
+      );
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/add'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/set'))).toBe(false);
+
+      const conflict = preview.conflicts.find((c) => c.resource === 'IP Pool:hs-pool-sudafi');
+      expect(conflict).toBeDefined();
+      expect(conflict?.isOverridable).toBe(false);
+      expect(conflict?.details).toContain('تعذر إثبات غياب');
+      expect(preview.canProceed).toBe(false);
+    });
+
+    it('C2: allowOverwrite=true never bypasses the overlap conflict (still no add, no set)', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const dto = {
+        ...previewDto(
+          baseSnapshot({
+            pools: [{ id: '*2', name: 'guest-pool', ranges: '10.5.50.100-10.5.50.150' }],
+          }),
+        ),
+        allowOverwrite: true,
+      };
+      const preview = await service.preview('tenant-001', 'dev-001', dto);
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/add'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/set'))).toBe(false);
+      const conflict = preview.conflicts.find((c) => c.resource === 'IP Pool:hs-pool-sudafi');
+      expect(conflict?.isOverridable).toBe(false);
+      expect(preview.canProceed).toBe(false);
+    });
+
+    // ------------------------------------------------------------------
+    // C3 — semantic range equality (routerOsRangesEqual): equivalent
+    // notations reuse the pool without any command; genuinely different
+    // ranges keep the existing UPDATE/CONFLICT behaviour.
+    // ------------------------------------------------------------------
+    it('C3: an equivalently-notated pool (split intervals) is MATCHED — no add, no set', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            pools: [
+              {
+                id: '*1',
+                name: 'hs-pool-sudafi',
+                // Same address set as 10.5.50.10-10.5.50.254, written differently.
+                ranges: '10.5.50.10-10.5.50.200,10.5.50.201-10.5.50.254',
+              },
+            ],
+          }),
+        ),
+      );
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/add'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/set'))).toBe(false);
+
+      const audit = preview.resourceAudits?.find((a) => a.identifier === 'hs-pool-sudafi');
+      expect(audit?.state).toBe('MATCHED');
+      expect(audit?.action).toBe('USE_EXISTING');
+      expect(preview.canProceed).toBe(true);
+    });
+
+    it('C3: a CIDR vs interval equivalent pool emits no /ip/pool/set (reuse, not rewrite)', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const dto = previewDto(
+        baseSnapshot({
+          pools: [{ id: '*1', name: 'hs-pool-sudafi', ranges: '10.5.50.0-10.5.50.255' }],
+        }),
+      );
+      dto.lan = { ...dto.lan, poolRange: '10.5.50.0/24' };
+      const preview = await service.preview('tenant-001', 'dev-001', dto);
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/add'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/set'))).toBe(false);
+
+      const audit = preview.resourceAudits?.find((a) => a.identifier === 'hs-pool-sudafi');
+      expect(audit?.state).toBe('MATCHED');
+      expect(audit?.action).toBe('USE_EXISTING');
+      expect(preview.canProceed).toBe(true);
+    });
+
+    it('C3: a genuinely different range stays DIFFERENT (update path, never falsely matched)', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            pools: [{ id: '*1', name: 'hs-pool-sudafi', ranges: '10.5.50.50-10.5.50.200' }],
+          }),
+        ),
+      );
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/add'))).toBe(false);
+      expect(
+        preview.generatedCommands.some((c) =>
+          c.command.includes('/ip/pool/set =.id=*1 =ranges=10.5.50.10-10.5.50.254'),
+        ),
+      ).toBe(true);
+
+      const audit = preview.resourceAudits?.find((a) => a.identifier === 'hs-pool-sudafi');
+      expect(audit?.state).toBe('DIFFERENT');
+      expect(audit?.action).toBe('UPDATE');
+    });
+
+    it('C3: active-subscriber protection survives semantic matching — different range still conflicts', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            pools: [{ id: '*1', name: 'hs-pool-sudafi', ranges: '10.5.50.50-10.5.50.200' }],
+            activeHotspotSessionsCount: 4,
+          }),
+        ),
+      );
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/add'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/set'))).toBe(false);
+
+      const audit = preview.resourceAudits?.find((a) => a.identifier === 'hs-pool-sudafi');
+      expect(audit?.state).toBe('CONFLICT');
+      expect(audit?.action).toBe('SKIP_CONFLICT');
+
+      const conflict = preview.conflicts.find((c) => c.resource === 'IP Pool:hs-pool-sudafi');
+      expect(conflict).toBeDefined();
+      expect(conflict?.isOverridable).toBe(false);
+      expect(preview.canProceed).toBe(false);
+    });
+
+    // ------------------------------------------------------------------
+    // §3/§4 — per-collection read-state matrix on the ADVANCED path.
+    // For EVERY collection the reconciler consults: (1) OK+empty → CREATE
+    // (MISSING/CREATE audit), (2) OK+existing matching rows → REUSE
+    // (MATCHED/USE_EXISTING — no command, no conflict), (3) FAILED and
+    // (4) NOT_READ → never an /add and never a /set: the unknown read is
+    // recorded explicitly (an empty array never proves absence) and, for
+    // reconcile-based resources, as a NON-overridable conflict that
+    // hard-blocks the plan (allowOverwrite included). One test per
+    // collection — every collection is explicitly asserted.
+    // ------------------------------------------------------------------
+    type AdvancedCollectionCase = {
+      key: string;
+      label: string;
+      resourceType: string;
+      addCmd: string;
+      setCmd: string;
+      existing: Array<Record<string, unknown>>;
+      /** Identifier of the audit entry this resource records. */
+      auditIdentifier: string;
+      /** true → MISSING/MATCHED audits + reconcile conflict on unknown reads. */
+      reconcileBased: boolean;
+    };
+
+    const ADVANCED_COLLECTION_CASES: AdvancedCollectionCase[] = [
+      {
+        key: 'pools',
+        label: 'IP Pool',
+        resourceType: 'IP Pool',
+        addCmd: '/ip/pool/add',
+        setCmd: '/ip/pool/set',
+        existing: [{ id: '*1', name: 'hs-pool-sudafi', ranges: '10.5.50.10-10.5.50.254' }],
+        auditIdentifier: 'hs-pool-sudafi',
+        reconcileBased: true,
+      },
+      {
+        key: 'dhcpServers',
+        label: 'DHCP Server',
+        resourceType: 'DHCP Server',
+        addCmd: '/ip/dhcp-server/add',
+        setCmd: '/ip/dhcp-server/set',
+        existing: [
+          {
+            id: '*1',
+            name: 'dhcp-sudafi',
+            interface: 'bridge-hotspot',
+            addressPool: 'hs-pool-sudafi',
+            disabled: false,
+          },
+        ],
+        auditIdentifier: 'dhcp-sudafi',
+        reconcileBased: true,
+      },
+      {
+        key: 'dhcpNetworks',
+        label: 'DHCP Network',
+        resourceType: 'DHCP Network',
+        addCmd: '/ip/dhcp-server/network/add',
+        setCmd: '/ip/dhcp-server/network/set',
+        existing: [{ id: '*1', address: '10.5.50.0/24', gateway: '10.5.50.1' }],
+        auditIdentifier: '10.5.50.0/24',
+        reconcileBased: true,
+      },
+      {
+        key: 'natRules',
+        label: 'NAT (masquerade + Force-DNS UDP/TCP)',
+        resourceType: 'NAT Masquerade',
+        addCmd: '/ip/firewall/nat/add',
+        setCmd: '/ip/firewall/nat/set',
+        existing: [
+          {
+            id: '*na1',
+            chain: 'srcnat',
+            action: 'masquerade',
+            outInterface: 'ether1',
+            comment: 'SudaFi NAT Masquerade',
+          },
+          { id: '*na2', chain: 'dstnat', action: 'redirect', protocol: 'udp', comment: 'SudaFi_Force_DNS_UDP' },
+          { id: '*na3', chain: 'dstnat', action: 'redirect', protocol: 'tcp', comment: 'SudaFi_Force_DNS_TCP' },
+        ],
+        auditIdentifier: 'srcnat:ether1',
+        reconcileBased: true,
+      },
+      {
+        key: 'mangleRules',
+        label: 'Mangle Rule',
+        resourceType: 'Mangle Rule',
+        addCmd: '/ip/firewall/mangle/add',
+        setCmd: '/ip/firewall/mangle/set',
+        existing: [
+          { id: '*m1', comment: 'SudaFi_Anti_Tethering_TTL', chain: 'postrouting', action: 'change-ttl' },
+        ],
+        auditIdentifier: 'SudaFi_Anti_Tethering_TTL',
+        reconcileBased: false,
+      },
+      {
+        key: 'filterRules',
+        label: 'Filter Rule',
+        resourceType: 'Filter Rule',
+        addCmd: '/ip/firewall/filter/add',
+        setCmd: '/ip/firewall/filter/set',
+        existing: [
+          { id: '*f1', comment: 'SudaFi_Drop_Subscriber_Admin_Ports', chain: 'input', action: 'drop' },
+        ],
+        auditIdentifier: 'SudaFi_Drop_Subscriber_Admin_Ports',
+        reconcileBased: false,
+      },
+      {
+        key: 'hotspotServerProfiles',
+        label: 'Hotspot Server Profile',
+        resourceType: 'Hotspot Server Profile',
+        addCmd: '/ip/hotspot/profile/add',
+        setCmd: '/ip/hotspot/profile/set',
+        existing: [
+          {
+            id: '*hp1',
+            name: 'hsp-sudafi',
+            hotspotAddress: '10.5.50.1',
+            dnsName: 'login.sudafi.net',
+            htmlDirectory: 'hotspot',
+          },
+        ],
+        auditIdentifier: 'hsp-sudafi',
+        reconcileBased: true,
+      },
+      {
+        key: 'hotspotServers',
+        label: 'Hotspot Server',
+        resourceType: 'Hotspot Server',
+        addCmd: '/ip/hotspot/add',
+        setCmd: '/ip/hotspot/set',
+        existing: [
+          {
+            id: '*hs1',
+            name: 'hs-sudafi',
+            interface: 'bridge-hotspot',
+            profile: 'hsp-sudafi',
+            addressPool: 'hs-pool-sudafi',
+            disabled: false,
+          },
+        ],
+        auditIdentifier: 'hs-sudafi',
+        reconcileBased: true,
+      },
+    ];
+
+    it.each(ADVANCED_COLLECTION_CASES)(
+      '§3 matrix (advanced) — $label ($key): OK+empty creates, OK+existing reuses, FAILED/NOT_READ never add or set',
+      async ({ key, resourceType, addCmd, setCmd, existing, auditIdentifier, reconcileBased }) => {
+        mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+        const reads = (state: 'OK' | 'FAILED' | 'NOT_READ') => ({
+          ...ALL_COLLECTIONS_READ_OK,
+          [key]: state,
+        });
+        const hasCmd = (p: { generatedCommands: Array<{ command: string }> }, needle: string) =>
+          p.generatedCommands.some((c) => c.command.includes(needle));
+
+        // (1) OK + empty list → creation is planned (MISSING/CREATE audit).
+        const emptyPreview = await service.preview(
+          'tenant-001',
+          'dev-001',
+          previewDto(baseSnapshot({ collectionReads: reads('OK') })),
+        );
+        expect(hasCmd(emptyPreview, addCmd)).toBe(true);
+        if (reconcileBased) {
+          const audit = emptyPreview.resourceAudits?.find((a) => a.identifier === auditIdentifier);
+          expect(audit?.state).toBe('MISSING');
+          expect(audit?.action).toBe('CREATE');
+        }
+        expect(emptyPreview.canProceed).toBe(true);
+
+        // (2) OK + existing matching rows → REUSE: no add, no set, no conflict.
+        const reusePreview = await service.preview(
+          'tenant-001',
+          'dev-001',
+          previewDto(baseSnapshot({ collectionReads: reads('OK'), [key]: existing })),
+        );
+        expect(hasCmd(reusePreview, addCmd)).toBe(false);
+        expect(hasCmd(reusePreview, setCmd)).toBe(false);
+        const reuseAudit = reusePreview.resourceAudits?.find((a) => a.identifier === auditIdentifier);
+        expect(reuseAudit?.state).toBe('MATCHED');
+        expect(reuseAudit?.action).toBe('USE_EXISTING');
+        expect(
+          reusePreview.conflicts.some((c) =>
+            reconcileBased
+              ? c.resource === `${resourceType}:${auditIdentifier}`
+              : c.resource.includes(resourceType),
+          ),
+        ).toBe(false);
+        expect(reusePreview.canProceed).toBe(true);
+
+        // (3)+(4) FAILED / NOT_READ → never an add, never a set; the unknown
+        // read is recorded explicitly (an empty array never proves absence).
+        for (const state of ['FAILED', 'NOT_READ'] as const) {
+          const blockedPreview = await service.preview(
+            'tenant-001',
+            'dev-001',
+            previewDto(baseSnapshot({ collectionReads: reads(state) })),
+          );
+          expect(hasCmd(blockedPreview, addCmd)).toBe(false);
+          expect(hasCmd(blockedPreview, setCmd)).toBe(false);
+
+          if (reconcileBased) {
+            // Reconcile-based resource: explicit CONFLICT audit + NON-overridable
+            // conflict — creation/rewrite withheld and the whole plan blocked.
+            const audit = blockedPreview.resourceAudits?.find((a) => a.identifier === auditIdentifier);
+            expect(audit?.state).toBe('CONFLICT');
+            expect(audit?.action).toBe('SKIP_CONFLICT');
+            const conflict = blockedPreview.conflicts.find(
+              (c) => c.resource === `${resourceType}:${auditIdentifier}`,
+            );
+            expect(conflict).toBeDefined();
+            expect(conflict?.isOverridable).toBe(false);
+            expect(blockedPreview.canProceed).toBe(false);
+          } else {
+            // Command-gated resource (Mangle/Filter): the failed collection
+            // blocks ONLY its dependent add (§3 scoped block) — recorded as
+            // an explicit VERIFICATION_FAILED audit, never a blind /add.
+            const audit = blockedPreview.resourceAudits?.find(
+              (a) => a.resourceType === resourceType && a.state === 'VERIFICATION_FAILED',
+            );
+            expect(audit).toBeDefined();
+            expect(audit?.action).toBe('SKIP_CONFLICT');
+            expect(blockedPreview.canProceed).toBe(true);
+          }
+
+          // allowOverwrite never converts an unknown read into creation.
+          const overwritten = await service.preview(
+            'tenant-001',
+            'dev-001',
+            { ...previewDto(baseSnapshot({ collectionReads: reads(state) })), allowOverwrite: true },
+          );
+          expect(hasCmd(overwritten, addCmd)).toBe(false);
+          expect(hasCmd(overwritten, setCmd)).toBe(false);
+          if (reconcileBased) expect(overwritten.canProceed).toBe(false);
+        }
+      },
+    );
+
+    // ------------------------------------------------------------------
+    // §4 — idempotent re-planning: the same snapshot yields identical
+    // commands, and every add is planned exactly once (no accumulation).
+    // ------------------------------------------------------------------
+    it('§4 (advanced): re-planning the same snapshot yields identical commands (each add exactly once)', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+      const run = async () => {
+        const p = await service.preview('tenant-001', 'dev-001', previewDto(baseSnapshot()));
+        return p.generatedCommands.map((c) => c.command);
+      };
+      const first = await run();
+      const second = await run();
+
+      expect(second).toEqual(first);
+      const count = (needle: string) => first.filter((c) => c.includes(needle)).length;
+      expect(count('/ip/pool/add')).toBe(1);
+      expect(count('/ip/dhcp-server/add')).toBe(1);
+      expect(count('/ip/dhcp-server/network/add')).toBe(1);
+      expect(count('/ip/firewall/nat/add')).toBe(3); // masquerade + Force-DNS UDP + TCP
+      expect(count('/ip/firewall/mangle/add')).toBe(1);
+      expect(count('/ip/firewall/filter/add')).toBe(1);
+      expect(count('/ip/hotspot/profile/add')).toBe(1);
+      expect(count('/ip/hotspot/user/profile/add')).toBe(1);
+      expect(count('/ip/hotspot/add')).toBe(1);
+    });
+
+    // ------------------------------------------------------------------
+    // §5 — Force-DNS UDP/TCP independence, unrelated-rule protection and
+    // fail-closed NAT discovery on the advanced path.
+    // ------------------------------------------------------------------
+    it('§5 (advanced): an existing Force-DNS UDP rule plans ONLY the TCP companion (and vice versa)', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+      const masq = {
+        id: '*na1',
+        chain: 'srcnat',
+        action: 'masquerade',
+        outInterface: 'ether1',
+        comment: 'SudaFi NAT Masquerade',
+      };
+
+      const udpOnly = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            natRules: [
+              masq,
+              { id: '*na2', chain: 'dstnat', action: 'redirect', protocol: 'udp', comment: 'SudaFi_Force_DNS_UDP' },
+            ],
+          }),
+        ),
+      );
+      const udpAdds = udpOnly.generatedCommands.filter((c) => c.command.includes('/ip/firewall/nat/add'));
+      expect(udpAdds).toHaveLength(1);
+      expect(udpAdds[0].command).toContain('SudaFi_Force_DNS_TCP');
+      expect(udpAdds.map((c) => c.command).join(' ')).not.toContain('SudaFi_Force_DNS_UDP');
+
+      const tcpOnly = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            natRules: [
+              masq,
+              { id: '*na3', chain: 'dstnat', action: 'redirect', protocol: 'tcp', comment: 'SudaFi_Force_DNS_TCP' },
+            ],
+          }),
+        ),
+      );
+      const tcpAdds = tcpOnly.generatedCommands.filter((c) => c.command.includes('/ip/firewall/nat/add'));
+      expect(tcpAdds).toHaveLength(1);
+      expect(tcpAdds[0].command).toContain('SudaFi_Force_DNS_UDP');
+      expect(tcpAdds.map((c) => c.command).join(' ')).not.toContain('SudaFi_Force_DNS_TCP');
+    });
+
+    it('§5 (advanced): an unrelated redirect rule and a masquerade on ANOTHER interface are never reused as ours', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            natRules: [
+              { id: '*x1', chain: 'dstnat', action: 'redirect', protocol: 'udp', comment: 'SudaFi_Force_DNS' },
+              { id: '*x2', chain: 'srcnat', action: 'masquerade', outInterface: 'ether2' },
+            ],
+          }),
+        ),
+      );
+
+      const natAdds = preview.generatedCommands.filter((c) => c.command.includes('/ip/firewall/nat/add'));
+      // Our masquerade (ether1) + both Force-DNS rules: the similar-looking
+      // rows above must not be adopted as ours (stable comment/attr identity).
+      expect(natAdds).toHaveLength(3);
+      const joined = natAdds.map((c) => c.command).join(' ');
+      expect(joined).toContain('SudaFi NAT Masquerade');
+      expect(joined).toContain('SudaFi_Force_DNS_UDP');
+      expect(joined).toContain('SudaFi_Force_DNS_TCP');
+      // Nothing unrelated is ever removed or rewritten.
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/firewall/nat/remove'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/firewall/nat/set'))).toBe(false);
+      expect(preview.canProceed).toBe(true);
+    });
+
+    it('§5 (advanced): a FAILED natRules read blocks masquerade AND both Force-DNS rules', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(baseSnapshot({ collectionReads: { ...ALL_COLLECTIONS_READ_OK, natRules: 'FAILED' } })),
+      );
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/firewall/nat/add'))).toBe(false);
+      // Masquerade: reconcile conflict (non-overridable).
+      const masqConflict = preview.conflicts.find((c) => c.resource === 'NAT Masquerade:srcnat:ether1');
+      expect(masqConflict).toBeDefined();
+      expect(masqConflict?.isOverridable).toBe(false);
+      // Force-DNS UDP/TCP: independent, explicit scoped record.
+      const dnsAudit = preview.resourceAudits?.find((a) => a.identifier === 'SudaFi_Force_DNS_UDP/TCP');
+      expect(dnsAudit?.state).toBe('VERIFICATION_FAILED');
+      expect(dnsAudit?.action).toBe('SKIP_CONFLICT');
+      expect(preview.canProceed).toBe(false);
+    });
+
+    // ------------------------------------------------------------------
+    // §6 — Mangle/Filter: comment-only identity; unrelated rules are never
+    // adopted, and no unrelated rule is ever removed or rewritten.
+    // ------------------------------------------------------------------
+    it('§6 (advanced): an unrelated change-ttl mangle rule is never adopted — ours is planned, nothing removed', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            mangleRules: [{ id: '*m9', comment: 'OTHER-TTL-RULE', chain: 'postrouting', action: 'change-ttl' }],
+          }),
+        ),
+      );
+
+      expect(
+        preview.generatedCommands.some(
+          (c) =>
+            c.command.includes('/ip/firewall/mangle/add') &&
+            c.command.includes('SudaFi_Anti_Tethering_TTL'),
+        ),
+      ).toBe(true);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/firewall/mangle/remove'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/firewall/mangle/set'))).toBe(false);
+      expect(preview.canProceed).toBe(true);
+    });
+
+    it('§6 (advanced): an unrelated input/drop filter rule is never adopted — ours is planned, nothing removed', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            filterRules: [{ id: '*f9', comment: 'UNRELATED-DROP', chain: 'input', action: 'drop' }],
+          }),
+        ),
+      );
+
+      expect(
+        preview.generatedCommands.some(
+          (c) =>
+            c.command.includes('/ip/firewall/filter/add') &&
+            c.command.includes('SudaFi_Drop_Subscriber_Admin_Ports'),
+        ),
+      ).toBe(true);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/firewall/filter/remove'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/firewall/filter/set'))).toBe(false);
+      expect(preview.canProceed).toBe(true);
+    });
+
+    // ------------------------------------------------------------------
+    // §7 — foreign servers on the intended interface are EXPLICIT,
+    // NON-OVERRIDABLE conflicts (never repurposed, never re-bound, never
+    // removed); OUR same-name server stays reconcilable, but active
+    // subscribers make its update non-overridable too.
+    // ------------------------------------------------------------------
+    it('§7 (advanced): a foreign hotspot server on the intended bridge is an explicit NON-overridable conflict', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+      const dto = previewDto(
+        baseSnapshot({
+          hotspotServers: [{ id: '*9', name: 'hs-other', interface: 'bridge-hotspot' }],
+        }),
+      );
+
+      const preview = await service.preview('tenant-001', 'dev-001', dto);
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/hotspot/add'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/hotspot/set'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/hotspot/remove'))).toBe(false);
+      const conflict = preview.conflicts.find((c) => c.resource === 'Hotspot Server:hs-sudafi');
+      expect(conflict).toBeDefined();
+      expect(conflict?.isOverridable).toBe(false);
+      expect(preview.canProceed).toBe(false);
+
+      // allowOverwrite bypasses neither the conflict nor the missing creation.
+      const overwritten = await service.preview('tenant-001', 'dev-001', { ...dto, allowOverwrite: true });
+      expect(overwritten.generatedCommands.some((c) => c.command.includes('/ip/hotspot/add'))).toBe(false);
+      expect(overwritten.canProceed).toBe(false);
+    });
+
+    it('§7 (advanced): a foreign DHCP server on the intended bridge is an explicit NON-overridable conflict', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+      const dto = previewDto(
+        baseSnapshot({
+          dhcpServers: [{ id: '*9', name: 'other-dhcp', interface: 'bridge-hotspot' }],
+        }),
+      );
+
+      const preview = await service.preview('tenant-001', 'dev-001', dto);
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/dhcp-server/add'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/dhcp-server/set'))).toBe(false);
+      const conflict = preview.conflicts.find((c) => c.resource === 'DHCP Server:dhcp-sudafi');
+      expect(conflict).toBeDefined();
+      expect(conflict?.isOverridable).toBe(false);
+      expect(preview.canProceed).toBe(false);
+
+      const overwritten = await service.preview('tenant-001', 'dev-001', { ...dto, allowOverwrite: true });
+      expect(overwritten.generatedCommands.some((c) => c.command.includes('/ip/dhcp-server/add'))).toBe(false);
+      expect(overwritten.canProceed).toBe(false);
+    });
+
+    it('§7 (advanced): OUR same-name server with a mismatched profile is updated (never re-added); active sessions make it non-overridable', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+      const mismatched = baseSnapshot({
+        hotspotServers: [
+          { id: '*hs1', name: 'hs-sudafi', interface: 'bridge-hotspot', profile: 'other-prof' },
+        ],
+      });
+
+      const preview = await service.preview('tenant-001', 'dev-001', previewDto(mismatched));
+      // Our own named server: reconcile by UPDATE, never a duplicate add.
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/hotspot/add'))).toBe(false);
+      expect(
+        preview.generatedCommands.some(
+          (c) => c.command.includes('/ip/hotspot/set') && c.command.includes('=.id=*hs1'),
+        ),
+      ).toBe(true);
+      const audit = preview.resourceAudits?.find((a) => a.identifier === 'hs-sudafi');
+      expect(audit?.state).toBe('DIFFERENT');
+      expect(audit?.action).toBe('UPDATE');
+      expect(preview.canProceed).toBe(true);
+
+      // With active hotspot sessions the very same update becomes an
+      // explicit non-overridable conflict (no silent rebind).
+      const active = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto({ ...mismatched, activeHotspotSessionsCount: 4 }),
+      );
+      expect(active.generatedCommands.some((c) => c.command.includes('/ip/hotspot/set'))).toBe(false);
+      expect(active.generatedCommands.some((c) => c.command.includes('/ip/hotspot/add'))).toBe(false);
+      const conflict = active.conflicts.find((c) => c.resource === 'Hotspot Server:hs-sudafi');
+      expect(conflict).toBeDefined();
+      expect(conflict?.isOverridable).toBe(false);
+      expect(active.canProceed).toBe(false);
+    });
+
+    // ------------------------------------------------------------------
+    // §9 — IP Pool dependency protection: unknown dependency state,
+    // active subscribers and dependent references each gate the pool
+    // UPDATE; allowOverwrite bypasses neither the non-overridable gates
+    // nor the active-subscriber protection, and dependencies are always
+    // documented in the conflict instead of being silently detached.
+    // ------------------------------------------------------------------
+    it('§9 (advanced): unknown dependency state + mismatched pool = NON-overridable conflict — no /ip/pool/set, even with allowOverwrite', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+      const dto = previewDto(
+        baseSnapshot({
+          pools: [{ id: '*1', name: 'hs-pool-sudafi', ranges: '10.5.50.90-10.5.50.99' }],
+          collectionReads: { ...ALL_COLLECTIONS_READ_OK, dhcpServers: 'FAILED' },
+        }),
+      );
+
+      const preview = await service.preview('tenant-001', 'dev-001', dto);
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/set'))).toBe(false);
+      const conflict = preview.conflicts.find((c) => c.resource === 'IP Pool:hs-pool-sudafi');
+      expect(conflict).toBeDefined();
+      expect(conflict?.isOverridable).toBe(false);
+      expect(conflict?.details).toContain('/ip/pool/set');
+      expect(preview.canProceed).toBe(false);
+
+      const overwritten = await service.preview('tenant-001', 'dev-001', { ...dto, allowOverwrite: true });
+      expect(overwritten.generatedCommands.some((c) => c.command.includes('/ip/pool/set'))).toBe(false);
+      expect(overwritten.canProceed).toBe(false);
+    });
+
+    it('§9 (advanced): active subscribers block a pool update even when dependencies were read and allowOverwrite is set', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+      const dto = previewDto(
+        baseSnapshot({
+          pools: [{ id: '*1', name: 'hs-pool-sudafi', ranges: '10.5.50.90-10.5.50.99' }],
+          dhcpServers: [
+            { id: '*d1', name: 'dhcp-sudafi', interface: 'bridge-hotspot', addressPool: 'hs-pool-sudafi', disabled: false },
+          ],
+          activeDhcpLeasesCount: 3,
+        }),
+      );
+
+      const preview = await service.preview('tenant-001', 'dev-001', { ...dto, allowOverwrite: true });
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/set'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/pool/add'))).toBe(false);
+      const conflict = preview.conflicts.find((c) => c.resource === 'IP Pool:hs-pool-sudafi');
+      expect(conflict).toBeDefined();
+      expect(conflict?.isOverridable).toBe(false);
+      expect(preview.canProceed).toBe(false);
+    });
+
+    it('§9 (advanced): known dependents withhold the update until allowOverwrite — the conflict lists them, and only our pool is touched', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+      const dto = previewDto(
+        baseSnapshot({
+          pools: [
+            { id: '*1', name: 'hs-pool-sudafi', ranges: '10.5.50.90-10.5.50.99' },
+            { id: '*2', name: 'guest-pool', ranges: '192.168.77.10-192.168.77.50' },
+          ],
+          dhcpServers: [
+            { id: '*d1', name: 'dhcp-sudafi', interface: 'bridge-hotspot', addressPool: 'hs-pool-sudafi', disabled: false },
+          ],
+        }),
+      );
+
+      // Without allowOverwrite: the dependent-referenced update is withheld
+      // behind an overridable conflict that DOCUMENTS the dependents.
+      const blocked = await service.preview('tenant-001', 'dev-001', dto);
+      expect(blocked.generatedCommands.some((c) => c.command.includes('/ip/pool/set'))).toBe(false);
+      const conflict = blocked.conflicts.find((c) => c.resource === 'IP Pool:hs-pool-sudafi');
+      expect(conflict).toBeDefined();
+      expect(conflict?.isOverridable).toBe(true);
+      expect(conflict?.details).toContain('DHCP:dhcp-sudafi');
+      expect(blocked.canProceed).toBe(false);
+
+      // With allowOverwrite (and no active subscribers): the update is
+      // planned against OUR pool only — the other pool is never touched.
+      const allowed = await service.preview('tenant-001', 'dev-001', { ...dto, allowOverwrite: true });
+      const setCmds = allowed.generatedCommands.filter((c) => c.command.includes('/ip/pool/set'));
+      expect(setCmds).toHaveLength(1);
+      expect(setCmds[0].command).toContain('=.id=*1');
+      expect(setCmds[0].command).not.toContain('guest-pool');
+      expect(allowed.generatedCommands.some((c) => c.command.includes('/ip/pool/add'))).toBe(false);
+      expect(allowed.canProceed).toBe(true);
+    });
+  });
+
 });
 
+/**
+ * C3 — read-back verification compares IP pool ranges as address SETS
+ * (routerOsRangesEqual), never as raw text: an equivalent notation must
+ * verify, a different one must not, and unparseable input can never prove
+ * equality. Non-range attributes keep the plain trimmed-string comparison.
+ */
+describe('attributeMatches: `ranges` compares address sets, not raw text', () => {
+  it('equivalent notations (split intervals / CIDR) verify as equal', () => {
+    expect(
+      attributeMatches(
+        'ranges',
+        '10.5.50.10-10.5.50.254',
+        '10.5.50.10-10.5.50.200,10.5.50.201-10.5.50.254',
+      ),
+    ).toBe(true);
+    expect(attributeMatches('ranges', '10.5.50.0/24', '10.5.50.0-10.5.50.255')).toBe(true);
+    expect(attributeMatches('ranges', '10.5.50.5', '10.5.50.5-10.5.50.5')).toBe(true);
+  });
 
+  it('a genuinely different address set never verifies', () => {
+    expect(attributeMatches('ranges', '10.5.50.10-10.5.50.254', '10.5.50.50-10.5.50.200')).toBe(
+      false,
+    );
+    expect(attributeMatches('ranges', '10.5.50.0/24', '10.5.50.1-10.5.50.254')).toBe(false);
+  });
+
+  it('unparseable input fails closed — equality cannot be proven', () => {
+    expect(attributeMatches('ranges', 'not-a-range', 'not-a-range')).toBe(false);
+    expect(attributeMatches('ranges', '10.5.50.10-10.5.50.254', 'garbage')).toBe(false);
+  });
+
+  it('non-range attributes keep the plain trimmed comparison', () => {
+    expect(attributeMatches('comment', 'SudaFi Pool', ' SudaFi Pool ')).toBe(true);
+    expect(attributeMatches('comment', 'SudaFi Pool', 'Other')).toBe(false);
+  });
+});

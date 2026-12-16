@@ -8,8 +8,10 @@ import {
   RouterNatRuleItem,
   RouterRouteItem,
   RouterHotspotServerItem,
+  RouterPppoeClientItem,
   RouterResource,
 } from '../../../core/mikrotik/interfaces/mikrotik-client.interface';
+import type { CollectionReadMap } from '../../../core/discovery/collection-read.util';
 
 export type ProvisioningTemplate = 'CLEAN_SETUP' | 'HOTSPOT_ON_EXISTING' | 'CUSTOM';
 export type WanConnectionMode = 'DHCP' | 'PPPOE' | 'STATIC';
@@ -76,6 +78,13 @@ export interface RouterDiscoverySnapshot {
   filterRules?: Array<{ id?: string; chain?: string; action?: string; comment?: string; disabled?: boolean }>;
   hotspotUserProfiles?: Array<{ id?: string; name: string; sharedUsers?: number; rateLimit?: string; keepaliveTimeout?: string }>;
   pools?: Array<{ id?: string; name: string; ranges?: string; comment?: string; nextPool?: string }>;
+  /**
+   * PPPoE clients ALREADY present on the router (read during discovery).
+   * Explicit per-collection evidence for the smart PPPoE planning gate.
+   * Legacy snapshots WITHOUT this field stay fail-closed (NOT_READ) — the
+   * absence of the field is never treated as a proven empty collection.
+   */
+  pppoeClients?: RouterPppoeClientItem[];
   dhcpNetworks?: Array<{ id?: string; address: string; gateway?: string; dnsServer?: string; comment?: string }>;
   hotspotServerProfiles?: Array<{ id?: string; name: string; hotspotAddress?: string; dnsName?: string; htmlDirectory?: string; loginBy?: string }>;
   dns?: { servers?: string[]; dynamicServers?: string[]; allowRemoteRequests?: boolean };
@@ -94,6 +103,15 @@ export interface RouterDiscoverySnapshot {
   activeDhcpLeasesCount?: number;
   routes: RouterRouteItem[];
   hotspotServers: RouterHotspotServerItem[];
+  /**
+   * Authoritative per-collection read state ('OK' | 'FAILED' | 'NOT_READ')
+   * captured while this snapshot was produced. Precedence when missing:
+   * derived from field presence (an array field = proven read, a missing
+   * field = NOT_READ). Only collections proven 'OK' may authorize planning
+   * the creation of a unique resource — an empty array from a FAILED read is
+   * never treated as proof of absence (see collection-read.util).
+   */
+  collectionReads?: CollectionReadMap;
 }
 
 export interface ProvisioningConflictResolutionOption {

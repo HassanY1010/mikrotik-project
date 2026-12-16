@@ -12,6 +12,10 @@
  *  plan produces `VERIFIED`.
  */
 
+// Reused (never re-implemented) range semantics — the TS twin must compare
+// IP pool ranges the same way the smart path does (see ip-range.util).
+import { routerOsRangesEqual } from '../../../core/mikrotik/ip-range.util';
+
 export type CheckState = 'VERIFIED' | 'FAILED' | 'UNKNOWN';
 
 export const PROVISION_STATUS = {
@@ -180,6 +184,15 @@ export function attributeMatches(key: string, desired: string, existingRaw?: str
     const b = asList(existingRaw);
     if (a.length !== b.length) return false;
     return a.every((v, i) => v === b[i]);
+  }
+
+  // IP pool ranges: RouterOS accepts equivalent notations for the same
+  // address set (interval vs CIDR, reordered tokens). Compare the parsed
+  // sets — never the raw text — so a semantically identical range is never
+  // rewritten. Unparseable input on either side yields false (fail closed:
+  // equality cannot be proven, so the value counts as DIFFERENT).
+  if (key === 'ranges') {
+    return routerOsRangesEqual(desired, existingRaw);
   }
 
   return desired.trim() === existingRaw.trim();

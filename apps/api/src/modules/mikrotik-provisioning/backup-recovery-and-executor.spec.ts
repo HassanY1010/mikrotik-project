@@ -215,6 +215,14 @@ function createMockMikrotikClient(options?: {
   mgmtIpGoneOnSecondDiscover?: boolean;
   version?: string;
   routerFiles?: Array<{ name: string; size?: number; type?: string }>;
+  /** Pre-existing (foreign) Hotspot servers the discovery should report. */
+  seedHotspotServers?: Array<{
+    id: string;
+    name: string;
+    interface: string;
+    profile: string;
+    disabled: boolean;
+  }>;
 }) {
   let discoverCalls = 0;
   let idSeq = 100;
@@ -225,7 +233,9 @@ function createMockMikrotikClient(options?: {
     { id: '*ip1', address: '192.168.88.1/24', interface: 'ether5', disabled: false },
     { id: '*ip2', address: '100.64.0.2/24', interface: 'ether1', disabled: false },
   ];
-  const hotspotServers: Array<{ id: string; name: string; interface: string; profile: string; disabled: boolean }> = [];
+  const hotspotServers: Array<{ id: string; name: string; interface: string; profile: string; disabled: boolean }> = [
+    ...(options?.seedHotspotServers ?? []),
+  ];
   const natRules: any[] = [];
   const mangleRules: any[] = [];
   const filterRules: any[] = [];
@@ -301,9 +311,12 @@ function createMockMikrotikClient(options?: {
       return Promise.resolve(
         hotspotServers.length > 0
           ? [...hotspotServers]
-          : [{ id: '*hs1', name: 'hs-sudafi', interface: 'bridge-hotspot', profile: 'hsp-server-sudafi', disabled: false }],
+          : [{ id: '*hs1', name: 'hs-sudafi', interface: 'bridge-hotspot', profile: 'Mikrotik', disabled: false }],
       );
     }),
+    // Active Hotspot sessions (gates the CLEAN_SETUP foreign-server cleanup):
+    // mirrors the real clients — an empty list is a PROVEN idle router.
+    listActiveSessions: jest.fn().mockResolvedValue([]),
     listHotspotServerProfiles: jest.fn().mockResolvedValue([]),
     listHotspotProfiles: jest.fn().mockResolvedValue([]),
     listQueueTypes: jest.fn().mockResolvedValue([]),
@@ -348,6 +361,25 @@ function createMockMikrotikClient(options?: {
           type: '!re',
           attributes: { servers: dnsServers.join(','), 'allow-remote-requests': dnsAllowRemote ? 'yes' : 'no' },
         }, { type: '!done', attributes: {} }]);
+      }
+      // Raw `/ip/hotspot/print` (used by the executor's pre-change capture &
+      // duplicate checks) reports the CURRENT server rows when servers were
+      // seeded — the pre-rollback capture needs the real original row to
+      // restore an exact configuration after a later failure.
+      if (cmd === '/ip/hotspot/print' && options?.seedHotspotServers) {
+        return Promise.resolve([
+          ...hotspotServers.map((s) => ({
+            type: '!re',
+            attributes: {
+              '.id': s.id,
+              name: s.name,
+              interface: s.interface,
+              profile: s.profile,
+              disabled: s.disabled ? 'yes' : 'no',
+            },
+          })),
+          { type: '!done', attributes: {} },
+        ]);
       }
       if (cmd.endsWith('/print')) {
         return Promise.resolve([{ type: '!done', attributes: {} }]);
@@ -603,8 +635,12 @@ describe('Backup, Recovery, Safe Command Execution & Tenant Isolation', () => {
 
   it('Disconnect mid-execution triggers tracked rollbackStack (.id remove, zero [find]) and cleans up device lock', async () => {
     const prisma = createStatefulMockPrisma();
+    // الاكتشاف يثبت غياب خادم الهوتسبوت ⇒ تُخطط إضافة `/ip/hotspot/add`
+    // بشكل مشروع (وليس إضافة مكررة كما في السلوك القديم الذي أزاله الإصلاح)
+    //؛ الأمر المخطط هو ما يفصل الجلسة في منتصف التنفيذ لاختبار الـ rollback.
     const { client, executedWords, createdIds } = createMockMikrotikClient({
       disconnectOnCommandMatch: '/ip/hotspot/add',
+      failPostVerificationHotspot: true,
     });
     const clientFactory = { getClient: jest.fn().mockResolvedValue(client) } as any;
     const capSvc = new RouterCapabilityService();
@@ -662,6 +698,202 @@ describe('Backup, Recovery, Safe Command Execution & Tenant Isolation', () => {
     const flatCmds = executedWords.map((w) => w.join(' '));
     expect(flatCmds.some((c) => c.includes('/ip/dns/set') && c.includes('=servers=8.8.8.8'))).toBe(true);
     expect((op.verificationResult as any)?.rollbackReport?.allSucceeded).toBe(true);
+    expect(DevicesService.activeDeviceOperations.has('dev-1')).toBe(false);
+  });
+
+  it('§5 (#11): a failure AFTER the foreign-server deletion rolls back and restores the EXACT original server configuration', async () => {
+    const prisma = createStatefulMockPrisma();
+    // خادم أجنبي موجود على الواجهة المقصودة بمعرّف صالح، والقراءة تثبت خلو
+    // الجلسات (صفر) ⇒ يُخطط إزالته ثم إنشاء خادمنا في نفس المرحلة.
+    const { client, executedWords } = createMockMikrotikClient({
+      seedHotspotServers: [
+        { id: '*aa1', name: 'hs-other', interface: 'bridge-hotspot', profile: 'Mikrotik', disabled: false },
+      ],
+      // الفشل يأتي بعد الحذف: أول أمر يحمل اسم خادمنا المخطط هو
+      // `/ip/hotspot/add =name=hs-sudafi` (تأتي الإزالة قبله في ترتيب البناء)،
+      // بينما أمر التراجع يعيد الاسم الأصلي (hs-other) فلا يطابق المطابقة —
+      // فينجح التراجع نفسه.
+      disconnectOnCommandMatch: '=name=hs-sudafi',
+    });
+    const clientFactory = { getClient: jest.fn().mockResolvedValue(client) } as any;
+    const capSvc = new RouterCapabilityService();
+    const discoverySvc = new RouterDiscoveryEngineService(prisma, clientFactory, capSvc);
+    const validator = new ProvisioningValidatorService();
+    const planner = new ConfigurationPlannerService(
+      new RouterCompatibilityService(),
+      validator,
+      new PlanSigningService(),
+    );
+    const loggerSvc = new ProvisioningLoggerService(prisma);
+    const backupSvc = new ProvisioningBackupService(
+      prisma,
+      clientFactory,
+      { deriveDeterministicSecret: () => 'sec' } as any,
+      {
+        isConfigured: () => true,
+        uploadPrivateObject: jest.fn().mockResolvedValue({
+          uploaded: true,
+          bucket: 'router-backups',
+          storagePath: 'tenant-1/dev-1/local',
+        }),
+      } as any,
+      { log: jest.fn() } as any,
+    );
+    const executor = new CommandExecutorService(
+      prisma,
+      clientFactory,
+      discoverySvc,
+      validator,
+      backupSvc,
+      loggerSvc,
+      { log: jest.fn() } as any,
+    );
+
+    const disc = await discoverySvc.discover('tenant-1', 'dev-1');
+    const dto = makeApplyDto();
+    const plan = planner.buildPlan(dto, disc, 'tenant-1');
+
+    // التخطيط فعلاً يحذف الخادم الأجنبي بمعرّف صريح ثم ينشئ خادمنا (بهذا الترتيب).
+    const planCmds = plan.stages.flatMap((s) => s.commands.map((c) => c.executionWords.join(' ')));
+    expect(planCmds.some((c) => c.includes('/ip/hotspot/remove') && c.includes('=.id=*aa1'))).toBe(true);
+    expect(planCmds.some((c) => c.startsWith('/ip/hotspot/add =name=hs-sudafi'))).toBe(true);
+
+    const op = await executor.executePlan({
+      tenantId: 'tenant-1',
+      deviceId: 'dev-1',
+      userId: 'user-1',
+      dto,
+      plan,
+    });
+
+    // الفشل حدث بعد الحذف ⇒ تراجع كامل.
+    expect(op.status).toBe('ROLLED_BACK');
+    const flat = executedWords.map((w) => w.join(' '));
+
+    // (1) الحذف نُفّذ فعلاً بمعرّف صريح (لا wildcard، لا حذف بالاسم).
+    expect(flat.some((c) => c.includes('/ip/hotspot/remove') && c.includes('=.id=*aa1'))).toBe(true);
+
+    // (2) التراجع أعاد الإعداد الأصلي للخادم كما كان تماماً — بالاسم والواجهة
+    //     والبرفايل والحالة — وبلا أي [find] وايلدكارد.
+    const restore = flat.find((c) => c.startsWith('/ip/hotspot/add =name=hs-other'));
+    expect(restore).toBeDefined();
+    expect(restore).toContain('=interface=bridge-hotspot');
+    expect(restore).toContain('=profile=Mikrotik');
+    expect(restore).toContain('=disabled=no');
+    expect(restore).not.toContain('[find');
+
+    // (3) التراجع نجح بالكامل، وحالة الراوتر بعد التراجع = الحالة الأصلية
+    //     بالضبط (الخادم الأجنبي عائد، وخادمنا المخطط غير موجود أصلاً).
+    expect((op.verificationResult as any)?.rollbackReport?.allSucceeded).toBe(true);
+    const serversAfter = await client.listHotspotServers();
+    expect(serversAfter).toHaveLength(1);
+    expect(serversAfter[0]).toMatchObject({
+      name: 'hs-other',
+      interface: 'bridge-hotspot',
+      profile: 'Mikrotik',
+      disabled: false,
+    });
+    expect(serversAfter.some((s: { name: string }) => s.name === 'hs-sudafi')).toBe(false);
+    expect(DevicesService.activeDeviceOperations.has('dev-1')).toBe(false);
+  });
+
+  it('Phase 6: a stage skipped as unsupported blocks its dependents (partial-failure cascade) instead of executing them', async () => {
+    const prisma = createStatefulMockPrisma();
+    const { client, executedWords } = createMockMikrotikClient();
+    const clientFactory = { getClient: jest.fn().mockResolvedValue(client) } as any;
+    const capSvc = new RouterCapabilityService();
+    const discoverySvc = new RouterDiscoveryEngineService(prisma, clientFactory, capSvc);
+    const validator = new ProvisioningValidatorService();
+    const planner = new ConfigurationPlannerService(
+      new RouterCompatibilityService(),
+      validator,
+      new PlanSigningService(),
+    );
+    const loggerSvc = new ProvisioningLoggerService(prisma);
+    const backupSvc = new ProvisioningBackupService(
+      prisma,
+      clientFactory,
+      { deriveDeterministicSecret: () => 'sec' } as any,
+      {
+        isConfigured: () => true,
+        uploadPrivateObject: jest.fn().mockResolvedValue({
+          uploaded: true,
+          bucket: 'router-backups',
+          storagePath: 'tenant-1/dev-1/local',
+        }),
+      } as any,
+      { log: jest.fn() } as any,
+    );
+    const executor = new CommandExecutorService(
+      prisma,
+      clientFactory,
+      discoverySvc,
+      validator,
+      backupSvc,
+      loggerSvc,
+      { log: jest.fn() } as any,
+    );
+
+    const disc = await discoverySvc.discover('tenant-1', 'dev-1');
+    const dto = makeApplyDto();
+    const plan = planner.buildPlan(dto, disc, 'tenant-1');
+
+    // Simulate the SKIPPED_UNSUPPORTED outcome the planner produces for a stage
+    // (capability / skipCondition). The planner happens to cascade today only
+    // because dependents repeat the same requiredCapabilities — the executor
+    // must not depend on that coincidence, so the skip is injected directly.
+    const dnsStage = plan.stages.find((s) => s.stage === 'DNS');
+    expect(dnsStage?.status).toBe('PLANNED');
+    dnsStage!.status = 'SKIPPED_UNSUPPORTED';
+    dnsStage!.skipReason = 'DNS غير مدعوم على هذا الراوتر (سيناريو اختباري).';
+    dnsStage!.commands = [];
+
+    const op = await executor.executePlan({
+      tenantId: 'tenant-1',
+      deviceId: 'dev-1',
+      userId: 'user-1',
+      dto,
+      plan,
+    });
+
+    const flat = executedWords.map((w) => w.join(' '));
+
+    // NAT (dependsOn WAN/DNS/IP_ADDRESSING) and SCHEDULER_MONITORING
+    // (dependsOn WAN/DNS) must NOT run commands against a prerequisite that
+    // was never created.
+    expect(flat.some((c) => c.startsWith('/ip/firewall/nat/'))).toBe(false);
+
+    const steps = Array.from(prisma.steps.values()) as any[];
+    const natStep = steps.find((s) => s.stage === 'NAT');
+    expect(natStep?.status).toBe('FAILED');
+    expect(natStep?.errorMessage).toContain('المعتمدة عليها');
+    expect(natStep?.errorMessage).toContain('DNS');
+
+    const schedStep = steps.find((s) => s.stage === 'SCHEDULER_MONITORING');
+    expect(schedStep?.status).toBe('FAILED');
+    expect(schedStep?.errorMessage).toContain('DNS');
+
+    // The cascade is transitive: NAT itself never ran, so HOTSPOT (dependsOn
+    // DHCP/DNS/NAT) and USER_PROFILES (dependsOn HOTSPOT) are blocked too —
+    // no stage executes on top of a prerequisite that was never created.
+    const hsStep = steps.find((s) => s.stage === 'HOTSPOT');
+    expect(hsStep?.status).toBe('FAILED');
+    expect(hsStep?.errorMessage).toContain('المعتمدة عليها');
+    const hsUserStep = steps.find((s) => s.stage === 'USER_PROFILES');
+    expect(hsUserStep?.status).toBe('FAILED');
+    expect(hsUserStep?.errorMessage).toContain('HOTSPOT');
+    expect(flat.some((c) => c.startsWith('/ip/hotspot/'))).toBe(false);
+
+    // Stages unrelated to DNS still ran: this is a partial failure handled in
+    // place, not an uncontrolled execution of dependent work.
+    expect(
+      flat.some((c) => c.startsWith('/ip/firewall/filter/') || c.startsWith('/ip/firewall/mangle/')),
+    ).toBe(true);
+
+    // Fail-closed: the operation never reports success while a required stage
+    // was blocked — post-verification detects the missing NAT/hotspot state.
+    expect(op.status).not.toBe('SUCCEEDED');
+    expect(op.status).not.toBe('COMPLETED');
     expect(DevicesService.activeDeviceOperations.has('dev-1')).toBe(false);
   });
 

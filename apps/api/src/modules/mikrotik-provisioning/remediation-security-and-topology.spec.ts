@@ -37,6 +37,34 @@ function parseWordsAttrs(words: string[]): Record<string, string> {
   return out;
 }
 
+/**
+ * §8 — the identity a fresh duplicate read uses for a failed `/add`.
+ * Mirrors the executor's priority: name > address > comment (bridge+interface
+ * pairs are not synthesised here; they simply yield no identity row).
+ */
+function duplicateIdentityKey(attrs: Record<string, string>): string | undefined {
+  if (attrs.name) return 'name';
+  if (attrs.address) return 'address';
+  if (attrs.comment) return 'comment';
+  return undefined;
+}
+
+/** §8 'other' — a foreign object carrying the same shape but not our identity. */
+function foreignRowFor(attrs: Record<string, string>): Record<string, string> {
+  const key = duplicateIdentityKey(attrs);
+  if (!key) return { '.id': '*intruder' };
+  return { '.id': '*intruder', ...attrs, [key]: `intruder-${attrs[key]}` };
+}
+
+/** §8 'mismatch' — our identity, but a required attribute disagrees. */
+function mutatedRowFor(attrs: Record<string, string>): Record<string, string> {
+  const key = duplicateIdentityKey(attrs);
+  const row: Record<string, string> = { '.id': '*mutant', ...attrs };
+  const target = Object.keys(attrs).find((k) => k !== key && k !== '.id');
+  if (target) row[target] = `wrong-${attrs[target]}`;
+  return row;
+}
+
 function createStatefulTestPrisma() {
   const operations = new Map<string, any>();
   const steps = new Map<string, any>();
@@ -202,11 +230,62 @@ function createStatefulRouterClient(options?: {
   /** Only the discovery read fails; execution-time verification reads still work. */
   ntpDiscoveryReadFails?: boolean;
   ntpAddFailsWith?: string;
+  /**
+   * Stale/racing discovery: `listPools` (planning-time read) reports no pool
+   * while the execution-time `/ip/pool/print` already carries these rows —
+   * the exact precondition that produced `failure: pool with such name exists`.
+   */
+  seedPoolTableForPrint?: Array<{ id: string; name: string; ranges?: string }>;
+  /** Planning-time pool read (discovery) result. Defaults to an empty list. */
+  discoveryPools?: Array<{ id: string; name: string; ranges?: string }>;
+  /**
+   * §8 — planning-time Hotspot Server discovery override. The simulator's
+   * default fallback row (hs-sudafi on bridge-hotspot) models a router that
+   * ALREADY carries our server, so no `/ip/hotspot/add` is ever planned.
+   * Passing `[]` proves ABSENCE while planning (add planned) and, once
+   * execution starts, the router once again reports its servers — mirroring
+   * the stale/racing-discovery premise of `seedPoolTableForPrint`.
+   */
+  discoveryHotspotServers?: any[];
+  /** Forces `/ip/pool/add` to fail with the given RouterOS error wording. */
+  poolAddFailsWith?: string;
+  /** Forces the duplicate-verification `/ip/pool/print` read to fail. */
+  poolPrintFails?: boolean;
+  /**
+   * §8 — execution-time duplicate verification for ANY resource type.
+   * Each entry fails the matching `/add` (basePath, optionally narrowed by a
+   * token that must appear in the command words — used to target ONE of the
+   * three NAT adds) with a real RouterOS duplicate wording. Nothing is
+   * created by the failed command itself: whether the row pre-exists is
+   * decided per state below (see duplicateVerify).
+   */
+  addFailsWith?: Array<{ basePath: string; error: string; where?: string }>;
+  /**
+   * §8 — what the FRESH verification `<base>/print` (issued only after a
+   * duplicate error) returns for that basePath:
+   *   'proved'  -> the exact target row exists with matching identity/attributes
+   *                (the only state that may be reconciled as success),
+   *   'absent'  -> no interception: the real table simply lacks the target
+   *                (fresh proof of absence -> hard failure),
+   *   'other'   -> a DIFFERENT object carries the table (identity mismatch ->
+   *                hard failure, never adopted as ours),
+   *   'mismatch'-> a row carries the SAME identity but a required attribute
+   *                disagrees (mutated identity -> hard failure),
+   *   'unread'  -> the fresh read itself fails (timeout/connection loss) ->
+   *                unknown state, never success.
+   * Armed only once execution has started (first `/add` attempt) so
+   * planning-time discovery reads are never affected.
+   */
+  duplicateVerify?: Record<string, 'proved' | 'absent' | 'other' | 'mismatch' | 'unread'>;
 }) {
   let idSeq = 200;
   let disconnectTriggered = false;
   let executionPhase = false;
   const executedWords: string[][] = [];
+  /** Every `/add` actually sent to the router (attempted, whether it succeeded or failed). */
+  const attemptedAdds: Array<{ path: string; words: string[] }> = [];
+  /** Identity words of the add that failed with a duplicate error, per basePath. */
+  const failedAddAttrs = new Map<string, Record<string, string>>();
   const natRules: any[] = [];
   const mangleRules: any[] = [];
   const filterRules: any[] = [];
@@ -235,6 +314,46 @@ function createStatefulRouterClient(options?: {
       }),
     );
   }
+  // Pool table visible only to execution-time `/ip/pool/print` (see options).
+  if ((options?.seedPoolTableForPrint ?? []).length > 0) {
+    createdByPath.set(
+      '/ip/pool',
+      options!.seedPoolTableForPrint!.map((p) => {
+        const row: Record<string, string> = { '.id': p.id, name: p.name };
+        if (p.ranges !== undefined) row.ranges = p.ranges;
+        return row;
+      }),
+    );
+  }
+
+  /**
+   * Commits an `/add` to the simulator: the raw table row plus every typed
+   * collection mirror. Shared by the normal success path AND the §8 "proved"
+   * duplicate path — a row that pre-exists on the router must be observable
+   * exactly as a real `/add` would have made it (planning-time discovery runs
+   * BEFORE any of this, so idempotent re-planning is unaffected).
+   */
+  const commitAdd = (basePath: string, attrs: Record<string, string>): string => {
+    const ret = `*${idSeq++}`;
+    const row = { '.id': ret, ...attrs };
+    const arr = createdByPath.get(basePath) || [];
+    arr.push(row);
+    createdByPath.set(basePath, arr);
+
+    if (basePath === '/interface/bridge') bridges.push({ id: ret, name: attrs.name, disabled: false });
+    if (basePath === '/ip/address') ipAddresses.push({ id: ret, address: attrs.address, interface: attrs.interface, disabled: false });
+    if (basePath === '/ip/hotspot') hotspots.push({ id: ret, name: attrs.name, interface: attrs.interface, profile: attrs.profile, disabled: false });
+    if (basePath === '/ip/firewall/nat') {
+      natRules.push({ id: ret, chain: attrs.chain, action: attrs.action, outInterface: attrs['out-interface'], srcAddress: attrs['src-address'], comment: attrs.comment, disabled: false });
+    }
+    if (basePath === '/ip/firewall/mangle') {
+      mangleRules.push({ id: ret, chain: attrs.chain, action: attrs.action, comment: attrs.comment, disabled: false });
+    }
+    if (basePath === '/ip/firewall/filter') {
+      filterRules.push({ id: ret, chain: attrs.chain, action: attrs.action, dstPort: attrs['dst-port'], comment: attrs.comment, disabled: false });
+    }
+    return ret;
+  };
 
   const client: any = {
     connect: jest.fn().mockResolvedValue(undefined),
@@ -278,7 +397,7 @@ function createStatefulRouterClient(options?: {
     listWirelessInterfaces: jest.fn().mockResolvedValue([]),
     listWifiInterfaces: jest.fn().mockResolvedValue([]),
     listIpAddresses: jest.fn().mockImplementation(() => Promise.resolve([...ipAddresses])),
-    listPools: jest.fn().mockResolvedValue([]),
+    listPools: jest.fn().mockImplementation(() => Promise.resolve([...(options?.discoveryPools ?? [])])),
     listDhcpClients: jest.fn().mockResolvedValue([
       { id: '*dc1', interface: 'ether1', disabled: false, gateway: '100.64.0.1', status: 'bound' },
     ]),
@@ -308,9 +427,11 @@ function createStatefulRouterClient(options?: {
     }),
     listHotspotServers: jest.fn().mockImplementation(() =>
       Promise.resolve(
-        hotspots.length > 0
-          ? [...hotspots]
-          : [{ id: '*hs1', name: 'hs-sudafi', interface: 'bridge-hotspot', profile: 'hsp-server-sudafi', disabled: false }],
+        options?.discoveryHotspotServers !== undefined && !executionPhase
+          ? [...options.discoveryHotspotServers]
+          : hotspots.length > 0
+            ? [...hotspots]
+            : [{ id: '*hs1', name: 'hs-sudafi', interface: 'bridge-hotspot', profile: 'Mikrotik', disabled: false }],
       ),
     ),
     listHotspotServerProfiles: jest.fn().mockResolvedValue([]),
@@ -371,6 +492,31 @@ function createStatefulRouterClient(options?: {
         if (basePath === '/system/ntp/client/servers' && options?.ntpReadFails) {
           return Promise.reject(new Error('failure: permission denied (NTP read blocked)'));
         }
+        if (basePath === '/ip/pool' && options?.poolPrintFails) {
+          return Promise.reject(new Error('failure: permission denied (pool read blocked)'));
+        }
+        // §8 — execution-time duplicate-verification read (armed only after
+        // execution has started, so planning-time discovery is untouched).
+        // 'proved' and 'absent' deliberately fall through to the real table:
+        // the store IS the fresh proof (the proved row was materialised by the
+        // failed `/add` itself; a non-proved `/add` created nothing).
+        const verifySpec =
+          attemptedAdds.length > 0 ? options?.duplicateVerify?.[basePath] : undefined;
+        if (verifySpec === 'unread') {
+          return Promise.reject(new Error('connection timed out during duplicate verification'));
+        }
+        if (verifySpec === 'other' || verifySpec === 'mismatch') {
+          const storeRows: Array<Record<string, unknown>> = createdByPath.get(basePath) || [];
+          const recorded = failedAddAttrs.get(basePath) ?? {};
+          const verifyRows: Array<Record<string, unknown>> =
+            verifySpec === 'other'
+              ? [...storeRows, foreignRowFor(recorded)]
+              : [...storeRows, mutatedRowFor(recorded)];
+          return Promise.resolve([
+            ...verifyRows.map((r) => ({ type: '!re', attributes: r })),
+            { type: '!done', attributes: {} },
+          ]);
+        }
         const rows = createdByPath.get(basePath) || [];
         return Promise.resolve([
           ...rows.map((r) => ({ type: '!re', attributes: r })),
@@ -400,6 +546,26 @@ function createStatefulRouterClient(options?: {
 
       if (cmd.endsWith('/add')) {
         const basePath = cmd.replace(/\/add$/, '');
+        attemptedAdds.push({ path: cmd, words: [...words] });
+        // §8 — the row pre-exists outside this execution: the `/add` fails with
+        // a real RouterOS duplicate wording. Whether that duplicate is OURS is
+        // decided only by the fresh verification read (see duplicateVerify).
+        const dupFailure = options?.addFailsWith?.find(
+          (f) => f.basePath === basePath && (!f.where || words.some((w) => w.includes(f.where!))),
+        );
+        if (dupFailure) {
+          failedAddAttrs.set(basePath, { ...attrs });
+          // 'proved' — the target really pre-exists with matching identity and
+          // attributes: materialise it exactly as a real `/add` would have, so
+          // the fresh read and the post-provisioning verification observe it.
+          if (options?.duplicateVerify?.[basePath] === 'proved') {
+            commitAdd(basePath, attrs);
+          }
+          return Promise.reject(new Error(dupFailure.error));
+        }
+        if (basePath === '/ip/pool' && options?.poolAddFailsWith) {
+          return Promise.reject(new Error(options.poolAddFailsWith));
+        }
         if (basePath === '/system/ntp/client/servers') {
           if (options?.ntpAddFailsWith) {
             return Promise.reject(new Error(options.ntpAddFailsWith));
@@ -409,24 +575,7 @@ function createStatefulRouterClient(options?: {
             return Promise.reject(new Error('failure: duplicate address'));
           }
         }
-        const ret = `*${idSeq++}`;
-        const row = { '.id': ret, ...attrs };
-        const arr = createdByPath.get(basePath) || [];
-        arr.push(row);
-        createdByPath.set(basePath, arr);
-
-        if (basePath === '/interface/bridge') bridges.push({ id: ret, name: attrs.name, disabled: false });
-        if (basePath === '/ip/address') ipAddresses.push({ id: ret, address: attrs.address, interface: attrs.interface, disabled: false });
-        if (basePath === '/ip/hotspot') hotspots.push({ id: ret, name: attrs.name, interface: attrs.interface, profile: attrs.profile, disabled: false });
-        if (basePath === '/ip/firewall/nat') {
-          natRules.push({ id: ret, chain: attrs.chain, action: attrs.action, outInterface: attrs['out-interface'], srcAddress: attrs['src-address'], comment: attrs.comment, disabled: false });
-        }
-        if (basePath === '/ip/firewall/mangle') {
-          mangleRules.push({ id: ret, chain: attrs.chain, action: attrs.action, comment: attrs.comment, disabled: false });
-        }
-        if (basePath === '/ip/firewall/filter') {
-          filterRules.push({ id: ret, chain: attrs.chain, action: attrs.action, dstPort: attrs['dst-port'], comment: attrs.comment, disabled: false });
-        }
+        const ret = commitAdd(basePath, attrs);
 
         if (options?.disconnectOnceOnAdd && !disconnectTriggered && basePath === '/ip/pool') {
           disconnectTriggered = true;
@@ -1122,6 +1271,397 @@ describe('NTP Duplicate Address: execution-time verification on the ROS7 servers
     expect(['FAILED', 'ROLLED_BACK']).toContain(op.status);
     expect(op.failureReason).toContain('not permitted');
     expect(op.failureReason).not.toContain('duplicate address');
+  });
+});
+
+/**
+ * Regressions for the PRODUCTION defect: `failure: pool with such name exists`
+ * on `/ip/pool/add =name=HOTSPOT ...` during CLEAN_SETUP.
+ *
+ * Two independent guards are exercised here:
+ *  1. planning — the add is emitted only when the pool list was read and the
+ *     pool proven absent (a re-run with the pool present emits nothing);
+ *  2. execution — if a duplicate still arrives (stale/racing discovery) it is
+ *     classified AND reconciled with a fresh `/ip/pool/print`: verified
+ *     duplicates are skipped, unproven ones stay hard failures.
+ */
+describe('IP Pool duplicate (`failure: pool with such name exists`): planning gating + fresh-read verification', () => {
+  const user = { id: 'u1', email: 'a@b.c', role: 'TENANT_ADMIN', tenantId: 'tenant-1' } as any;
+  const POOL_RANGE = '172.16.50.10-172.16.50.254';
+
+  const poolDto = (): AutoProvisionConfigDto =>
+    makePreviewDto({ lan: { ...makePreviewDto().lan, poolRange: POOL_RANGE } });
+
+  const applyPoolPlan = async (
+    h: ReturnType<typeof makeHarness>,
+    dto: AutoProvisionConfigDto = poolDto(),
+  ) => {
+    const preview = await h.facade.buildPreview('tenant-1', 'dev-1', dto, user);
+    const applyDto = {
+      ...dto,
+      confirmPlan: true,
+      confirmWanChange: true,
+      createPreBackup: true,
+      executionMode: 'CLOUD',
+      planToken: preview.planToken,
+    } as StartAutoProvisioningDto;
+    return h.facade.applyProvisioning('tenant-1', 'dev-1', applyDto, user, { asyncExecution: false });
+  };
+
+  const poolAdds = (h: { executedWords: string[][] }) =>
+    h.executedWords.filter((w) => w[0] === '/ip/pool/add');
+
+  const poolCommandLog = (h: { prisma: { commandLogs: Map<string, any> } }) =>
+    [...h.prisma.commandLogs.values()].find((row) =>
+      String(row.commandMasked ?? '').includes('/ip/pool/add'),
+    );
+
+  it('existing matching pool: CLEAN_SETUP plans and executes no pool add at all (idempotent re-run)', async () => {
+    const h = makeHarness({
+      discoveryPools: [{ id: '*p1', name: 'HOTSPOT', ranges: POOL_RANGE }],
+    });
+
+    const op = await applyPoolPlan(h);
+
+    expect(op.status).toBe('COMPLETED');
+    expect(poolAdds(h)).toHaveLength(0);
+    expect(h.executedWords.filter((w) => w[0] === '/ip/pool/set')).toHaveLength(0);
+    expect(String(op.failureReason ?? '')).not.toContain('pool with such name exists');
+  });
+
+  it('stale discovery + duplicate at execution: skipped ONLY after a fresh read proves the pool exists', async () => {
+    const h = makeHarness({
+      // Discovery said "no pool" (so the add was planned), but the router
+      // already carries it when the command actually runs.
+      poolAddFailsWith: 'failure: pool with such name exists',
+      seedPoolTableForPrint: [{ id: '*p1', name: 'HOTSPOT', ranges: POOL_RANGE }],
+    });
+
+    const op = await applyPoolPlan(h);
+
+    // The add was genuinely attempted — the stale plan did reach the router.
+    expect(poolAdds(h)).toHaveLength(1);
+
+    const poolLog = poolCommandLog(h);
+    expect(poolLog?.status).toBe('SKIPPED');
+    expect(poolLog?.routerResponse).toBe('ALREADY_EXISTS_VERIFIED');
+    expect(String(poolLog?.errorMessage)).toContain('POOL_WITH_SUCH_NAME_EXISTS');
+    expect(String(poolLog?.errorMessage)).toContain('failure: pool with such name exists');
+    expect(String(poolLog?.errorMessage)).toContain('تم التحقق الفعلي');
+
+    // Reconciliation, not a fabricated success: zero failed commands and no
+    // "not considered a success" failure text.
+    expect(op.failedCommands).toBe(0);
+    expect(String(op.failureReason ?? '')).not.toContain('لم يُعتبر نجاحاً');
+    expect(op.status).toBe('COMPLETED');
+  });
+
+  it('duplicate but the pool is NOT on the router: hard failure, never treated as success', async () => {
+    const h = makeHarness({ poolAddFailsWith: 'failure: pool with such name exists' });
+
+    const op = await applyPoolPlan(h);
+
+    expect(poolAdds(h)).toHaveLength(1);
+    expect(['FAILED', 'ROLLED_BACK']).toContain(op.status);
+    expect(String(op.failureReason)).toContain('POOL_WITH_SUCH_NAME_EXISTS');
+    expect(String(op.failureReason)).toContain('لم يُعتبر نجاحاً');
+    expect(String(op.failureReason)).toContain('failure: pool with such name exists');
+    expect(op.failedCommands).toBeGreaterThan(0);
+  });
+
+  it('duplicate but the verification read fails: unknown state stays a hard failure', async () => {
+    const h = makeHarness({
+      poolAddFailsWith: 'failure: pool with such name exists',
+      poolPrintFails: true,
+    });
+
+    const op = await applyPoolPlan(h);
+
+    expect(['FAILED', 'ROLLED_BACK']).toContain(op.status);
+    expect(String(op.failureReason)).toContain('تعذر التحقق من حالة الراوتر');
+    expect(String(op.failureReason)).toContain('لم يُعتبر نجاحاً');
+    expect(op.failedCommands).toBeGreaterThan(0);
+  });
+
+  it('a genuine (non-duplicate) pool failure still surfaces the original RouterOS error', async () => {
+    const h = makeHarness({ poolAddFailsWith: 'failure: not permitted (need write)' });
+
+    const op = await applyPoolPlan(h);
+
+    expect(['FAILED', 'ROLLED_BACK']).toContain(op.status);
+    expect(String(op.failureReason)).toContain('not permitted');
+    expect(String(op.failureReason)).not.toContain('لم يُعتبر نجاحاً');
+    expect(String(op.failureReason)).not.toContain('POOL_WITH_SUCH_NAME_EXISTS');
+  });
+});
+
+// =====================================================================================
+// §8 — EXECUTION-TIME DUPLICATE VERIFICATION, per resource type.
+//
+// A RouterOS duplicate error is never "already exists = success": every failed
+// `/add` is reconciled against a FRESH read of its own collection, and only
+// fresh proof of the exact target (existence + identifying attributes) may be
+// recorded as success. Absent / foreign / mutated-identity / unread states stay
+// hard failures that preserve the original RouterOS error, and a timeout on the
+// verification read never becomes success. Force-DNS UDP and TCP are verified
+// independently of each other.
+// =====================================================================================
+describe('§8 execution-time duplicate verification (fresh re-read per resource type)', () => {
+  const user = { id: 'u1', email: 'a@b.c', role: 'TENANT_ADMIN', tenantId: 'tenant-1' } as any;
+
+  const applyPlan = async (
+    h: ReturnType<typeof makeHarness>,
+    dto: AutoProvisionConfigDto = makePreviewDto(),
+  ) => {
+    const preview = await h.facade.buildPreview('tenant-1', 'dev-1', dto, user);
+    const applyDto = {
+      ...dto,
+      confirmPlan: true,
+      confirmWanChange: true,
+      createPreBackup: true,
+      executionMode: 'CLOUD',
+      planToken: preview.planToken,
+    } as StartAutoProvisioningDto;
+    return h.facade.applyProvisioning('tenant-1', 'dev-1', applyDto, user, { asyncExecution: false });
+  };
+
+  const addLogFor = (h: ReturnType<typeof makeHarness>, addCmd: string, where?: string) => {
+    const rows = [...h.prisma.commandLogs.values()].filter((row) =>
+      String(row.commandMasked ?? '').includes(addCmd),
+    );
+    return where ? rows.find((row) => String(row.commandMasked ?? '').includes(where)) : rows[0];
+  };
+
+  type DupCase = {
+    key: string;
+    label: string;
+    basePath: string;
+    addCmd: string;
+    duplicateError: string;
+    where?: string;
+    harness?: Parameters<typeof makeHarness>[0];
+  };
+
+  const DUP_CASES: DupCase[] = [
+    {
+      key: 'dhcpServer',
+      label: 'DHCP Server',
+      basePath: '/ip/dhcp-server',
+      addCmd: '/ip/dhcp-server/add',
+      duplicateError: 'failure: dhcp server with such name exists',
+    },
+    {
+      key: 'dhcpNetwork',
+      label: 'DHCP Network',
+      basePath: '/ip/dhcp-server/network',
+      addCmd: '/ip/dhcp-server/network/add',
+      duplicateError: 'failure: network with such name exists',
+    },
+    {
+      key: 'natMasquerade',
+      label: 'NAT masquerade',
+      basePath: '/ip/firewall/nat',
+      addCmd: '/ip/firewall/nat/add',
+      duplicateError: 'failure: rule with such comment already exists',
+      // Three NAT adds share this basePath — target the masquerade rule.
+      where: 'SudaFi NAT Masquerade',
+    },
+    {
+      key: 'mangleRule',
+      label: 'Mangle rule',
+      basePath: '/ip/firewall/mangle',
+      addCmd: '/ip/firewall/mangle/add',
+      duplicateError: 'failure: rule with such comment already exists',
+    },
+    {
+      key: 'filterRule',
+      label: 'Filter rule',
+      basePath: '/ip/firewall/filter',
+      addCmd: '/ip/firewall/filter/add',
+      duplicateError: 'failure: rule with such comment already exists',
+    },
+    {
+      key: 'hsProfile',
+      label: 'Hotspot Server Profile',
+      basePath: '/ip/hotspot/profile',
+      addCmd: '/ip/hotspot/profile/add',
+      duplicateError: 'failure: user profile with such name exists',
+    },
+    {
+      key: 'hsServer',
+      label: 'Hotspot Server',
+      basePath: '/ip/hotspot',
+      addCmd: '/ip/hotspot/add',
+      duplicateError: 'failure: server with such name exists',
+      // The simulator's default discovery already carries our server, so no
+      // `/ip/hotspot/add` would ever be planned: prove absence while planning.
+      harness: { discoveryHotspotServers: [] },
+    },
+  ];
+
+  const STATES = ['proved', 'absent', 'other', 'mismatch', 'unread'] as const;
+
+  it.each(DUP_CASES.flatMap((c) => STATES.map((state) => ({ ...c, state }))))(
+    '§8 — $label ($key): duplicate error + fresh read "$state"',
+    async ({ basePath, addCmd, duplicateError, where, harness, state }) => {
+      const h = makeHarness({
+        ...harness,
+        addFailsWith: [{ basePath, error: duplicateError, where }],
+        duplicateVerify: { [basePath]: state },
+      });
+
+      const op = await applyPlan(h);
+
+      // The stale plan really reached the router — the target add was attempted.
+      const targetAdds = h.executedWords.filter(
+        (w) => w[0] === addCmd && (!where || w.some((x) => x.includes(where))),
+      );
+      expect(targetAdds).toHaveLength(1);
+      const log = addLogFor(h, addCmd, where);
+      expect(log).toBeDefined();
+
+      if (state === 'proved') {
+        // Fresh proof of the exact target → reconciled as success, with the
+        // original duplicate wording preserved in the command log.
+        expect(log?.status).toBe('SKIPPED');
+        expect(log?.routerResponse).toBe('ALREADY_EXISTS_VERIFIED');
+        expect(String(log?.errorMessage)).toContain(duplicateError);
+        expect(String(log?.errorMessage)).toContain('تم التحقق الفعلي');
+        expect(op.failedCommands).toBe(0);
+        expect(String(op.failureReason ?? '')).not.toContain('لم يُعتبر نجاحاً');
+        expect(op.status).toBe('COMPLETED');
+        // The pre-existing row is never rewritten, re-added or removed.
+        expect(h.executedWords.some((w) => w[0] === `${basePath}/set`)).toBe(false);
+        expect(h.executedWords.some((w) => w[0] === `${basePath}/remove`)).toBe(false);
+      } else {
+        // No fresh proof → NEVER success; the original RouterOS error survives.
+        expect(op.status).not.toBe('COMPLETED');
+        expect(['FAILED', 'ROLLED_BACK']).toContain(op.status);
+        expect(String(op.failureReason)).toContain('لم يُعتبر نجاحاً');
+        expect(String(op.failureReason)).toContain(duplicateError);
+        expect(op.failedCommands).toBeGreaterThan(0);
+        expect(log?.status).toBe('FAILED');
+        if (state === 'unread') {
+          expect(String(op.failureReason)).toContain('تعذر التحقق من حالة الراوتر');
+        }
+      }
+    },
+  );
+
+  // ------------------------------------------------------------------
+  // §8/§5 — Force-DNS UDP and TCP are verified INDEPENDENTLY: proving one
+  // rule must never mask the other, and each failure stands on its own.
+  // ------------------------------------------------------------------
+  it('§8 Force-DNS UDP/TCP: a proved UDP duplicate does not stop the TCP rule — both end up present', async () => {
+    const h = makeHarness({
+      addFailsWith: [
+        {
+          basePath: '/ip/firewall/nat',
+          error: 'failure: rule with such comment already exists',
+          where: 'SudaFi_Force_DNS_UDP',
+        },
+      ],
+      duplicateVerify: { '/ip/firewall/nat': 'proved' },
+    });
+
+    const op = await applyPlan(h);
+
+    // masquerade + UDP + TCP were all attempted.
+    expect(h.executedWords.filter((w) => w[0] === '/ip/firewall/nat/add')).toHaveLength(3);
+
+    const udpLog = addLogFor(h, '/ip/firewall/nat/add', 'SudaFi_Force_DNS_UDP');
+    const tcpLog = addLogFor(h, '/ip/firewall/nat/add', 'SudaFi_Force_DNS_TCP');
+    expect(udpLog?.status).toBe('SKIPPED');
+    expect(udpLog?.routerResponse).toBe('ALREADY_EXISTS_VERIFIED');
+    expect(tcpLog?.status).toBe('SUCCESS');
+
+    // UDP pre-existed (proved), TCP was really created — both present.
+    const natRules = await h.client.listNatRules();
+    expect(natRules.some((r: any) => r.comment === 'SudaFi_Force_DNS_UDP')).toBe(true);
+    expect(natRules.some((r: any) => r.comment === 'SudaFi_Force_DNS_TCP')).toBe(true);
+    expect(op.status).toBe('COMPLETED');
+    expect(op.failedCommands).toBe(0);
+  });
+
+  it('§8 Force-DNS UDP/TCP: an unproven TCP duplicate fails ONLY the TCP rule — UDP stays a real success', async () => {
+    const h = makeHarness({
+      addFailsWith: [
+        {
+          basePath: '/ip/firewall/nat',
+          error: 'failure: rule with such comment already exists',
+          where: 'SudaFi_Force_DNS_TCP',
+        },
+      ],
+      duplicateVerify: { '/ip/firewall/nat': 'absent' },
+    });
+
+    const op = await applyPlan(h);
+
+    // All three NAT adds were attempted: masquerade + UDP succeeded, the TCP
+    // duplicate failed — and that single failure failed the whole run.
+    expect(h.executedWords.filter((w) => w[0] === '/ip/firewall/nat/add')).toHaveLength(3);
+
+    const udpLog = addLogFor(h, '/ip/firewall/nat/add', 'SudaFi_Force_DNS_UDP');
+    const tcpLog = addLogFor(h, '/ip/firewall/nat/add', 'SudaFi_Force_DNS_TCP');
+    expect(udpLog?.status).toBe('SUCCESS');
+    expect(tcpLog?.status).toBe('FAILED');
+
+    // One unproven duplicate fails the run — it never becomes a partial success.
+    expect(op.status).not.toBe('COMPLETED');
+    expect(['FAILED', 'ROLLED_BACK']).toContain(op.status);
+    expect(String(op.failureReason)).toContain('failure: rule with such comment already exists');
+    expect(String(op.failureReason)).toContain('لم يُعتبر نجاحاً');
+    expect(op.failedCommands).toBeGreaterThan(0);
+  });
+
+  // ------------------------------------------------------------------
+  // §8/§4 — repeated execution: after a proved duplicate run, re-planning
+  // and re-executing the same configuration emits NO new add for the
+  // collections that were reconciled (no duplicate commands, no rewrites).
+  // ------------------------------------------------------------------
+  it('§8 repeated execution: a proved-duplicate run is re-planned and re-executed without new adds', async () => {
+    const h = makeHarness({
+      addFailsWith: [
+        { basePath: '/ip/firewall/nat', error: 'failure: rule with such comment already exists' },
+        { basePath: '/ip/firewall/mangle', error: 'failure: rule with such comment already exists' },
+        { basePath: '/ip/firewall/filter', error: 'failure: rule with such comment already exists' },
+        { basePath: '/ip/hotspot', error: 'failure: server with such name exists' },
+      ],
+      duplicateVerify: {
+        '/ip/firewall/nat': 'proved',
+        '/ip/firewall/mangle': 'proved',
+        '/ip/firewall/filter': 'proved',
+        '/ip/hotspot': 'proved',
+      },
+      discoveryHotspotServers: [],
+    });
+
+    const first = await applyPlan(h);
+    expect(first.status).toBe('COMPLETED');
+
+    const offset = h.executedWords.length;
+
+    const second = await applyPlan(h);
+    expect(second.status).toBe('COMPLETED');
+
+    const secondRunAdds = h.executedWords.slice(offset).filter((w) => w[0].endsWith('/add'));
+    // The firewall/hotspot-server collections were proven present at
+    // planning-time on the second run: nothing is added again.
+    expect(
+      secondRunAdds.filter((w) =>
+        [
+          '/ip/firewall/nat/add',
+          '/ip/firewall/mangle/add',
+          '/ip/firewall/filter/add',
+          '/ip/hotspot/add',
+        ].includes(w[0]),
+      ),
+    ).toHaveLength(0);
+    // ...and nothing that already exists is rewritten or removed.
+    expect(h.executedWords.some((w) => w[0] === '/ip/firewall/nat/set')).toBe(false);
+    expect(h.executedWords.some((w) => w[0] === '/ip/firewall/mangle/set')).toBe(false);
+    expect(h.executedWords.some((w) => w[0] === '/ip/firewall/filter/set')).toBe(false);
+    expect(h.executedWords.some((w) => w[0] === '/ip/hotspot/set')).toBe(false);
   });
 });
 

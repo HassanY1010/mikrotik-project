@@ -10,6 +10,7 @@ import type {
   PlannedCommandSpec,
   PlannedProvisioningStage,
   ProvisioningStageId,
+  ResourceResolutionIssue,
 } from '../interfaces/auto-provisioning.interface';
 import { RouterCompatibilityService } from './router-compatibility.service';
 import { ProvisioningValidatorService } from './provisioning-validator.service';
@@ -80,6 +81,8 @@ export class ConfigurationPlannerService {
 
     const stages: PlannedProvisioningStage[] = [];
     let nextCmdOrder = 1;
+    // Fail-closed resource resolution issues collected by the adapters.
+    const resolutionIssues: ResourceResolutionIssue[] = [];
 
     const pushStage = (params: {
       stepOrder: number;
@@ -184,7 +187,7 @@ export class ConfigurationPlannerService {
     };
 
     const bridgeName = (config.lan.bridgeName || 'bridge-hotspot').trim();
-    const adapterCtx = { config, discovery, capabilities, startOrder: nextCmdOrder };
+    const adapterCtx = { config, discovery, capabilities, startOrder: nextCmdOrder, resolutionIssues };
 
     // 1. WAN
     pushStage({
@@ -404,6 +407,23 @@ export class ConfigurationPlannerService {
 
     const blockedReasons = [...validation.errors, ...managementSafety.blockedReasons];
     const warnings = [...validation.warnings];
+    // Resource resolution issues are hard blocks: an unknown discovery read or
+    // an unresolved conflict must stop the plan before any command executes.
+    for (const issue of resolutionIssues) {
+      const prefix = issue.kind === 'DISCOVERY_UNKNOWN' ? '[اكتشاف غير مكتمل]' : '[تعارض صريح]';
+      blockedReasons.push(
+        `${prefix} ${issue.resourceType} (${issue.identifier}): ${issue.message}`,
+      );
+      warnings.push({
+        code: issue.kind === 'DISCOVERY_UNKNOWN' ? 'DISCOVERY_UNKNOWN_RESOURCE' : 'RESOURCE_CONFLICT',
+        severity: 'CRITICAL',
+        message: `${issue.resourceType} (${issue.identifier}): ${issue.message}`,
+        suggestedAction:
+          issue.kind === 'DISCOVERY_UNKNOWN'
+            ? 'أعد فحص الراوتر للحصول على قراءة مكتملة ثم أعد المعاينة.'
+            : 'راجع التعارض وحلّه يدوياً أو استخدم تدفق الاستبدال الصريح قبل المتابعة.',
+      });
+    }
     for (const mw of managementSafety.warnings) {
       warnings.push({ code: 'MANAGEMENT_NOTICE', severity: 'WARNING', message: mw });
     }
@@ -486,6 +506,7 @@ export class ConfigurationPlannerService {
       totalPlannedCommands,
       canProceed: blockedReasons.length === 0 && totalPlannedCommands > 0,
       blockedReasons,
+      resolutionIssues,
       warnings,
       requiresBackup: true,
       createdAt: now.toISOString(),

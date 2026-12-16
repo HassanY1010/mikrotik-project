@@ -12,6 +12,10 @@ import type {
   RouterHotspotServerItem,
 } from '../../../core/mikrotik/interfaces/mikrotik-client.interface';
 import { computeAuthoritativeSnapshotHash } from '../../../core/security/snapshot-integrity.util';
+import {
+  normalizeCollectionReads,
+  type CollectionReadMap,
+} from '../../../core/discovery/collection-read.util';
 import { resolveActiveDefaultRoutesEgress } from '../utils/topology-helpers.util';
 import type {
   DiscoveredDeviceMetadata,
@@ -144,6 +148,9 @@ export class RouterDiscoveryEngineService {
     const failedCoreQueries: string[] = [];
     const failedOptionalQueries: string[] = [];
     const completenessWarnings: string[] = [];
+    // Authoritative per-collection read state: only 'OK' collections may later
+    // authorize proving that a unique resource is absent.
+    const collectionReads: Record<string, 'OK' | 'FAILED' | 'NOT_READ'> = {};
 
     const runTimedQuery = async <T>(
       queryName: string,
@@ -153,6 +160,7 @@ export class RouterDiscoveryEngineService {
       timeoutMs = 8000,
     ): Promise<T> => {
       if (!fn) {
+        collectionReads[queryName] = 'NOT_READ';
         if (critical) {
           failedCoreQueries.push(queryName);
           completenessWarnings.push(`العميل الحالي لا يدعم استعلام الشبكة الأساسي (${queryName}).`);
@@ -160,14 +168,17 @@ export class RouterDiscoveryEngineService {
         return fallback;
       }
       try {
-        return await Promise.race([
+        const result = await Promise.race([
           fn(),
           new Promise<T>((_, reject) =>
             setTimeout(() => reject(new Error(`Timeout (${timeoutMs}ms)`)), timeoutMs),
           ),
         ]);
+        collectionReads[queryName] = 'OK';
+        return result;
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
+        collectionReads[queryName] = 'FAILED';
         this.logger.warn(
           `[Discovery] ${critical ? 'CORE' : 'Optional'} query "${queryName}" failed: ${errMsg}`,
         );
@@ -211,6 +222,7 @@ export class RouterDiscoveryEngineService {
       queueTypes,
       schedulers,
       existingBackups,
+      activeHotspotSessions,
     ] = await Promise.all([
       runTimedQuery(
         'systemResource',
@@ -258,6 +270,16 @@ export class RouterDiscoveryEngineService {
       runTimedQuery('queueTypes', client.listQueueTypes ? () => client.listQueueTypes!() : undefined, [], false),
       runTimedQuery('schedulers', client.listSchedulers ? () => client.listSchedulers!() : undefined, [], false),
       runTimedQuery('existingBackups', client.listBackups ? () => client.listBackups!() : undefined, [], false),
+      // Active Hotspot sessions: gates the CLEAN_SETUP foreign-server cleanup
+      // downstream (only a proven-zero read may authorise a removal). Optional
+      // and non-critical: a failed read leaves the collection FAILED (never a
+      // fake "0 sessions"), and the report itself still builds.
+      runTimedQuery(
+        'activeHotspotSessions',
+        client.listActiveSessions ? () => client.listActiveSessions() : undefined,
+        [],
+        false,
+      ),
     ]);
 
     if (failedCoreQueries.length > 0) {
@@ -309,6 +331,14 @@ export class RouterDiscoveryEngineService {
       : undefined;
     const ntpServersReadFailed =
       osFamily === 'ROS7' && failedOptionalQueries.includes('ntpServers');
+
+    // Active Hotspot sessions: the count is recorded ONLY for a proven 'OK'
+    // read — a FAILED/absent read stays undefined so no consumer can mistake
+    // "could not read" for "nobody is connected" (fail-closed cleanup gate).
+    const activeHotspotSessionsCount =
+      collectionReads['activeHotspotSessions'] === 'OK' && Array.isArray(activeHotspotSessions)
+        ? activeHotspotSessions.length
+        : undefined;
 
     const deviceMetadata: DiscoveredDeviceMetadata = {
       deviceId: meta.id,
@@ -378,11 +408,13 @@ export class RouterDiscoveryEngineService {
       existingBackups,
       ntpServers,
       ntpServersReadFailed,
+      activeHotspotSessionsCount,
       discoveryCompleteness: {
         isComplete: failedCoreQueries.length === 0,
         failedCoreQueries,
         failedOptionalQueries,
         warnings: completenessWarnings,
+        collectionReads,
       },
       wanRoleAmbiguous: roleAnalysis.wanRoleAmbiguous,
       suggestedWanInterface: roleAnalysis.suggestedWanInterface,
@@ -463,6 +495,85 @@ export class RouterDiscoveryEngineService {
     // A snapshot without the field means UNKNOWN state on ROS7 (never "no servers").
     const ntpServers = Array.isArray(snapshot.ntpServers) ? snapshot.ntpServers : undefined;
     const identity = snapshot.identity || meta.name;
+
+    // Per-collection read state for the client-snapshot path. Precedence:
+    //  1. explicit `collectionReads` metadata (authoritative, newest clients);
+    //  2. a client-declared incomplete snapshot with no metadata -> nothing is
+    //     provable (management analysis blocked via clientSnapshotIncomplete);
+    //  3. legacy snapshots -> infer strictly from field presence (a missing
+    //     field is NEVER treated as proven absence).
+    const explicitReads = normalizeCollectionReads((snapshot as any)?.collectionReads);
+    const snapshotIncomplete = (snapshot as any)?.isComplete === false;
+    const trackedCollections = [
+      'systemResource',
+      'interfaces',
+      'bridges',
+      'bridgePorts',
+      'vlans',
+      'ipAddresses',
+      'routes',
+      'dhcpClients',
+      'pools',
+      'dhcpServers',
+      'dhcpNetworks',
+      'natRules',
+      'mangleRules',
+      'filterRules',
+      'hotspotServers',
+      'hotspotServerProfiles',
+      'hotspotUserProfiles',
+      // PPPoE read state: gates the smart PPPoE planning path (only an 'OK'
+      // read may prove the router has no PPPoE client). Deliberately NOT in
+      // coreQueryKeys — a failed PPPoE read blocks only the PPPoE flow, not
+      // the whole discovery report.
+      'pppoeClients',
+      // Active Hotspot sessions: gates the CLEAN_SETUP foreign-server cleanup
+      // (only a proven 'OK' + zero read may authorise a removal). Like PPPoE,
+      // deliberately NOT in coreQueryKeys — an unreadable sessions table must
+      // withhold destructive cleanup, never the whole report.
+      'activeHotspotSessions',
+    ] as const;
+    const collectionReads: CollectionReadMap = {};
+    if (explicitReads) {
+      for (const key of trackedCollections) {
+        collectionReads[key] = explicitReads[key] ?? 'NOT_READ';
+      }
+      // Carry any extra keys the client reported (forward compatibility).
+      for (const [key, state] of Object.entries(explicitReads)) {
+        if (!(key in collectionReads)) collectionReads[key] = state;
+      }
+    } else if (snapshotIncomplete) {
+      // Incomplete snapshot without per-collection detail: no creation may be
+      // authorized from it, and management analysis must be blocked explicitly.
+      collectionReads['clientSnapshotIncomplete'] = 'FAILED';
+    } else {
+      for (const key of trackedCollections) {
+        collectionReads[key] = Array.isArray((snapshot as any)?.[key]) ? 'OK' : 'NOT_READ';
+      }
+    }
+    const coreQueryKeys = new Set<string>([
+      'systemResource',
+      'interfaces',
+      'bridges',
+      'bridgePorts',
+      'vlans',
+      'ipAddresses',
+      'routes',
+      'dhcpClients',
+      'clientSnapshotIncomplete',
+    ]);
+    const failedCoreQueries = Object.entries(collectionReads)
+      .filter(([key, state]) => state === 'FAILED' && coreQueryKeys.has(key))
+      .map(([key]) => key);
+    const failedOptionalQueries = Object.entries(collectionReads)
+      .filter(([key, state]) => state === 'FAILED' && !coreQueryKeys.has(key))
+      .map(([key]) => key);
+    const completenessWarnings = Object.entries(collectionReads)
+      .filter(([, state]) => state === 'FAILED')
+      .map(
+        ([key]) =>
+          `تعذر جلب (${key}) من اللقطة المرسلة — الحالة غير معروفة ولن تُستخدم لإنشاء عناصر جديدة.`,
+      );
 
     const { osFamily, majorVersion, minorVersion } = this.capabilityService.parseRouterOsVersion(
       resource.version || meta.rosVersion || '7.15',
@@ -547,11 +658,18 @@ export class RouterDiscoveryEngineService {
       existingBackups,
       ntpServers,
       ntpServersReadFailed: capabilities.osFamily === 'ROS7' && ntpServers === undefined,
+      // Client-reported sessions count: present only when the client carried
+      // a proven read (invariant documented on the report field).
+      activeHotspotSessionsCount:
+        typeof snapshot?.activeHotspotSessionsCount === 'number'
+          ? snapshot.activeHotspotSessionsCount
+          : undefined,
       discoveryCompleteness: {
-        isComplete: true,
-        failedCoreQueries: [],
-        failedOptionalQueries: [],
-        warnings: [],
+        isComplete: failedCoreQueries.length === 0,
+        failedCoreQueries,
+        failedOptionalQueries,
+        warnings: completenessWarnings,
+        collectionReads,
       },
       wanRoleAmbiguous: roleAnalysis.wanRoleAmbiguous,
       suggestedWanInterface: roleAnalysis.suggestedWanInterface,

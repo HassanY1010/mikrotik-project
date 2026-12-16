@@ -13,6 +13,20 @@ import {
   isValidRouterOsId,
   isValidIpv4Cidr,
 } from '../../../core/security/snapshot-integrity.util';
+import {
+  normalizeCollectionReads,
+  resolveSnapshotCollectionRead,
+  type CollectionReadMap,
+  type CollectionReadState,
+} from '../../../core/discovery/collection-read.util';
+// Reused (never re-implemented) range semantics: the advanced path must
+// classify overlaps and range equality exactly like the smart path.
+import {
+  findOverlappingPool,
+  parseRouterOsRangeList,
+  routerOsRangesEqual,
+} from '../../../core/mikrotik/ip-range.util';
+import { classifyRouterOsDuplicateError } from '../../../core/mikrotik/routeros-error.util';
 import { PrismaService } from '../../../core/database/prisma.service';
 import { MikrotikClientFactory } from '../../../core/mikrotik/mikrotik-client.factory';
 import { EncryptionService } from '../../../core/security/encryption.service';
@@ -181,6 +195,12 @@ export class RouterProvisioningService {
       filterRules: normalizeArray(raw?.filterRules),
       hotspotUserProfiles: normalizeArray(raw?.hotspotUserProfiles),
       pools: normalizeArray(raw?.pools ?? raw?.ipPools),
+      // Explicit PPPoE evidence carried through every snapshot path (live
+      // discovery, cached snapshot, client-posted snapshot). A legacy input
+      // WITHOUT the field stays NOT_READ in `collectionReads` (resolved from
+      // the original input below) — the empty array here is never treated as
+      // a proven empty collection because readers consult the read state.
+      pppoeClients: normalizeArray(raw?.pppoeClients),
       dhcpNetworks: normalizeArray(raw?.dhcpNetworks),
       hotspotServerProfiles: normalizeArray(raw?.hotspotServerProfiles ?? raw?.hotspotProfiles),
       dns: raw?.dns && typeof raw.dns === 'object' ? raw.dns : undefined,
@@ -195,7 +215,66 @@ export class RouterProvisioningService {
         typeof raw?.activeHotspotSessionsCount === 'number' ? raw.activeHotspotSessionsCount : undefined,
       activeDhcpLeasesCount:
         typeof raw?.activeDhcpLeasesCount === 'number' ? raw.activeDhcpLeasesCount : undefined,
+      collectionReads: this.resolveSnapshotCollectionReads(raw),
     };
+  }
+
+  /** Collections whose read state gates unique-resource creation decisions. */
+  private static readonly SNAPSHOT_COLLECTION_KEYS = [
+    'interfaces',
+    'bridges',
+    'bridgePorts',
+    'ipAddresses',
+    'dhcpClients',
+    'dhcpServers',
+    'dhcpNetworks',
+    'natRules',
+    'mangleRules',
+    'filterRules',
+    'routes',
+    'pools',
+    'hotspotServers',
+    'hotspotServerProfiles',
+    'hotspotUserProfiles',
+    // PPPoE read state gates the smart PPPoE planning path (see
+    // base-routeros.adapter): only an 'OK' read may prove the router has no
+    // PPPoE client, so a snapshot without this key can never authorize an add.
+    'pppoeClients',
+    // Active Hotspot sessions read state gates the smart CLEAN_SETUP
+    // foreign-server cleanup: only a proven 'OK' read carrying a zero count
+    // may authorise removing a foreign Hotspot server (never on "unread").
+    'activeHotspotSessions',
+  ] as const;
+
+  /**
+   * Resolves the per-collection read state carried by a snapshot:
+   *  1. explicit `collectionReads` metadata wins (filled per tracked key with
+   *     NOT_READ so a partial map can never look complete);
+   *  2. a snapshot the client declared incomplete without per-collection
+   *     detail proves nothing (clientSnapshotIncomplete = FAILED);
+   *  3. legacy snapshots derive strictly from field presence — a missing
+   *     field is NOT_READ, never "proven empty".
+   */
+  private resolveSnapshotCollectionReads(raw: any): CollectionReadMap {
+    const out: CollectionReadMap = {};
+    const explicit = normalizeCollectionReads(raw?.collectionReads);
+    if (explicit) {
+      for (const key of RouterProvisioningService.SNAPSHOT_COLLECTION_KEYS) {
+        out[key] = explicit[key] ?? 'NOT_READ';
+      }
+      for (const [key, state] of Object.entries(explicit)) {
+        if (!(key in out)) out[key] = state;
+      }
+      return out;
+    }
+    if (raw && typeof raw === 'object' && raw.isComplete === false) {
+      out['clientSnapshotIncomplete'] = 'FAILED';
+      return out;
+    }
+    for (const key of RouterProvisioningService.SNAPSHOT_COLLECTION_KEYS) {
+      out[key] = raw && Array.isArray(raw[key]) ? 'OK' : 'NOT_READ';
+    }
+    return out;
   }
 
   /**
@@ -243,15 +322,25 @@ export class RouterProvisioningService {
     }
 
     try {
+      // Authoritative per-collection read state: a query that fails (or is
+      // not attempted) can never later be mistaken for "the router has no
+      // objects in this collection".
+      const collectionReads: Record<string, 'OK' | 'FAILED' | 'NOT_READ'> = {};
       const safeQuery = async <T>(name: string, fn?: () => Promise<T>, fallback: T = [] as unknown as T, timeoutMs = 8000): Promise<T> => {
-        if (!fn) return fallback;
+        if (!fn) {
+          collectionReads[name] = 'NOT_READ';
+          return fallback;
+        }
         try {
-          return await Promise.race([
+          const result = await Promise.race([
             fn(),
             new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`Query timeout (${timeoutMs}ms)`)), timeoutMs)),
           ]);
+          collectionReads[name] = 'OK';
+          return result;
         } catch (queryErr) {
           const errMsg = queryErr instanceof Error ? queryErr.message : String(queryErr);
+          collectionReads[name] = 'FAILED';
           this.logger.warn(`[Discovery Query Warn] Query "${name}" on ${device.host} (${device.rosVersion || 'ROS'}): ${errMsg}`);
           return fallback;
         }
@@ -279,6 +368,7 @@ export class RouterProvisioningService {
         rawPools,
         walledGardenIp,
         walledGardenHost,
+        pppoeClients,
       ] = await Promise.all([
         safeQuery(
           'systemResource',
@@ -370,6 +460,14 @@ export class RouterProvisioningService {
           },
           [],
         ),
+        // PPPoE clients: explicit read evidence for the smart PPPoE planning
+        // gate. A client without the method records NOT_READ (never a fake
+        // "read OK but empty"), preserving the fail-closed contract.
+        safeQuery(
+          'pppoeClients',
+          client.listPppoeClients ? () => client.listPppoeClients!() : undefined,
+          [],
+        ),
       ]);
 
       const snapshot: RouterDiscoverySnapshot = this.normalizeSnapshot({
@@ -396,6 +494,8 @@ export class RouterProvisioningService {
         activeHotspotSessionsCount: Array.isArray(activeSessions) ? activeSessions.length : 0,
         activeDhcpLeasesCount: Array.isArray(dhcpLeases) ? dhcpLeases.length : 0,
         pools: rawPools,
+        pppoeClients,
+        collectionReads,
       });
 
       // Cache snapshot for future steps
@@ -856,21 +956,24 @@ export class RouterProvisioningService {
           `Template: ${dto.template} | Generated Commands: ${sanitizedCommands.length} | Planned Steps: ${plannedSteps.length}`,
       );
 
-      // Rule 1: If router has existing data and commands count is 0 => Log reason and ensure non-zero commands
+      // Rule 1 (fixed): 0 commands while the router already has data means an
+      // IDEMPOTENT MATCH — every requested resource exists and matches. The
+      // old behavior injected "baseline" /add commands generated from an
+      // EMPTY snapshot, which is precisely what produced duplicate-resource
+      // failures (`failure: pool with such name exists`). The plan now stays
+      // at 0 commands with an explicit reason; nothing is created blindly.
       if (hasProgrammedData && sanitizedCommands.length === 0) {
-        const zeroReason = 'قالب الإعداد الحالي وجد تطابقاً في بعض الموارد السابقة دون توليد أوامر تعديل جديدة على RouterOS 7';
+        const zeroReason =
+          'جميع الموارد المطلوبة موجودة ومطابقة بالفعل على الراوتر — لا توجد تغييرات جديدة (مطابقة تامة/idempotent)، ولم تُخطط أي إضافة لتفادي التكرار.';
         this.logger.warn(
-          `[Preview Diagnosis Zero Commands] Router "${device.name}" has existing data but 0 commands were generated. Reason: ${zeroReason}. Applying guaranteed commands.`,
+          `[Preview Diagnosis Zero Commands] Router "${device.name}" has existing data but 0 commands were generated. Reason: ${zeroReason} No baseline commands are injected: planning /add commands from an empty snapshot against proven-existing resources would duplicate them.`,
         );
-
-        // Guarantee non-empty commands by generating baseline provisioning commands
-        const baselineCommands = this.generateRouterCommands(dto, isV7, this.normalizeSnapshot(undefined), device);
-        for (const cmd of baselineCommands) {
-          sanitizedCommands.push({
-            ...cmd,
-            command: this.sanitizeCommandForDisplay(cmd.command || ''),
-          });
-        }
+        warnings.push({
+          type: 'ZERO_COMMAND_IDEMPOTENT_MATCH',
+          severity: 'INFO',
+          message: zeroReason,
+          suggestedAction: 'لا يلزم تنفيذ أي أوامر — الراوتر متطابق بالفعل مع الإعداد المطلوب.',
+        });
       }
 
       const HARD_BLOCKING_CONFLICTS = new Set([
@@ -1876,14 +1979,14 @@ export class RouterProvisioningService {
         });
       } catch (cmdErr: any) {
         const errMsg = cmdErr instanceof Error ? cmdErr.message : String(cmdErr);
-        // Idempotent & Safe Verification error handling: if resource already exists, NEVER assume success blindly
-        if (
-          errMsg.includes('already exists') ||
-          errMsg.includes('already have') ||
-          errMsg.includes('already has') ||
-          errMsg.includes('with such name exists') ||
-          errMsg.includes('failure: already')
-        ) {
+        // Idempotent & Safe Verification error handling: if resource already exists, NEVER assume success blindly.
+        // Classification uses the SHARED RouterOS duplicate taxonomy (the same
+        // one the smart executor uses) instead of an inline wording list: the
+        // old list silently missed real duplicate variants — e.g.
+        // `failure: duplicate address` — and turned a genuine duplicate into a
+        // hard failure without ever attempting the fresh-read verification.
+        const duplicateClassification = classifyRouterOsDuplicateError(errMsg);
+        if (duplicateClassification.isDuplicate) {
           // Special verification for DHCP_POOL (e.g. pool with such name exists)
           if (item.stage === 'DHCP_POOL' && item.command.includes('/ip/pool/add')) {
             const poolName = 'hs-pool-sudafi';
@@ -1934,7 +2037,10 @@ export class RouterProvisioningService {
             }
 
             const existingRange = String(matchedPool.ranges || '').trim();
-            if (existingRange === desiredRange.trim()) {
+            // Semantic equality (not raw text): an equivalent notation — e.g.
+            // CIDR vs interval, reordered tokens — proves the router already
+            // holds the desired address set, so no /ip/pool/set is issued.
+            if (routerOsRangesEqual(existingRange, desiredRange)) {
               executedStages.push({
                 stage: item.stage,
                 command: this.sanitizeCommandForDisplay(item.command),
@@ -2016,7 +2122,12 @@ export class RouterProvisioningService {
               } catch (_) {
                 recheckPool = undefined;
               }
-              if (!recheckPool || String(recheckPool.ranges || '').trim() !== desiredRange.trim()) {
+              // Post-write proof: the re-read must describe the same address
+              // SET as the desired range (semantic, not textual equality).
+              if (
+                !recheckPool ||
+                !routerOsRangesEqual(String(recheckPool.ranges || ''), desiredRange)
+              ) {
                 executedStages.push({
                   stage: item.stage,
                   command: `/ip/pool/set ${poolTarget} =ranges=${desiredRange}`,
@@ -3755,6 +3866,13 @@ export class RouterProvisioningService {
     allowSafeUpdate?: boolean;
     resourceAudits?: PlannedResourceAudit[];
     reconcileConflicts?: ProvisioningConflict[];
+    /**
+     * Read state of the collection this resource was looked up in. When it is
+     * anything other than 'OK' the MISSING->CREATE decision is not provable
+     * (the list may simply have failed to read) and creation is withheld as a
+     * hard, non-overridable conflict instead of guessing.
+     */
+    collectionReadState?: CollectionReadState;
   }): GeneratedCommandItem | undefined {
     const {
       stage,
@@ -3771,9 +3889,32 @@ export class RouterProvisioningService {
       allowSafeUpdate = false,
       resourceAudits,
       reconcileConflicts,
+      collectionReadState,
     } = params;
 
     if (!existingItem) {
+      if (collectionReadState !== undefined && collectionReadState !== 'OK') {
+        // Fail closed: an unreadable list can never prove the resource is
+        // missing. Planning a blind /add here is exactly what produced
+        // `failure: pool with such name exists`.
+        resourceAudits?.push({
+          stage,
+          resourceType,
+          identifier,
+          state: 'CONFLICT',
+          action: 'SKIP_CONFLICT',
+          reason: `تعذر قراءة قائمة ${resourceType} من الراوتر (الحالة: ${collectionReadState}) — لا يمكن إثبات غياب (${identifier})؛ تم إيقاف الإنشاء.`,
+          desiredValue: desiredSummary,
+        });
+        reconcileConflicts?.push({
+          resource: `${resourceType}:${identifier}`,
+          existingValue: 'غير معروف (تعذّرت قراءة القائمة)',
+          proposedValue: desiredSummary,
+          details: `تعذر إثبات غياب ${resourceType} (${identifier}) بسبب تعذر قراءة القائمة (${collectionReadState}). لن يتم إنشاء العنصر حتى تتوفر قراءة موثوقة — أعد فحص الراوتر ثم أعد المعاينة.`,
+          isOverridable: false,
+        });
+        return undefined;
+      }
       resourceAudits?.push({
         stage,
         resourceType,
@@ -3873,6 +4014,12 @@ export class RouterProvisioningService {
       (discovery?.activeHotspotSessionsCount ?? 0) > 0 ||
       (discovery?.activeDhcpLeasesCount ?? 0) > 0;
 
+    // Authoritative read state per discovery collection (explicit metadata
+    // first, field presence for legacy snapshots). Anything but 'OK' makes the
+    // MISSING->CREATE decision unprovable and blocks that resource.
+    const readOf = (collection: string): CollectionReadState =>
+      resolveSnapshotCollectionRead(discovery, collection);
+
     // 0. Pre-Cleanup for CLEAN_SETUP: safely remove conflicting IPs on member ports and overlapping subnets
     if (isClean && discovery) {
       const currentHost = (device?.host || '').trim();
@@ -3955,6 +4102,7 @@ export class RouterProvisioningService {
       stage: 'BRIDGE_SETUP',
       resourceType: 'Bridge',
       identifier: bridgeName,
+      collectionReadState: readOf('bridges'),
       existingItem: existingBridge,
       isMatch: () => true,
       desiredSummary: `name=${bridgeName}`,
@@ -3976,6 +4124,7 @@ export class RouterProvisioningService {
       stage: 'LAN_IP',
       resourceType: 'IP Address',
       identifier: `${bridgeName}:${gatewayIp}`,
+      collectionReadState: readOf('ipAddresses'),
       existingItem: existingBridgeIp,
       isMatch: (ip) => ip.address === gatewayIp && !ip.disabled,
       previousSummary: (ip) => `${ip.address} (disabled=${Boolean(ip.disabled)})`,
@@ -4001,6 +4150,25 @@ export class RouterProvisioningService {
 
     // 3. Member Ports Assignment (only if port is not already member of this bridge)
     const rawMemberPorts = Array.isArray(dto.lan?.memberInterfaces) ? dto.lan.memberInterfaces : [];
+    const bridgePortsRead = readOf('bridgePorts');
+    if (rawMemberPorts.filter(Boolean).length > 0 && bridgePortsRead !== 'OK') {
+      // Cannot prove a port is absent from the bridge: no blind /port/add.
+      resourceAudits?.push({
+        stage: 'BRIDGE_PORT',
+        resourceType: 'Bridge Port',
+        identifier: rawMemberPorts.filter(Boolean).join(', '),
+        state: 'CONFLICT',
+        action: 'SKIP_CONFLICT',
+        reason: `تعذر قراءة منافذ الجسر (الحالة: ${bridgePortsRead}) — لا يمكن إثبات غياب المنافذ في الجسر؛ تم إيقاف إضافة المنافذ.`,
+      });
+      reconcileConflicts?.push({
+        resource: `Bridge Port:${bridgeName}`,
+        existingValue: 'غير معروف (تعذّرت قراءة منافذ الجسر)',
+        proposedValue: `إضافة المنافذ (${rawMemberPorts.filter(Boolean).join(', ')}) إلى الجسر (${bridgeName})`,
+        details: `تعذر إثبات غياب المنافذ في الجسر (${bridgePortsRead}) — لن تُضاف المنافذ حتى تتوفر قراءة موثوقة لأمن الفصل بين منافذ الإدارة ومنافذ المشتركين.`,
+        isOverridable: false,
+      });
+    } else {
     for (const port of rawMemberPorts) {
       if (!port) continue;
       const portName = String(port).trim();
@@ -4024,6 +4192,7 @@ export class RouterProvisioningService {
         });
       }
     }
+    }
 
     // 4. WAN Configuration (Inspect & Reconcile)
     const wanIface = (dto.wan?.interface || 'ether1').trim();
@@ -4033,6 +4202,7 @@ export class RouterProvisioningService {
         stage: 'WAN_CONFIG',
         resourceType: 'DHCP Client',
         identifier: wanIface,
+        collectionReadState: readOf('dhcpClients'),
         existingItem: existingDhcpClient,
         isMatch: (c) => !c.disabled,
         previousSummary: (c) => `iface=${c.interface}, disabled=${Boolean(c.disabled)}`,
@@ -4056,11 +4226,43 @@ export class RouterProvisioningService {
       });
       if (wanDhcpCmd) commands.push(wanDhcpCmd);
     } else if (dto.wan?.mode === 'PPPOE') {
-      commands.push({
-        stage: 'WAN_CONFIG',
-        command: `/interface/pppoe-client/add =name=pppoe-out1 =interface=${wanIface} =user=${dto.wan?.pppoeUser || ''} =password=${dto.wan?.pppoePassword || ''} =add-default-route=yes =use-peer-dns=yes =disabled=no =comment=SudaFi WAN PPPoE`,
-        description: `إنشاء اتصال PPPoE Client على المنفذ (${wanIface})`,
-      });
+      // PPPoE client has a unique name: plan the /add only when discovery
+      // proves `pppoe-out1` is absent (never blindly — a duplicate
+      // pppoe-client name is rejected by RouterOS).
+      const pppoeRead = readOf('interfaces');
+      const pppoeExists = (discovery?.interfaces || []).some((i: any) => i?.name === 'pppoe-out1');
+      if (pppoeRead !== 'OK') {
+        resourceAudits?.push({
+          stage: 'WAN_CONFIG',
+          resourceType: 'PPPoE Client',
+          identifier: 'pppoe-out1',
+          state: 'CONFLICT',
+          action: 'SKIP_CONFLICT',
+          reason: `تعذر قراءة قائمة الواجهات (الحالة: ${pppoeRead}) — لا يمكن إثبات غياب اتصال PPPoE (pppoe-out1)؛ تم إيقاف الإنشاء.`,
+        });
+        reconcileConflicts?.push({
+          resource: 'PPPoE Client:pppoe-out1',
+          existingValue: 'غير معروف (تعذّرت قراءة الواجهات)',
+          proposedValue: `إنشاء اتصال PPPoE (pppoe-out1) على (${wanIface})`,
+          details: `تعذر إثبات غياب اتصال PPPoE القائم بسبب تعذر قراءة الواجهات (${pppoeRead}) — لن يتم إنشاؤه حتى تتوفر قراءة موثوقة.`,
+          isOverridable: false,
+        });
+      } else if (!pppoeExists) {
+        commands.push({
+          stage: 'WAN_CONFIG',
+          command: `/interface/pppoe-client/add =name=pppoe-out1 =interface=${wanIface} =user=${dto.wan?.pppoeUser || ''} =password=${dto.wan?.pppoePassword || ''} =add-default-route=yes =use-peer-dns=yes =disabled=no =comment=SudaFi WAN PPPoE`,
+          description: `إنشاء اتصال PPPoE Client على المنفذ (${wanIface})`,
+        });
+      } else {
+        resourceAudits?.push({
+          stage: 'WAN_CONFIG',
+          resourceType: 'PPPoE Client',
+          identifier: 'pppoe-out1',
+          state: 'MATCHED',
+          action: 'USE_EXISTING',
+          reason: 'اتصال PPPoE (pppoe-out1) موجود بالفعل على الراوتر — سيُعاد استخدامه دون إنشاء مكرر.',
+        });
+      }
     } else if (dto.wan?.mode === 'STATIC') {
       if (dto.wan?.staticIp) {
         const existingStaticIp = discovery?.ipAddresses?.find(
@@ -4070,6 +4272,7 @@ export class RouterProvisioningService {
           stage: 'WAN_CONFIG',
           resourceType: 'WAN Static IP',
           identifier: `${wanIface}:${dto.wan.staticIp}`,
+          collectionReadState: readOf('ipAddresses'),
           existingItem: existingStaticIp,
           isMatch: (ip) => !ip.disabled,
           previousSummary: (ip) => `${ip.address} (disabled=${Boolean(ip.disabled)})`,
@@ -4094,6 +4297,7 @@ export class RouterProvisioningService {
           stage: 'WAN_CONFIG',
           resourceType: 'Default Route',
           identifier: `0.0.0.0/0->${dto.wan.staticGateway}`,
+          collectionReadState: readOf('routes'),
           existingItem: existingRoute,
           isMatch: (r) => !r.disabled,
           previousSummary: (r) => `gw=${r.gateway ?? '-'}, disabled=${Boolean(r.disabled)}`,
@@ -4127,6 +4331,7 @@ export class RouterProvisioningService {
         stage: 'FIREWALL_NAT',
         resourceType: 'NAT Masquerade',
         identifier: `srcnat:${outIface}`,
+        collectionReadState: readOf('natRules'),
         existingItem: existingNat,
         isMatch: (r) => !r.disabled,
         previousSummary: (r) => `out=${r.outInterface}, disabled=${Boolean(r.disabled)}`,
@@ -4145,45 +4350,149 @@ export class RouterProvisioningService {
     // 6. IP Pool for DHCP (Inspect & Reconcile — prevents "pool with such name exists")
     const poolRange = dto.lan?.poolRange || this.generateDefaultPoolRange(gatewayIp);
     const existingPool = discovery?.pools?.find((p) => p?.name === poolName);
+    // §9 — dependency discovery is gated on read state: a FAILED/NOT_READ
+    // dhcpServers or hotspotServers collection can never prove "no dependent
+    // references this pool". Dependencies are collected ONLY from proven-OK
+    // reads, and the pool UPDATE below is withheld behind a NON-overridable
+    // conflict while either dependent collection is unknown (absence of
+    // dependencies is never inferred from failed discovery; allowOverwrite
+    // bypasses neither this gate nor the active-subscriber protection).
+    const dhcpServersDepsRead = readOf('dhcpServers');
+    const hotspotServersDepsRead = readOf('hotspotServers');
+    const poolDepsReadsKnown =
+      dhcpServersDepsRead === 'OK' && hotspotServersDepsRead === 'OK';
     const poolDeps: string[] = [];
-    for (const ds of discovery?.dhcpServers || []) {
-      if ((ds as any)?.addressPool === poolName || (ds as any)?.['address-pool'] === poolName) {
-        poolDeps.push(`DHCP:${ds.name}`);
+    if (dhcpServersDepsRead === 'OK') {
+      for (const ds of discovery?.dhcpServers || []) {
+        if ((ds as any)?.addressPool === poolName || (ds as any)?.['address-pool'] === poolName) {
+          poolDeps.push(`DHCP:${ds.name}`);
+        }
       }
     }
-    for (const hs of discovery?.hotspotServers || []) {
-      if ((hs as any)?.addressPool === poolName || (hs as any)?.['address-pool'] === poolName) {
-        poolDeps.push(`Hotspot:${hs.name}`);
+    if (hotspotServersDepsRead === 'OK') {
+      for (const hs of discovery?.hotspotServers || []) {
+        if ((hs as any)?.addressPool === poolName || (hs as any)?.['address-pool'] === poolName) {
+          poolDeps.push(`Hotspot:${hs.name}`);
+        }
       }
     }
-    const poolCmd = this.reconcileResource({
-      stage: 'DHCP_POOL',
-      resourceType: 'IP Pool',
-      identifier: poolName,
-      existingItem: existingPool,
-      isMatch: (p) => String(p.ranges || '').trim() === poolRange.trim(),
-      previousSummary: (p) => String(p.ranges || 'غير محدد'),
-      desiredSummary: poolRange,
-      addCommand: {
-        stage: 'DHCP_POOL',
-        command: `/ip/pool/add =name=${poolName} =ranges=${poolRange} =comment=SudaFi Hotspot Pool`,
-        description: `إنشاء نطاق توزيع العناوين (${poolRange})`,
-      },
-      setCommand: (p) => {
-        const target = p.id ? `=.id=${p.id}` : `=.id=${poolName}`;
-        return {
+
+    // C2 — overlap gate for a NEW pool, mirroring the smart path
+    // (base-routeros.adapter): a pool proven absent may still never overlap
+    // another discovered pool. The check only runs on a proven 'OK' pools
+    // read (a failed/missing read is NOT evidence of "no overlap" — the
+    // fail-closed read gate in reconcileResource below already withholds the
+    // add for that state). Range parsing/overlap reuse ip-range.util so both
+    // paths classify identically: an unparseable desired range and an
+    // overlap with any other pool — including an unparseable existing range
+    // — are CONFLICT + SKIP_CONFLICT with a NON-overridable conflict, and no
+    // /ip/pool/add and no /ip/pool/set is planned (the other pool is never
+    // deleted or modified).
+    const poolsReadState = readOf('pools');
+    let poolOverlapBlocked = false;
+    if (!existingPool && poolsReadState === 'OK') {
+      const target = parseRouterOsRangeList(poolRange);
+      const overlap =
+        target.invalid.length > 0
+          ? null
+          : findOverlappingPool(discovery?.pools || [], target.intervals, poolName);
+      const overlapReason =
+        target.invalid.length > 0
+          ? `نطاق الـPool المطلوب (${poolRange}) غير صالح كنطاق IPv4 — تم إيقاف إنشاء النطاق (${poolName}).`
+          : overlap
+            ? `لا يمكن إنشاء النطاق (${poolName}: ${poolRange})${overlap.unparseable ? ' (تعذّر تحليل نطاق قائم)' : ''} لأنه يتداخل مع الـPool القائم (${overlap.name}: ${overlap.token}).`
+            : undefined;
+      if (overlapReason) {
+        poolOverlapBlocked = true;
+        resourceAudits?.push({
           stage: 'DHCP_POOL',
-          command: `/ip/pool/set ${target} =ranges=${poolRange} =comment=SudaFi Hotspot Pool`,
-          description: `تحديث نطاق توزيع العناوين (${poolName}) إلى (${poolRange})`,
-        };
-      },
-      dependencies: poolDeps,
-      hasActiveSubscribers,
-      allowSafeUpdate: allowOverwrite,
-      resourceAudits,
-      reconcileConflicts,
-    });
-    if (poolCmd) commands.push(poolCmd);
+          resourceType: 'IP Pool',
+          identifier: poolName,
+          state: 'CONFLICT',
+          action: 'SKIP_CONFLICT',
+          reason: overlapReason,
+          desiredValue: poolRange,
+        });
+        reconcileConflicts?.push({
+          resource: `IP Pool:${poolName}`,
+          existingValue: overlap
+            ? `${overlap.name}: ${overlap.token}`
+            : 'غير صالح (نطاق غير قابل للتحليل)',
+          proposedValue: poolRange,
+          details: `${overlapReason} لن يتم حذف أو تعديل أي Pool آخر تلقائياً — عالج التداخل يدوياً ثم أعد المعاينة.`,
+          isOverridable: false,
+        });
+      }
+    }
+    // §9 — UPDATE gate: a mismatched existing pool may only be re-ranged when
+    // BOTH dependent collections were read. Unknown dependency state + a
+    // mismatched pool = non-overridable conflict: no /ip/pool/set is planned
+    // (the ranges of a referenced pool are never changed on a guess). A
+    // MATCHED pool needs no command and stays reusable; a proven-ABSENT pool
+    // may still be ADDED (an add cannot detach or disturb any dependent — the
+    // dependency protection exists for updates). `poolRangesMatch` mirrors
+    // reconcileResource's isMatch below exactly.
+    const poolRangesMatch = existingPool
+      ? routerOsRangesEqual(String(existingPool.ranges || ''), poolRange)
+      : false;
+    const poolUpdateBlockedByUnknownDeps =
+      existingPool !== undefined && !poolRangesMatch && !poolDepsReadsKnown;
+    if (poolUpdateBlockedByUnknownDeps) {
+      const currentRanges = String(existingPool?.ranges || 'غير محدد');
+      const reason = `النطاق (${poolName}) موجود بنطاق مختلف (${currentRanges} ≠ ${poolRange}) ولم يمكن قراءة قوائم الخوادم المعتمدة عليه (DHCP: ${dhcpServersDepsRead}, Hotspot: ${hotspotServersDepsRead}) — لا يمكن إثبات غياب ارتباطات أو سلامة التعديل؛ تم إيقاف /ip/pool/set.`;
+      resourceAudits?.push({
+        stage: 'DHCP_POOL',
+        resourceType: 'IP Pool',
+        identifier: poolName,
+        state: 'CONFLICT',
+        action: 'SKIP_CONFLICT',
+        reason,
+        previousValue: currentRanges,
+        desiredValue: poolRange,
+      });
+      reconcileConflicts?.push({
+        resource: `IP Pool:${poolName}`,
+        existingValue: currentRanges,
+        proposedValue: poolRange,
+        details: `${reason} لن يتم تعديل نطاق أي Pool معتمد عليه دون قراءة موثوقة للمعتمددين — أعد فحص الراوتر ثم أعد المعاينة.`,
+        isOverridable: false,
+      });
+    } else {
+      const poolCmd = poolOverlapBlocked
+        ? undefined
+        : this.reconcileResource({
+            stage: 'DHCP_POOL',
+            resourceType: 'IP Pool',
+            identifier: poolName,
+            collectionReadState: poolsReadState,
+            existingItem: existingPool,
+            // C3 — semantic equality: equivalent notations (interval vs CIDR,
+            // reordered tokens) describe the same address set, so the pool is
+            // reused with neither /ip/pool/add nor /ip/pool/set.
+            isMatch: (p) => routerOsRangesEqual(String(p.ranges || ''), poolRange),
+            previousSummary: (p) => String(p.ranges || 'غير محدد'),
+            desiredSummary: poolRange,
+            addCommand: {
+              stage: 'DHCP_POOL',
+              command: `/ip/pool/add =name=${poolName} =ranges=${poolRange} =comment=SudaFi Hotspot Pool`,
+              description: `إنشاء نطاق توزيع العناوين (${poolRange})`,
+            },
+            setCommand: (p) => {
+              const target = p.id ? `=.id=${p.id}` : `=.id=${poolName}`;
+              return {
+                stage: 'DHCP_POOL',
+                command: `/ip/pool/set ${target} =ranges=${poolRange} =comment=SudaFi Hotspot Pool`,
+                description: `تحديث نطاق توزيع العناوين (${poolName}) إلى (${poolRange})`,
+              };
+            },
+            dependencies: poolDeps,
+            hasActiveSubscribers,
+            allowSafeUpdate: allowOverwrite,
+            resourceAudits,
+            reconcileConflicts,
+          });
+      if (poolCmd) commands.push(poolCmd);
+    }
 
     // 7. DHCP Server and Network (Inspect & Reconcile)
     const leaseTime = dto.lan?.dhcpLeaseTime || '1h';
@@ -4192,46 +4501,86 @@ export class RouterProvisioningService {
         ? dto.lan.dnsServers.join(',')
         : `${cleanIp},8.8.8.8`;
 
-    const existingDhcpServer = discovery?.dhcpServers?.find(
-      (s) => s?.name === dhcpServerName || s?.interface === bridgeName,
+    // IDENTITY IS THE NAME ONLY (mirrors the Hotspot Server gate below): the
+    // old OR-match (`name === dhcpServerName || interface === bridgeName`)
+    // also claimed a DIFFERENT server that merely sat on the same bridge, so
+    // reconcile could silently re-bind that foreign server to our pool and
+    // lease time (rule B: never change an unrelated server without proof).
+    // Now:
+    //   * a server carrying our name → normal reconcile (add / match / update)
+    //   * a foreign server already on our bridge → explicit CONFLICT
+    //     (no command is emitted and nothing is rebound).
+    const sameNameDhcpServer = discovery?.dhcpServers?.find((s) => s?.name === dhcpServerName);
+    const foreignDhcpServerOnIface = discovery?.dhcpServers?.find(
+      (s) => s?.interface === bridgeName && s?.name !== dhcpServerName,
     );
-    const dhcpServerCmd = this.reconcileResource({
-      stage: 'DHCP_SERVER',
-      resourceType: 'DHCP Server',
-      identifier: dhcpServerName,
-      existingItem: existingDhcpServer,
-      isMatch: (s) =>
-        s.name === dhcpServerName &&
-        s.interface === bridgeName &&
-        !s.disabled &&
-        (!s.addressPool || s.addressPool === poolName),
-      previousSummary: (s) => `iface=${s.interface}, pool=${s.addressPool ?? '-'}, disabled=${Boolean(s.disabled)}`,
-      desiredSummary: `iface=${bridgeName}, pool=${poolName}`,
-      addCommand: {
+    if (foreignDhcpServerOnIface) {
+      const foreignDesc = `iface=${foreignDhcpServerOnIface.interface ?? '-'}, name=${foreignDhcpServerOnIface.name ?? '-'}, pool=${(foreignDhcpServerOnIface as any).addressPool ?? (foreignDhcpServerOnIface as any)['address-pool'] ?? '-'}, disabled=${Boolean(foreignDhcpServerOnIface.disabled)}`;
+      const desiredDesc = `iface=${bridgeName}, pool=${poolName}, name=${dhcpServerName}`;
+      resourceAudits?.push({
         stage: 'DHCP_SERVER',
-        command: `/ip/dhcp-server/add =name=${dhcpServerName} =interface=${bridgeName} =address-pool=${poolName} =lease-time=${leaseTime} =disabled=no =comment=SudaFi DHCP Server`,
-        description: `إنشاء خادم توزيع العناوين DHCP على الجسر`,
-      },
-      setCommand: (s) => {
-        const target = s.id ? `=.id=${s.id}` : `=.id=${s.name}`;
-        return {
+        resourceType: 'DHCP Server',
+        identifier: dhcpServerName,
+        state: 'CONFLICT',
+        action: 'SKIP_CONFLICT',
+        reason: `توجد خادم DHCP آخر (${foreignDhcpServerOnIface.name ?? 'بدون اسم'}) على الجسر (${bridgeName}) — لن يُعاد ربطه ولا يُستبدل عشوائياً.`,
+        previousValue: foreignDesc,
+        desiredValue: desiredDesc,
+      });
+      reconcileConflicts?.push({
+        resource: `DHCP Server:${dhcpServerName}`,
+        existingValue: foreignDesc,
+        proposedValue: desiredDesc,
+        details: `الجسر (${bridgeName}) تشغله بالفعل خادم DHCP آخر (${foreignDhcpServerOnIface.name ?? 'بدون اسم'}). لن يتم تعديل خادم موجود ليخدم هذا الإعداد — اختر واجهة أخرى أو عالج الخادم الموجود يدوياً ثم أعد التزويد.`,
+        // §4/§10 — a foreign DHCP server on the intended bridge is an EXPLICIT,
+        // NON-OVERRIDABLE conflict: allowOverwrite may clear the block, but the
+        // else-branch never runs, so no add/set/rebind is emitted and the plan
+        // would report success without ever creating the requested server.
+        // Non-overridable keeps that failure visible and mirrors the smart
+        // path (hard resolution-issue block) and the hotspot server gate (§7).
+        isOverridable: false,
+      });
+    } else {
+      const dhcpServerCmd = this.reconcileResource({
+        stage: 'DHCP_SERVER',
+        resourceType: 'DHCP Server',
+        identifier: dhcpServerName,
+        collectionReadState: readOf('dhcpServers'),
+        existingItem: sameNameDhcpServer,
+        isMatch: (s) =>
+          s.name === dhcpServerName &&
+          s.interface === bridgeName &&
+          !s.disabled &&
+          (!s.addressPool || s.addressPool === poolName),
+        previousSummary: (s) => `iface=${s.interface}, pool=${s.addressPool ?? '-'}, disabled=${Boolean(s.disabled)}`,
+        desiredSummary: `iface=${bridgeName}, pool=${poolName}`,
+        addCommand: {
           stage: 'DHCP_SERVER',
-          command: `/ip/dhcp-server/set ${target} =interface=${bridgeName} =address-pool=${poolName} =lease-time=${leaseTime} =disabled=no`,
-          description: `تحديث خادم DHCP (${s.name}) ليرتبط بالجسر (${bridgeName}) والنطاق (${poolName})`,
-        };
-      },
-      hasActiveSubscribers,
-      allowSafeUpdate: allowOverwrite,
-      resourceAudits,
-      reconcileConflicts,
-    });
-    if (dhcpServerCmd) commands.push(dhcpServerCmd);
+          command: `/ip/dhcp-server/add =name=${dhcpServerName} =interface=${bridgeName} =address-pool=${poolName} =lease-time=${leaseTime} =disabled=no =comment=SudaFi DHCP Server`,
+          description: `إنشاء خادم توزيع العناوين DHCP على الجسر`,
+        },
+        setCommand: (s) => {
+          const target = s.id ? `=.id=${s.id}` : `=.id=${s.name}`;
+          return {
+            stage: 'DHCP_SERVER',
+            command: `/ip/dhcp-server/set ${target} =interface=${bridgeName} =address-pool=${poolName} =lease-time=${leaseTime} =disabled=no`,
+            description: `تحديث خادم DHCP (${s.name}) ليرتبط بالجسر (${bridgeName}) والنطاق (${poolName})`,
+          };
+        },
+        hasActiveSubscribers,
+        allowSafeUpdate: allowOverwrite,
+        resourceAudits,
+        reconcileConflicts,
+      });
+      if (dhcpServerCmd) commands.push(dhcpServerCmd);
+    }
 
     const existingDhcpNetwork = discovery?.dhcpNetworks?.find((n) => n?.address === networkBase);
     const dhcpNetCmd = this.reconcileResource({
       stage: 'DHCP_NETWORK',
       resourceType: 'DHCP Network',
       identifier: networkBase,
+      collectionReadState: readOf('dhcpNetworks'),
       existingItem: existingDhcpNetwork,
       isMatch: (n) =>
         String(n.gateway || '').trim() === cleanIp &&
@@ -4311,6 +4660,7 @@ export class RouterProvisioningService {
       stage: 'HOTSPOT_PROFILE',
       resourceType: 'Hotspot Server Profile',
       identifier: hsProfileName,
+      collectionReadState: readOf('hotspotServerProfiles'),
       existingItem: existingHsServerProf,
       isMatch: (p) =>
         String(p.hotspotAddress || '').trim() === cleanIp &&
@@ -4389,12 +4739,34 @@ export class RouterProvisioningService {
     }
 
     // Create or update the specific Hotspot User Profile (matching cards.service.ts profile name)
-    const existingProfile = !isClean
-      ? discovery?.hotspotUserProfiles?.find((p) => p?.name === hsProfileName)
-      : undefined;
+    // Existence check is INDEPENDENT of the template (a profile that already
+    // exists is reused/updated — never re-added), and an unreadable list can
+    // never prove the profile is absent.
+    const userProfileRead = readOf('hotspotUserProfiles');
+    const existingProfile =
+      userProfileRead === 'OK'
+        ? discovery?.hotspotUserProfiles?.find((p) => p?.name === hsProfileName)
+        : undefined;
     const desiredRateLimit = dto.hotspot?.defaultRateLimit || '2M/5M';
 
-    if (!existingProfile) {
+    if (userProfileRead !== 'OK') {
+      resourceAudits?.push({
+        stage: 'HOTSPOT_PROFILE',
+        resourceType: 'Hotspot User Profile',
+        identifier: hsProfileName,
+        state: 'CONFLICT',
+        action: 'SKIP_CONFLICT',
+        reason: `تعذر قراءة بروفايلات المشتركين (الحالة: ${userProfileRead}) — لا يمكن إثبات غياب البروفايل (${hsProfileName})؛ تم إيقاف الإنشاء.`,
+        desiredValue: `name=${hsProfileName}, rate-limit=${desiredRateLimit}`,
+      });
+      reconcileConflicts?.push({
+        resource: `Hotspot User Profile:${hsProfileName}`,
+        existingValue: 'غير معروف (تعذّرت قراءة القائمة)',
+        proposedValue: `إنشاء/تحديث بروفايل المشتركين (${hsProfileName}) بسرعة (${desiredRateLimit})`,
+        details: `تعذر إثبات غياب بروفايل المشتركين (${hsProfileName}) بسبب تعذر قراءة القائمة (${userProfileRead}) — لن يتم إنشاؤه حتى تتوفر قراءة موثوقة (منع التكرار).`,
+        isOverridable: false,
+      });
+    } else if (!existingProfile) {
       commands.push({
         stage: 'HOTSPOT_PROFILE',
         command: `/ip/hotspot/user/profile/add =name=${hsProfileName} =rate-limit=${desiredRateLimit} =shared-users=${sharedUsersCount} =keepalive-timeout=2m =status-autorefresh=1m =transparent-proxy=no =mac-cookie-timeout=1d`,
@@ -4450,13 +4822,20 @@ export class RouterProvisioningService {
         existingValue: foreignDesc,
         proposedValue: desiredDesc,
         details: `الواجهة (${bridgeName}) تشغلها بالفعل خدمة هوتسبوت أخرى (${foreignHsServerOnIface.name ?? 'بدون اسم'}). لن يتم تعديل خادم موجود ليخدم هذا الإعداد — اختر واجهة أخرى أو عالج الخادم الموجود يدوياً ثم أعد التزويد.`,
-        isOverridable: !hasActiveSubscribers,
+        // §7 — a foreign server on the intended interface is an EXPLICIT,
+        // NON-OVERRIDABLE conflict (never a repurposable one): allowOverwrite
+        // must not turn "a different server runs here" into a silent pass
+        // that skips creating the requested server while the plan reports
+        // success. Mirrors the smart path, where the same situation is a hard
+        // resolution-issue block with no override surface (§10 consistency).
+        isOverridable: false,
       });
     } else {
       const hsServerCmd = this.reconcileResource({
         stage: 'HOTSPOT_SERVER',
         resourceType: 'Hotspot Server',
         identifier: hsServerName,
+        collectionReadState: readOf('hotspotServers'),
         existingItem: sameNameHsServer,
         isMatch: (s) =>
           s.name === hsServerName &&
@@ -4551,77 +4930,155 @@ export class RouterProvisioningService {
     }
 
     // 12. Security Policies (Anti-Tethering TTL Lock, Management Protection, DNS Redirection, WAN Security)
+    // Existence checks are INDEPENDENT of the template: an existing rule is
+    // always reused (never re-added — no rule accumulation), a rule that
+    // discovery proves missing is added, and an unreadable list changes
+    // nothing (rule B: no change without a proven need; recorded as audit).
     if (security.antiTethering !== false) {
-      const mangleExists = !isClean && discovery?.mangleRules?.some(
-        (r) => r?.comment === 'SudaFi_Anti_Tethering_TTL' || (r?.chain === 'postrouting' && r?.action === 'change-ttl'),
+      const mangleRead = readOf('mangleRules');
+      const mangleExists = discovery?.mangleRules?.some(
+        // Identity is the COMMENT ONLY — identical to the smart path
+        // (base-routeros.adapter). The old `|| chain+action` fallback counted
+        // ANY unrelated change-ttl rule as ours, so our rule was never added
+        // while the audit falsely reported MATCHED (§6: stable identity, no
+        // silent adoption of unrelated rules).
+        (r) => r?.comment === 'SudaFi_Anti_Tethering_TTL',
       );
-      if (!mangleExists) {
+      if (mangleRead !== 'OK') {
+        resourceAudits?.push({
+          stage: 'SECURITY_POLICIES',
+          resourceType: 'Mangle Rule',
+          identifier: 'SudaFi_Anti_Tethering_TTL',
+          state: 'VERIFICATION_FAILED',
+          action: 'SKIP_CONFLICT',
+          reason: `تعذر قراءة قواعد Mangle (الحالة: ${mangleRead}) — لم يُخطط إضافة قاعدة منع التثبيت TTL دون إثبات غيابها (منع التكرار).`,
+        });
+      } else if (!mangleExists) {
         commands.push({
           stage: 'SECURITY_POLICIES',
           command: `/ip/firewall/mangle/add =chain=postrouting =out-interface=${bridgeName} =action=change-ttl =new-ttl=set:1 =comment=SudaFi_Anti_Tethering_TTL`,
           description: 'تثبيت قيمة TTL=1 على الحزم المتجهة للمشتركين لمنع بث الهوتسبوت ومشاركة USB/Bluetooth',
         });
+      } else {
+        resourceAudits?.push({
+          stage: 'SECURITY_POLICIES',
+          resourceType: 'Mangle Rule',
+          identifier: 'SudaFi_Anti_Tethering_TTL',
+          state: 'MATCHED',
+          action: 'USE_EXISTING',
+          reason: 'قاعدة منع التثبيت (TTL) موجودة مسبقاً على الراوتر — لن تُعاد إضافتها.',
+        });
       }
     }
 
     if (security.protectManagementAccess !== false) {
-      const filterExists = !isClean && discovery?.filterRules?.some(
-        (r) => r?.comment === 'SudaFi_Drop_Subscriber_Admin_Ports' || (r?.chain === 'input' && r?.action === 'drop'),
+      const filterRead = readOf('filterRules');
+      const filterExists = discovery?.filterRules?.some(
+        // Comment-only identity (mirrors the smart path): an unrelated
+        // input/drop rule is NOT our admin-port protection (§6).
+        (r) => r?.comment === 'SudaFi_Drop_Subscriber_Admin_Ports',
       );
-      if (!filterExists) {
+      if (filterRead !== 'OK') {
+        resourceAudits?.push({
+          stage: 'SECURITY_POLICIES',
+          resourceType: 'Filter Rule',
+          identifier: 'SudaFi_Drop_Subscriber_Admin_Ports',
+          state: 'VERIFICATION_FAILED',
+          action: 'SKIP_CONFLICT',
+          reason: `تعذر قراءة قواعد Firewall Filter (الحالة: ${filterRead}) — لم يُخطط إضافة قاعدة حجب منافذ الإدارة دون إثبات غيابها (منع التكرار).`,
+        });
+      } else if (!filterExists) {
         commands.push({
           stage: 'SECURITY_POLICIES',
           command: `/ip/firewall/filter/add =chain=input =in-interface=${bridgeName} =protocol=tcp =dst-port=22,23,8291,8728,8729 =action=drop =comment=SudaFi_Drop_Subscriber_Admin_Ports`,
           description: 'حجب منافذ إدارة الراوتر (WinBox, SSH, Telnet, API) عن شبكة المشتركين',
+        });
+      } else {
+        resourceAudits?.push({
+          stage: 'SECURITY_POLICIES',
+          resourceType: 'Filter Rule',
+          identifier: 'SudaFi_Drop_Subscriber_Admin_Ports',
+          state: 'MATCHED',
+          action: 'USE_EXISTING',
+          reason: 'قاعدة حجب منافذ الإدارة للمشتركين موجودة مسبقاً — لن تُعاد إضافتها.',
         });
       }
     }
 
     // Optional WAN Admin Protection: accepts established/related before applying drop
     if ((security as any).protectWanAccess) {
-      const acceptEstExists = !isClean && discovery?.filterRules?.some(
-        (r) => r?.comment === 'SudaFi_Accept_Established_Related' || (r?.chain === 'input' && r?.action === 'accept'),
-      );
-      if (!acceptEstExists) {
-        const placeBeforeArg =
-          discovery?.filterRules && discovery.filterRules.length > 0 && discovery.filterRules[0]?.id
-            ? ` =place-before=${discovery.filterRules[0].id}`
-            : '';
-        commands.push({
+      const wanFilterRead = readOf('filterRules');
+      if (wanFilterRead !== 'OK') {
+        resourceAudits?.push({
           stage: 'SECURITY_POLICIES',
-          command: `/ip/firewall/filter/add =chain=input =connection-state=established,related =action=accept${placeBeforeArg} =comment=SudaFi_Accept_Established_Related`,
-          description: 'السماح للاتصالات القائمة والمترابطة في أعلى قائمة القواعد قبل حظر منافذ الإدارة عن بطاقة الإنترنت (WAN)',
+          resourceType: 'Filter Rule',
+          identifier: 'SudaFi_Accept_Established_Related / SudaFi_Drop_WAN_Admin_Ports',
+          state: 'VERIFICATION_FAILED',
+          action: 'SKIP_CONFLICT',
+          reason: `تعذر قراءة قواعد Firewall Filter (الحالة: ${wanFilterRead}) — لم تُخطط قواعد حماية WAN دون إثبات غيابها (منع التكرار).`,
         });
-      }
+      } else {
+        const acceptEstExists = discovery?.filterRules?.some(
+          // Comment-only identity (mirrors the smart path) — an unrelated
+          // input/accept rule is not our established/related allowance (§6).
+          (r) => r?.comment === 'SudaFi_Accept_Established_Related',
+        );
+        if (!acceptEstExists) {
+          const placeBeforeArg =
+            discovery?.filterRules && discovery.filterRules.length > 0 && discovery.filterRules[0]?.id
+              ? ` =place-before=${discovery.filterRules[0].id}`
+              : '';
+          commands.push({
+            stage: 'SECURITY_POLICIES',
+            command: `/ip/firewall/filter/add =chain=input =connection-state=established,related =action=accept${placeBeforeArg} =comment=SudaFi_Accept_Established_Related`,
+            description: 'السماح للاتصالات القائمة والمترابطة في أعلى قائمة القواعد قبل حظر منافذ الإدارة عن بطاقة الإنترنت (WAN)',
+          });
+        }
 
-      const wanDropExists = !isClean && discovery?.filterRules?.some(
-        (r) => r?.comment === 'SudaFi_Drop_WAN_Admin_Ports' || (r?.chain === 'input' && r?.action === 'drop' && (r as any).inInterface === dto.wan?.interface),
-      );
-      if (!wanDropExists) {
-        commands.push({
-          stage: 'SECURITY_POLICIES',
-          command: `/ip/firewall/filter/add =chain=input =in-interface=${dto.wan?.interface} =protocol=tcp =dst-port=22,23,8291,8728,8729 =action=drop =comment=SudaFi_Drop_WAN_Admin_Ports`,
-          description: `حجب منافذ إدارة الراوتر عن بطاقة الإنترنت (${dto.wan?.interface})`,
-        });
+        const wanDropExists = discovery?.filterRules?.some(
+          // Comment-only identity (mirrors the smart path): even an
+          // input/drop on the WAN interface without our comment is an
+          // unrelated rule, not our admin-port block (§6).
+          (r) => r?.comment === 'SudaFi_Drop_WAN_Admin_Ports',
+        );
+        if (!wanDropExists) {
+          commands.push({
+            stage: 'SECURITY_POLICIES',
+            command: `/ip/firewall/filter/add =chain=input =in-interface=${dto.wan?.interface} =protocol=tcp =dst-port=22,23,8291,8728,8729 =action=drop =comment=SudaFi_Drop_WAN_Admin_Ports`,
+            description: `حجب منافذ إدارة الراوتر عن بطاقة الإنترنت (${dto.wan?.interface})`,
+          });
+        }
       }
     }
 
     if (security.forceRouterDns !== false) {
-      const dnsUdpExists = !isClean && discovery?.natRules?.some((r) => r?.comment === 'SudaFi_Force_DNS_UDP');
-      if (!dnsUdpExists) {
-        commands.push({
+      const dnsNatRead = readOf('natRules');
+      if (dnsNatRead !== 'OK') {
+        resourceAudits?.push({
           stage: 'SECURITY_POLICIES',
-          command: `/ip/firewall/nat/add =chain=dstnat =in-interface=${bridgeName} =protocol=udp =dst-port=53 =action=redirect =comment=SudaFi_Force_DNS_UDP`,
-          description: 'إعادة توجيه استعلامات DNS (UDP 53) إلى الراوتر لضمان عمل صفحة الدخول',
+          resourceType: 'NAT Rule',
+          identifier: 'SudaFi_Force_DNS_UDP/TCP',
+          state: 'VERIFICATION_FAILED',
+          action: 'SKIP_CONFLICT',
+          reason: `تعذر قراءة قواعد NAT (الحالة: ${dnsNatRead}) — لم تُخطط قواعد إعادة توجيه DNS دون إثبات غيابها (منع التكرار).`,
         });
-      }
-      const dnsTcpExists = !isClean && discovery?.natRules?.some((r) => r?.comment === 'SudaFi_Force_DNS_TCP');
-      if (!dnsTcpExists) {
-        commands.push({
-          stage: 'SECURITY_POLICIES',
-          command: `/ip/firewall/nat/add =chain=dstnat =in-interface=${bridgeName} =protocol=tcp =dst-port=53 =action=redirect =comment=SudaFi_Force_DNS_TCP`,
-          description: 'إعادة توجيه استعلامات DNS (TCP 53) إلى الراوتر لمنع الالتفاف',
-        });
+      } else {
+        const dnsUdpExists = discovery?.natRules?.some((r) => r?.comment === 'SudaFi_Force_DNS_UDP');
+        if (!dnsUdpExists) {
+          commands.push({
+            stage: 'SECURITY_POLICIES',
+            command: `/ip/firewall/nat/add =chain=dstnat =in-interface=${bridgeName} =protocol=udp =dst-port=53 =action=redirect =comment=SudaFi_Force_DNS_UDP`,
+            description: 'إعادة توجيه استعلامات DNS (UDP 53) إلى الراوتر لضمان عمل صفحة الدخول',
+          });
+        }
+        const dnsTcpExists = discovery?.natRules?.some((r) => r?.comment === 'SudaFi_Force_DNS_TCP');
+        if (!dnsTcpExists) {
+          commands.push({
+            stage: 'SECURITY_POLICIES',
+            command: `/ip/firewall/nat/add =chain=dstnat =in-interface=${bridgeName} =protocol=tcp =dst-port=53 =action=redirect =comment=SudaFi_Force_DNS_TCP`,
+            description: 'إعادة توجيه استعلامات DNS (TCP 53) إلى الراوتر لمنع الالتفاف',
+          });
+        }
       }
     }
 
@@ -4641,13 +5098,16 @@ export class RouterProvisioningService {
           String(hsProfileItem.hotspotAddress ?? '').trim() !== cleanIp ||
           String(hsProfileItem.dnsName ?? '').trim() !== dnsName);
       const dnsNeedsSync = discoveryRead && dnsRead && !dnsAlreadyDesired;
+      const mangleRead = readOf('mangleRules');
       const mangleAlreadyThere =
-        isClean ||
-        (Array.isArray(discovery?.mangleRules) &&
-          discovery!.mangleRules!.some(
-            (r) => r?.comment === 'SudaFi_Anti_Tethering_TTL' || (r?.chain === 'postrouting' && r?.action === 'change-ttl'),
-          ));
-      const mangleNeedsAdd = discoveryRead && !mangleAlreadyThere;
+        mangleRead === 'OK' &&
+        Array.isArray(discovery?.mangleRules) &&
+        discovery!.mangleRules!.some(
+          // Same comment-only identity as the main mangle gate above (§6).
+          (r) => r?.comment === 'SudaFi_Anti_Tethering_TTL',
+        );
+      const mangleNeedsAdd =
+        discoveryRead && security.antiTethering !== false && mangleRead === 'OK' && !mangleAlreadyThere;
 
       if (hsProfileNeedsSync) {
         commands.push({

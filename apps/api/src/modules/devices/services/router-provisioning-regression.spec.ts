@@ -529,6 +529,11 @@ describe('RouterProvisioningService — Provisioning Reliability Regression (14 
   });
 
   it('البند 11: فشل قراءة أثناء التحقق ⇒ UNKNOWN ولا نجاح (الخطأ لا يُبتلع)', async () => {
+    // الاكتشاف يثبت غياب قواعد الفلتر (تُخطط إضافتها) — لقطة الاختبار
+    // القديمة كانت تُظهر القاعدة موجودة بينما كان المسار القديم يعيد
+    // إضافتها رغم ذلك (سلوكيات التكرار المُصلَحة). الآن: قائمة مقروءة
+    // وفارغة ⇒ إضافة مخططة ⇒ فشل قراءة التحقق يظهر كـUNKNOWN.
+    mockMikrotikClient.listFilterRules = jest.fn().mockResolvedValue([]);
     // الراوتر يقطع الجلسة عند قراءة جدول الفلاتر.
     useFakeRouter({
       failPrintOn: { '/ip/firewall/filter': 'failure: timeout while waiting for socket' },
