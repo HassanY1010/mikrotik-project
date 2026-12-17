@@ -82,11 +82,77 @@ class RouterIpAddressModel {
   };
 }
 
+/// One `/ip/hotspot` (Hotspot SERVER) row carried by a discovery snapshot.
+///
+/// Historically the mobile client shipped only the server NAME (`{'name': h}`),
+/// which the backend can neither scope to an intended interface nor remove by
+/// id — that payload is rejected fail-closed upstream (R1). Every row now
+/// carries the full RouterOS attributes the read actually returned; `id`,
+/// `interface` and `profile` stay nullable so a PARTIAL row remains visible
+/// (and the backend can name the missing field) instead of being dropped.
+class HotspotServerModel {
+  final String? id;
+  final String name;
+  final String? interface;
+  final String? profile;
+  final String? addressPool;
+  final bool disabled;
+  final String? comment;
+
+  const HotspotServerModel({
+    this.id,
+    required this.name,
+    this.interface,
+    this.profile,
+    this.addressPool,
+    this.disabled = false,
+    this.comment,
+  });
+
+  factory HotspotServerModel.fromJson(Map<String, dynamic> json) {
+    String? trimmed(dynamic value) {
+      final text = value?.toString().trim();
+      return (text == null || text.isEmpty) ? null : text;
+    }
+
+    final rawId = trimmed(json['id']) ?? trimmed(json['.id']);
+    return HotspotServerModel(
+      id: rawId,
+      name: json['name']?.toString() ?? '',
+      interface: trimmed(json['interface']),
+      profile: trimmed(json['profile']),
+      addressPool: trimmed(json['address-pool']) ?? trimmed(json['addressPool']),
+      disabled:
+          json['disabled'] == true ||
+          json['disabled'] == 'true' ||
+          json['disabled'] == 'yes',
+      comment: trimmed(json['comment']),
+    );
+  }
+
+  /// Only attributes the backend contract knows are emitted; a field the read
+  /// did not provide is OMITTED (never sent as an empty string), so the
+  /// backend can still tell "absent" from "present".
+  Map<String, dynamic> toJson() => {
+    if (id != null && id!.isNotEmpty) 'id': id,
+    'name': name,
+    if (interface != null && interface!.isNotEmpty) 'interface': interface,
+    if (profile != null && profile!.isNotEmpty) 'profile': profile,
+    if (addressPool != null && addressPool!.isNotEmpty) 'addressPool': addressPool,
+    'disabled': disabled,
+    if (comment != null && comment!.isNotEmpty) 'comment': comment,
+  };
+}
+
 class RouterDiscoverySnapshotModel {
   final List<RouterInterfaceModel> interfaces;
   final List<RouterIpAddressModel> ipAddresses;
   final List<String> bridges;
-  final List<String> hotspotServers;
+  /// Hotspot SERVER rows (`/ip/hotspot`) with their full attributes — the
+  /// backend scopes conflicts to an interface and targets removals by id from
+  /// these (R1). A row without `interface`/`id` stays visible but can never
+  /// authorize a blind add or removal downstream.
+  final List<HotspotServerModel> hotspotServers;
   final String version;
   final int cpuLoad;
   final String uptime;
@@ -105,8 +171,22 @@ class RouterDiscoverySnapshotModel {
   final List<Map<String, dynamic>> filterRules;
   final List<Map<String, dynamic>> mangleRules;
   final List<Map<String, dynamic>> routes;
-  final List<Map<String, dynamic>> hotspotProfiles;
+  /// Hotspot SERVER-profile rows (`/ip/hotspot/profile`).
+  ///
+  /// Sent under the backend's tracked key `hotspotServerProfiles` (the
+  /// historical `hotspotProfiles` key is still ACCEPTED on read, see
+  /// `fromJson`): claiming an 'OK' read for a key the rows never travel under
+  /// would fabricate a proven-empty profile list (R2).
+  final List<Map<String, dynamic>> hotspotServerProfiles;
   final List<Map<String, dynamic>> hotspotUserProfiles;
+  /// GLOBAL Hotspot users (`/ip/hotspot/user`) read at discovery time.
+  ///
+  /// `null` = the read did not happen / failed and the field is OMITTED from
+  /// `toJson`, so "unread" can never read as "no user references this profile"
+  /// (R3 — a static card keeps `profile=<name>` while offline, and zero active
+  /// sessions proves nothing about it). A real read always yields a list
+  /// (possibly `[]`), with its OK/FAILED state recorded in `collectionReads`.
+  final List<Map<String, dynamic>>? hotspotUsers;
   final Map<String, dynamic>? dns;
   /// Raw rows of the ROS7 `/system/ntp/client/servers` table.
   /// `null` = read not possible / unknown state (must never be treated as empty).
@@ -151,8 +231,9 @@ class RouterDiscoverySnapshotModel {
     this.filterRules = const [],
     this.mangleRules = const [],
     this.routes = const [],
-    this.hotspotProfiles = const [],
+    this.hotspotServerProfiles = const [],
     this.hotspotUserProfiles = const [],
+    this.hotspotUsers,
     this.dns,
     this.ntpServers,
     this.activeHotspotSessionsCount,
@@ -186,9 +267,14 @@ class RouterDiscoverySnapshotModel {
         return e.toString();
       }).where((s) => s.isNotEmpty).toList(),
       hotspotServers: hsRaw.map((e) {
-        if (e is Map) return (e['name'] ?? '').toString();
-        return e.toString();
-      }).where((s) => s.isNotEmpty).toList(),
+        if (e is Map) {
+          return HotspotServerModel.fromJson(Map<String, dynamic>.from(e));
+        }
+        // Legacy producer: a bare name string. Kept VISIBLE (so the operator
+        // still sees what arrived) but without `interface`/`id` it can never
+        // authorize a blind add or a removal downstream.
+        return HotspotServerModel(name: e.toString());
+      }).toList(),
       version: res['version']?.toString() ?? json['version']?.toString() ?? '',
       cpuLoad: res['cpuLoad'] is int ? res['cpuLoad'] as int : (int.tryParse(json['cpuLoad']?.toString() ?? '') ?? 0),
       uptime: res['uptime']?.toString() ?? json['uptime']?.toString() ?? '',
@@ -202,8 +288,19 @@ class RouterDiscoverySnapshotModel {
       filterRules: parseMapList(json['filterRules']),
       mangleRules: parseMapList(json['mangleRules']),
       routes: parseMapList(json['routes']),
-      hotspotProfiles: parseMapList(json['hotspotProfiles']),
+      // R2: the NEW key is the contract; older payloads still carry the rows
+      // under `hotspotProfiles`. One explicit precedence (new key wins as a
+      // whole) — the two lists are never merged.
+      hotspotServerProfiles: parseMapList(
+        json['hotspotServerProfiles'] is List
+            ? json['hotspotServerProfiles']
+            : json['hotspotProfiles'],
+      ),
       hotspotUserProfiles: parseMapList(json['hotspotUserProfiles']),
+      // Malformed / absent value stays null (unknown state) — never coerced
+      // to `[]`, which would read as "no user references any profile" (R3).
+      hotspotUsers:
+          json['hotspotUsers'] is List ? parseMapList(json['hotspotUsers']) : null,
       dns: json['dns'] as Map<String, dynamic>?,
       ntpServers: json['ntpServers'] is List ? parseMapList(json['ntpServers']) : null,
       // Malformed / absent value stays null (unknown state) — never coerced.
@@ -249,9 +346,13 @@ class RouterDiscoverySnapshotModel {
     'filterRules': filterRules,
     'mangleRules': mangleRules,
     'routes': routes,
-    'hotspotServers': hotspotServers.map((h) => {'name': h}).toList(),
-    'hotspotProfiles': hotspotProfiles,
+    'hotspotServers': hotspotServers.map((h) => h.toJson()).toList(),
+    'hotspotServerProfiles': hotspotServerProfiles,
     'hotspotUserProfiles': hotspotUserProfiles,
+    // Omitted when the users table was never read: the backend then keeps the
+    // state UNKNOWN instead of treating an unread list as "nobody uses this
+    // profile" (R3 fail-closed).
+    if (hotspotUsers != null) 'hotspotUsers': hotspotUsers,
     if (dns != null) 'dns': dns,
     // Omitted when the NTP table could not be read: the API then treats the NTP
     // state as UNKNOWN instead of falsely assuming "router has no servers".

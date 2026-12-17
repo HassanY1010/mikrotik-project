@@ -85,6 +85,9 @@ function buildDiscoveryFixture(overrides?: Partial<FullRouterDiscoveryReport>): 
     hotspotServers: [],
     hotspotServerProfiles: [],
     hotspotUserProfiles: [],
+    // Proven-empty GLOBAL users list: no surviving user references any user
+    // profile, so the CLEAN_SETUP user-profile cleanup may run (R3).
+    hotspotUsers: [],
     queueTypes: [{ id: '*q1', name: 'default-small', kind: 'pfifo' }],
     schedulers: [],
     existingBackups: [],
@@ -353,6 +356,9 @@ describe('Existence-based planning: unreadable collections never authorize creat
     hotspotServerProfiles: 'OK',
     hotspotServers: 'OK',
     hotspotUserProfiles: 'OK',
+    // Global Hotspot users read: gates the CLEAN_SETUP user-profile cleanup
+    // (a profile may only be declared unreferenced after this read).
+    hotspotUsers: 'OK',
   };
 
   function discoveryWithReads(

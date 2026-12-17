@@ -10,6 +10,7 @@ import {
   RouterHotspotServerItem,
   RouterPppoeClientItem,
   RouterResource,
+  HotspotUserItem,
 } from '../../../core/mikrotik/interfaces/mikrotik-client.interface';
 import type { CollectionReadMap } from '../../../core/discovery/collection-read.util';
 
@@ -103,6 +104,13 @@ export interface RouterDiscoverySnapshot {
   activeDhcpLeasesCount?: number;
   routes: RouterRouteItem[];
   hotspotServers: RouterHotspotServerItem[];
+  /**
+   * GLOBAL Hotspot users (`/ip/hotspot/user`) carried by this snapshot.
+   * `undefined` = not carried / not read (never "no users exist"): the
+   * CLEAN_SETUP user-profile cleanup may only declare a profile unreferenced
+   * after a proven 'OK' read of these rows (see collectionReads).
+   */
+  hotspotUsers?: HotspotUserItem[];
   /**
    * Authoritative per-collection read state ('OK' | 'FAILED' | 'NOT_READ')
    * captured while this snapshot was produced. Precedence when missing:

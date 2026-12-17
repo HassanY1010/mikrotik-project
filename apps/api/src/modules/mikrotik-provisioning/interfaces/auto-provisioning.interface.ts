@@ -25,6 +25,7 @@ import type {
   RouterWirelessInterfaceItem,
   RouterboardInfo,
   HotspotProfileItem,
+  HotspotUserItem,
 } from '../../../core/mikrotik/interfaces/mikrotik-client.interface';
 import type { CollectionReadMap } from '../../../core/discovery/collection-read.util';
 
@@ -181,6 +182,21 @@ export interface FullRouterDiscoveryReport {
   hotspotServers: RouterHotspotServerItem[];
   hotspotServerProfiles: RouterHotspotServerProfileItem[];
   hotspotUserProfiles: HotspotProfileItem[];
+  /**
+   * Rows of `/ip/hotspot/user` (the GLOBAL Hotspot users, not the sessions).
+   *
+   * Used to prove that a Hotspot USER PROFILE is not referenced by any
+   * surviving user before CLEAN_SETUP removes it: zero ACTIVE SESSIONS only
+   * proves nobody is online right now, it says nothing about static users
+   * (cards) that keep `profile=<name>` while offline.
+   *
+   *  - `undefined` -> the users table was never read / not carried by this
+   *    report: no user profile may be declared unreferenced (fail-closed).
+   *  - `array`     -> authoritative known state (possibly `[]` = proven that
+   *    no user exists); the read state travels in
+   *    `discoveryCompleteness.collectionReads['hotspotUsers']`.
+   */
+  hotspotUsers?: HotspotUserItem[];
   queueTypes: RouterQueueTypeItem[];
   schedulers: RouterSchedulerItem[];
   /**

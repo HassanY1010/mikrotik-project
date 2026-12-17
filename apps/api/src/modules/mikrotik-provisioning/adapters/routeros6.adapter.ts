@@ -118,6 +118,11 @@ export class RouterOs6Adapter extends BaseRouterOsAdapter {
       // foreign server may still be using them).
       for (const p of discovery.hotspotUserProfiles) {
         if (p.name !== 'default' && p.name !== hsProfileName && p.id && isValidRouterOsId(p.id)) {
+          // R3 — zero sessions is NOT proof of "nobody uses this profile":
+          // static cards keep `profile=<name>` while offline. The GLOBAL
+          // users list must prove the profile unreferenced first; otherwise
+          // the removal is withheld silently (fail-closed, optional cleanup).
+          if (!this.isUserProfileUnreferenced(discovery, p.name)) continue;
           cmds.push(
             this.makeCmd(
               order++,

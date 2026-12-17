@@ -1,5 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConflictException, NotFoundException, BadRequestException, BadGatewayException } from '@nestjs/common';
+import { generateKeyPairSync } from 'crypto';
 import { RouterProvisioningService } from './router-provisioning.service';
 import { FakeRouterOs } from './router-provisioning-fake-router';
 import { PrismaService } from '../../../core/database/prisma.service';
@@ -1820,7 +1821,7 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
 
       it('should reject apply with UNTRUSTED_PUBLIC_KEY if client substitutes public key with an attacker key', async () => {
         // Generate arbitrary attacker Ed25519 keypair
-        const attackerKey = require('crypto').generateKeyPairSync('ed25519');
+        const attackerKey = generateKeyPairSync('ed25519');
         const attackerPubKeyHex = attackerKey.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('hex');
 
         const applyDto: any = {
@@ -1950,7 +1951,11 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
           { id: '*1', address: '192.168.88.1/24', interface: 'bridge' },
           { id: '*2', address: '10.5.50.1/24', interface: 'ether3' },
         ],
-        hotspotServers: [{ name: 'hs-old' }],
+        // R1 contract: a snapshot claiming a successful hotspot-server read
+        // must carry COMPLETE rows (name + interface) — a name-only legacy row
+        // is no longer trusted and would fail-closed block the plan.
+        hotspotServers: [{ id: '*77', name: 'hs-old', interface: 'ether6', profile: 'default' }],
+        hotspotServerProfiles: [],
         collectionReads: ALL_COLLECTIONS_READ_OK,
       };
 
@@ -2248,7 +2253,11 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
             { '.id': '*1', address: '192.168.88.1/24', interface: 'LAN' },
             { '.id': '*9', address: '10.5.50.1/24', interface: 'ether2' },
           ],
-          hotspotServers: [{ name: 'hs-old' }],
+          // R1/R2 contract: complete rows (name + interface + id) and the
+          // profile rows under the tracked key — a name-only legacy payload is
+          // no longer trusted and would fail-closed block the plan.
+          hotspotServers: [{ id: '*77', name: 'hs-old', interface: 'LAN', profile: 'default' }],
+          hotspotServerProfiles: [],
           collectionReads: ALL_COLLECTIONS_READ_OK,
         };
 
@@ -2314,6 +2323,10 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
             { '.id': '*1', address: '192.168.88.1/24', interface: 'LAN' },
             { '.id': '*2', address: '10.5.50.1/24', interface: 'bridge-hotspot' },
           ],
+          // R1/R2 contract: the tracked collections must actually be carried —
+          // a snapshot claiming 'OK' without rows can never prove absence.
+          hotspotServers: [],
+          hotspotServerProfiles: [],
           collectionReads: ALL_COLLECTIONS_READ_OK,
         };
 
@@ -2367,6 +2380,10 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
             bridges: [],
             bridgePorts: [],
             ipAddresses: [{ '.id': '*1', address: '192.168.88.1/24', interface: 'ether1' }],
+            // R1/R2 contract: the tracked collections must actually be carried —
+            // a snapshot claiming 'OK' without rows can never prove absence.
+            hotspotServers: [],
+            hotspotServerProfiles: [],
             collectionReads: ALL_COLLECTIONS_READ_OK,
           },
           discoveredAt: new Date().toISOString(),
@@ -4542,6 +4559,8 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
 
         const arraySlavesSnapshot = {
           ...baseValidSnapshot,
+          // R2 contract: the profile rows must travel with the 'OK' claim.
+          hotspotServerProfiles: [],
           collectionReads: ALL_COLLECTIONS_READ_OK,
           interfaces: [
             { name: 'ether1', type: 'ether' },
@@ -5057,6 +5076,9 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
         dhcpServers: [],
         natRules: [],
         hotspotServers: [{ name: 'Mikrotik', interface: 'LAN' }],
+        // R2 contract: the profile rows must travel with the 'OK' claim —
+        // otherwise "no profiles" would be a fabricated proof of absence.
+        hotspotServerProfiles: [],
         collectionReads: ALL_COLLECTIONS_READ_OK,
       };
 
@@ -6252,6 +6274,129 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
       expect(setCmds[0].command).not.toContain('guest-pool');
       expect(allowed.generatedCommands.some((c) => c.command.includes('/ip/pool/add'))).toBe(false);
       expect(allowed.canProceed).toBe(true);
+    });
+
+    // ------------------------------------------------------------------
+    // R1/R2 — client-snapshot payload trust on the ADVANCED path.
+    // The same fixtures are asserted on the SMART path in
+    // `mikrotik-provisioning/hotspot-payload-trust.spec.ts`: both paths must
+    // withhold the blind add (DISCOVERY_UNKNOWN / non-overridable conflict)
+    // when the payload cannot prove absence, and both must plan the add when
+    // the payload IS complete (policy parity, scenario "Smart & Advanced").
+    // ------------------------------------------------------------------
+    it('R1 (advanced): a name-only server row fails-closed — no add, no removal, non-overridable conflict', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(baseSnapshot({ hotspotServers: [{ name: 'hs-old' }] })),
+      );
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/hotspot/add'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/hotspot/remove'))).toBe(false);
+      const conflict = preview.conflicts.find((c) => c.resource === 'Hotspot Server:hs-sudafi');
+      expect(conflict).toBeDefined();
+      expect(conflict?.isOverridable).toBe(false);
+      expect(preview.canProceed).toBe(false);
+    });
+
+    it('R1 (advanced): a snapshot WITHOUT the servers field never proves absence — same fail-closed policy', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(baseSnapshot({ hotspotServers: undefined })),
+      );
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/hotspot/add'))).toBe(false);
+      expect(preview.conflicts.some((c) => c.resource === 'Hotspot Server:hs-sudafi')).toBe(true);
+      expect(preview.canProceed).toBe(false);
+    });
+
+    it('R1 (advanced): a COMPLETE server on another interface never blocks our add (parity with the smart path)', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            hotspotServers: [{ id: '*88', name: 'hs-site2', interface: 'ether2', profile: 'default' }],
+          }),
+        ),
+      );
+
+      expect(
+        preview.generatedCommands.some(
+          (c) => c.command.includes('/ip/hotspot/add') && c.command.includes('=name=hs-sudafi'),
+        ),
+      ).toBe(true);
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/hotspot/remove'))).toBe(false);
+      expect(preview.conflicts.some((c) => c.resource === 'Hotspot Server:hs-sudafi')).toBe(false);
+      expect(preview.canProceed).toBe(true);
+    });
+
+    it('R2 (advanced): the LEGACY `hotspotProfiles` key still reaches the engine — ours is reused, never re-added', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            hotspotServerProfiles: undefined,
+            hotspotProfiles: [
+              { id: '*9', name: 'hsp-sudafi', hotspotAddress: '10.5.50.1', dnsName: 'login.sudafi.net' },
+            ],
+          }),
+        ),
+      );
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/hotspot/profile/add'))).toBe(false);
+      expect(preview.conflicts.some((c) => c.resource.includes('Hotspot Server Profile'))).toBe(false);
+      expect(preview.canProceed).toBe(true);
+    });
+
+    it('R2 (advanced): when both keys carry rows the NEW key wins as a whole — no merge, no legacy profile', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            hotspotServerProfiles: [
+              { id: '*1', name: 'hsp-sudafi', hotspotAddress: '10.5.50.1', dnsName: 'login.sudafi.net' },
+            ],
+            hotspotProfiles: [{ id: '*2', name: 'hsp-legacy' }],
+          }),
+        ),
+      );
+
+      // Ours exists under the NEW key -> no creation, and the legacy list is
+      // never consulted (no command may ever mention `hsp-legacy`).
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/hotspot/profile/add'))).toBe(false);
+      expect(preview.generatedCommands.some((c) => c.command.includes('hsp-legacy'))).toBe(false);
+      expect(preview.canProceed).toBe(true);
+    });
+
+    it('R2 (advanced): an explicit FAILED profiles read blocks the profile creation (fabricated absence impossible)', async () => {
+      mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+
+      const preview = await service.preview(
+        'tenant-001',
+        'dev-001',
+        previewDto(
+          baseSnapshot({
+            collectionReads: { ...ALL_COLLECTIONS_READ_OK, hotspotServerProfiles: 'FAILED' },
+          }),
+        ),
+      );
+
+      expect(preview.generatedCommands.some((c) => c.command.includes('/ip/hotspot/profile/add'))).toBe(false);
+      expect(preview.canProceed).toBe(false);
     });
   });
 

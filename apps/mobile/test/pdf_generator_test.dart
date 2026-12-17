@@ -36,8 +36,12 @@ void main() {
       final header = String.fromCharCodes(pdfBytes.sublist(0, 5));
       expect(header, '%PDF-');
 
-      // Verify file can be written to disk
-      final file = File('test_output_football.pdf');
+      // Verify file can be written to disk (temp dir: the suite never writes
+      // into the repository — R4 PDF isolation).
+      final file = File(
+        '${Directory.systemTemp.path}/microtik_pdf_test_output/test_output_football.pdf',
+      );
+      file.parent.createSync(recursive: true);
       await file.writeAsBytes(pdfBytes);
       expect(await file.exists(), isTrue);
       await file.delete();

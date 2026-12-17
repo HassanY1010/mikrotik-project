@@ -9,7 +9,12 @@ import 'package:image/image.dart' as img;
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  final outputDir = Directory('e:/microTik_project/apps/mobile/test_output_pdfs');
+  // PDF isolation (R4): the committed deliverable PDFs live in
+  // `test_output_pdfs/` and must NEVER be rewritten by the test suite — all
+  // generated artifacts go to a disposable temp directory instead.
+  final outputDir = Directory(
+    '${Directory.systemTemp.path}/microtik_pdf_test_output/visual_validation',
+  );
   if (!outputDir.existsSync()) {
     outputDir.createSync(recursive: true);
   }

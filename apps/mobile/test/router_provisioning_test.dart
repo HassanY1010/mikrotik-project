@@ -94,8 +94,21 @@ void main() {
       expect(discovery.ipAddresses.length, 1);
       expect(discovery.ipAddresses.first.address, '192.168.88.1/24');
 
+      // R1: the row travels with its full attributes (not just the name), so
+      // the backend can scope a conflict to the interface and target a
+      // removal by id instead of rejecting the payload fail-closed.
       expect(discovery.hotspotServers.length, 1);
-      expect(discovery.hotspotServers.first, 'hs-default');
+      expect(discovery.hotspotServers.first.name, 'hs-default');
+      expect(discovery.hotspotServers.first.interface, 'bridge-lan');
+      expect(discovery.hotspotServers.first.profile, 'hsp-1');
+      expect(discovery.hotspotServers.first.id, isNull);
+
+      // ...and `toJson` re-emits those attributes (the exact payload the
+      // backend receives): a name-only server row is never produced again.
+      final emitted = discovery.toJson()['hotspotServers'] as List<dynamic>;
+      expect((emitted.first as Map<String, dynamic>)['name'], 'hs-default');
+      expect((emitted.first as Map<String, dynamic>)['interface'], 'bridge-lan');
+      expect((emitted.first as Map<String, dynamic>).containsKey('id'), false);
     });
 
     test('ProvisionPreviewResponse parses planned steps, conflicts, and warnings correctly', () {

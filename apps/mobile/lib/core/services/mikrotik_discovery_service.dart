@@ -944,7 +944,7 @@ class MikrotikDiscoveryService {
   /// Discovers physical interfaces, bridges, IP addresses, and resources directly
   /// from a live MikroTik router on the local network (LAN / Wi-Fi) using REST API.
   /// Maps a REST discovery endpoint to its snapshot collection key (the
-  /// backend's tracked collection names). Only these 17 collections gate
+  /// backend's tracked collection names). Only these 18 collections gate
   /// unique-resource creation decisions downstream.
   static const Map<String, String> _restCollectionKeys = {
     '/interface': 'interfaces',
@@ -969,6 +969,10 @@ class MikrotikDiscoveryService {
     // cleanup — only an 'OK' read carrying a PROVEN count may authorise a
     // removal (fail closed on FAILED/NOT_READ).
     '/ip/hotspot/active': 'activeHotspotSessions',
+    // GLOBAL Hotspot users: gates the CLEAN_SETUP user-profile cleanup — a
+    // profile may only be declared unreferenced after this read succeeded
+    // (fail closed on FAILED/NOT_READ, R3).
+    '/ip/hotspot/user': 'hotspotUsers',
   };
 
   /// Maps a Binary API print path to its snapshot collection key.
@@ -995,9 +999,13 @@ class MikrotikDiscoveryService {
     // cleanup — only an 'OK' read carrying a PROVEN count may authorise a
     // removal (fail closed on FAILED/NOT_READ).
     '/ip/hotspot/active/print': 'activeHotspotSessions',
+    // GLOBAL Hotspot users: gates the CLEAN_SETUP user-profile cleanup — a
+    // profile may only be declared unreferenced after this read succeeded
+    // (fail closed on FAILED/NOT_READ, R3).
+    '/ip/hotspot/user/print': 'hotspotUsers',
   };
 
-  /// Builds the per-collection read state for the 17 tracked collections:
+  /// Builds the per-collection read state for the 18 tracked collections:
   /// a collection is 'FAILED' only when its read was attempted and errored,
   /// otherwise 'OK' (the read ran and its result — possibly empty — stands).
   static Map<String, String> _collectionReadsFromFailures(
@@ -1112,6 +1120,10 @@ class MikrotikDiscoveryService {
           // `_collectionReadsFromFailures` records 'FAILED' for it, so an
           // empty list is never mistaken for proven absence.
           fetchEndpoint('/ip/hotspot/active'),
+          // GLOBAL Hotspot users (index 21 — appended last). Gates the
+          // backend's user-profile cleanup (R3): a failed read must read as
+          // UNKNOWN (field omitted), never as "no user references a profile".
+          fetchEndpoint('/ip/hotspot/user'),
         ]);
 
         final resRaw = normalizeResourceResponse(results[0]);
@@ -1142,6 +1154,12 @@ class MikrotikDiscoveryService {
         // never a fake "0 sessions" that could authorise a cleanup.
         final activeSessionsReadFailed = endpointErrors.containsKey('/ip/hotspot/active');
         final hsActiveRaw = activeSessionsReadFailed ? null : normalizeList(results[20]);
+
+        // GLOBAL Hotspot users (index 21): omitted entirely when the read
+        // failed, so the backend keeps the state UNKNOWN instead of treating
+        // an unread list as "nobody uses this profile" (R3 fail-closed).
+        final hotspotUsersReadFailed = endpointErrors.containsKey('/ip/hotspot/user');
+        final hsUsersRaw = hotspotUsersReadFailed ? null : normalizeList(results[21]);
 
         // NTP servers table (ROS7) is OPTIONAL: a failed read (e.g. ROS6, no such table)
         // must not mark the whole discovery incomplete, but it must leave the NTP state
@@ -1202,6 +1220,7 @@ class MikrotikDiscoveryService {
             hsRaw: hsRaw,
             hsProfilesRaw: hsProfilesRaw,
             hsUserProfilesRaw: hsUserProfilesRaw,
+            hsUsersRaw: hsUsersRaw,
             natRulesRaw: natRulesRaw,
             filterRulesRaw: filterRulesRaw,
             mangleRulesRaw: mangleRulesRaw,
@@ -1271,6 +1290,10 @@ class MikrotikDiscoveryService {
     required List<Map<String, dynamic>> hsRaw,
     required List<Map<String, dynamic>> hsProfilesRaw,
     required List<Map<String, dynamic>> hsUserProfilesRaw,
+    /// GLOBAL Hotspot users (`/ip/hotspot/user`) — `null` when the read did
+    /// not happen or failed (R3): the field is then omitted from the snapshot
+    /// so "unread" can never read as "no user references this profile".
+    List<Map<String, dynamic>>? hsUsersRaw,
     required List<Map<String, dynamic>> natRulesRaw,
     required List<Map<String, dynamic>> filterRulesRaw,
     required List<Map<String, dynamic>> mangleRulesRaw,
@@ -1335,10 +1358,13 @@ class MikrotikDiscoveryService {
         .where((s) => s.isNotEmpty)
         .toList();
 
-    final hotspots = hsRaw
-        .map((m) => m['name']?.toString() ?? '')
-        .where((s) => s.isNotEmpty)
-        .toList();
+    // R1: full Hotspot SERVER rows (`.id` normalized to `id`) — the snapshot
+    // hash, the payload sent upstream and the backend's conflict scoping all
+    // see the SAME complete rows. A row without `interface`/`id` stays visible
+    // (the backend names the missing field) but can never authorize a blind
+    // add or a blind removal downstream — fail-closed there, never dropped here.
+    final hotspotServerModels =
+        normalizeRawEntriesWithIds(hsRaw).map(HotspotServerModel.fromJson).toList();
 
     final now = DateTime.now().toUtc();
     final canonicalSummary = jsonEncode({
@@ -1347,7 +1373,7 @@ class MikrotikDiscoveryService {
       'bridges': bridges,
       'bridgePorts': normalizedBridgePorts,
       'ipAddresses': ipAddresses.map((a) => a.toJson()).toList(),
-      'hotspotServers': hotspots,
+      'hotspotServers': hotspotServerModels.map((h) => h.toJson()).toList(),
       'routes': normalizedRoutes,
       'dhcpServers': normalizedDhcpServers,
     });
@@ -1357,7 +1383,7 @@ class MikrotikDiscoveryService {
       interfaces: ifaces,
       ipAddresses: ipAddresses,
       bridges: bridges,
-      hotspotServers: hotspots,
+      hotspotServers: hotspotServerModels,
       version: resRaw['version']?.toString() ?? rosVersion,
       cpuLoad: (int.tryParse(resRaw['cpu-load']?.toString() ?? '') ?? _parseMikrotikInt(resRaw['cpuLoad'])) ?? avgCpuLoad ?? 0,
       uptime: resRaw['uptime']?.toString() ?? '',
@@ -1371,8 +1397,13 @@ class MikrotikDiscoveryService {
       mangleRules: normalizedMangleRules,
       pppoeClients: normalizedPppoeClients,
       routes: normalizedRoutes,
-      hotspotProfiles: normalizedHsProfiles,
+      // R2: rows travel under the backend's tracked key; `hsUserProfiles` keep
+      // their historical name (unchanged contract).
+      hotspotServerProfiles: normalizedHsProfiles,
       hotspotUserProfiles: normalizedHsUserProfiles,
+      // R3: `null` (read failed / not attempted) stays UNKNOWN upstream; a
+      // real read always yields a list (possibly `[]` = proven empty).
+      hotspotUsers: hsUsersRaw,
       activeHotspotSessionsCount: activeHotspotSessionsCount,
       dns: dnsRaw,
       ntpServers: ntpServersRaw,
@@ -1450,6 +1481,10 @@ class MikrotikDiscoveryService {
       final hsRaw = await printList('/ip/hotspot/print');
       final hsProfilesRaw = await printList('/ip/hotspot/profile/print');
       final hsUserProfilesRaw = await printList('/ip/hotspot/user/profile/print');
+      // GLOBAL Hotspot users: gates the backend's user-profile cleanup (R3).
+      // A failed print lands in `failedPrints` -> 'FAILED' in collectionReads
+      // AND omits the field, so "unread" never reads as "unreferenced".
+      final hsUsersRaw = await printList('/ip/hotspot/user/print');
       final natRulesRaw = await printList('/ip/firewall/nat/print');
       final filterRulesRaw = await printList('/ip/firewall/filter/print');
       final mangleRulesRaw = await printList('/ip/firewall/mangle/print');
@@ -1501,6 +1536,7 @@ class MikrotikDiscoveryService {
         hsRaw: hsRaw,
         hsProfilesRaw: hsProfilesRaw,
         hsUserProfilesRaw: hsUserProfilesRaw,
+        hsUsersRaw: failedPrints.contains('/ip/hotspot/user/print') ? null : hsUsersRaw,
         natRulesRaw: natRulesRaw,
         filterRulesRaw: filterRulesRaw,
         mangleRulesRaw: mangleRulesRaw,

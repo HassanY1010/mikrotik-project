@@ -9,7 +9,12 @@ void main() {
 
   test('Generate and verify physical PDF files for all 8 distinct templates', () async {
     final catalog = CardTemplateImportService.getBuiltInCatalog();
-    final outDir = Directory('test_output_templates');
+    // PDF isolation (R4): the committed deliverable PDFs live in
+    // `test_output_templates/` and must NEVER be rewritten by the test suite —
+    // all generated artifacts go to a disposable temp directory instead.
+    final outDir = Directory(
+      '${Directory.systemTemp.path}/microtik_pdf_test_output/templates',
+    );
     if (!outDir.existsSync()) {
       outDir.createSync(recursive: true);
     }

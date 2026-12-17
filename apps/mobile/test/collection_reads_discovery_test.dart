@@ -5,7 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile/core/models/router_provisioning_models.dart';
 import 'package:mobile/core/services/mikrotik_discovery_service.dart';
 
-/// The 17 collection keys the backend tracks (SNAPSHOT_COLLECTION_KEYS in
+/// The 18 collection keys the backend tracks (SNAPSHOT_COLLECTION_KEYS in
 /// router-provisioning.service.ts). Every key must be present in every
 /// snapshot the app produces, otherwise the backend cannot tell an unread
 /// collection from an empty one.
@@ -29,6 +29,9 @@ const List<String> kBackendCollectionKeys = [
   // Active Hotspot sessions: gates the backend's CLEAN_SETUP foreign-server
   // cleanup (only a proven 'OK' + zero count may authorise a removal).
   'activeHotspotSessions',
+  // GLOBAL Hotspot users: gates the backend's user-profile cleanup (R3) —
+  // only a proven 'OK' read may declare a profile unreferenced.
+  'hotspotUsers',
 ];
 
 class _AllowLocalHttpOverrides extends HttpOverrides {}

@@ -16,6 +16,7 @@ import {
   normalizeCollectionReads,
   type CollectionReadMap,
 } from '../../../core/discovery/collection-read.util';
+import { resolveSnapshotHotspotServers } from '../../../core/discovery/hotspot-servers-payload.util';
 import { resolveActiveDefaultRoutesEgress } from '../utils/topology-helpers.util';
 import type {
   DiscoveredDeviceMetadata,
@@ -219,6 +220,7 @@ export class RouterDiscoveryEngineService {
       hotspotServers,
       hotspotServerProfiles,
       hotspotUserProfiles,
+      hotspotUsers,
       queueTypes,
       schedulers,
       existingBackups,
@@ -267,6 +269,17 @@ export class RouterDiscoveryEngineService {
         false,
       ),
       runTimedQuery('hotspotUserProfiles', () => client.listHotspotProfiles(), [], false),
+      // GLOBAL Hotspot users (`/ip/hotspot/user`): proves whether a Hotspot
+      // USER PROFILE is still referenced by a surviving user (static cards
+      // keep `profile=<name>` while offline — zero active sessions proves
+      // NOTHING about them). Gates the CLEAN_SETUP user-profile cleanup
+      // downstream; optional, so a failed read only withholds that cleanup.
+      runTimedQuery(
+        'hotspotUsers',
+        client.listHotspotUsers ? () => client.listHotspotUsers() : undefined,
+        [],
+        false,
+      ),
       runTimedQuery('queueTypes', client.listQueueTypes ? () => client.listQueueTypes!() : undefined, [], false),
       runTimedQuery('schedulers', client.listSchedulers ? () => client.listSchedulers!() : undefined, [], false),
       runTimedQuery('existingBackups', client.listBackups ? () => client.listBackups!() : undefined, [], false),
@@ -403,6 +416,12 @@ export class RouterDiscoveryEngineService {
       hotspotServers,
       hotspotServerProfiles,
       hotspotUserProfiles,
+      // Only a proven 'OK' read yields the user rows; otherwise the field
+      // stays `undefined` so no planner can declare a user profile unused.
+      hotspotUsers:
+        collectionReads['hotspotUsers'] === 'OK' && Array.isArray(hotspotUsers)
+          ? hotspotUsers
+          : undefined,
       queueTypes,
       schedulers,
       existingBackups,
@@ -485,9 +504,27 @@ export class RouterDiscoveryEngineService {
     const routes = Array.isArray(snapshot.routes) ? snapshot.routes : [];
     const bondingInterfaces = Array.isArray(snapshot.bondingInterfaces) ? snapshot.bondingInterfaces : [];
     const pppoeClients = Array.isArray(snapshot.pppoeClients) ? snapshot.pppoeClients : [];
-    const hotspotServers = Array.isArray(snapshot.hotspotServers) ? snapshot.hotspotServers : [];
-    const hotspotServerProfiles = Array.isArray(snapshot.hotspotServerProfiles) ? snapshot.hotspotServerProfiles : [];
+    // R1 — untrusted client payload: rows are normalized AND the payload must
+    // be proven (non-empty `name` + `interface` on every row) before it may
+    // stand as an 'OK' read. Name-only legacy rows stay visible but are never
+    // proven, so they can neither trigger a blind `/ip/hotspot/add` nor a
+    // removal (see the collection-read gate below).
+    const hotspotServersPayload = resolveSnapshotHotspotServers(snapshot.hotspotServers);
+    const hotspotServers = hotspotServersPayload.rows;
+    // R2 — the profile rows travel under the NEW key `hotspotServerProfiles`
+    // (backend contract); older clients still send `hotspotProfiles`.
+    // Precedence is explicit and never a merge: the new key wins whenever it
+    // carries an array, otherwise the legacy key is used as a whole.
+    const hotspotServerProfilesRaw = Array.isArray(snapshot.hotspotServerProfiles)
+      ? snapshot.hotspotServerProfiles
+      : snapshot.hotspotProfiles;
+    const hotspotServerProfiles = Array.isArray(hotspotServerProfilesRaw)
+      ? hotspotServerProfilesRaw
+      : [];
     const hotspotUserProfiles = Array.isArray(snapshot.hotspotUserProfiles) ? snapshot.hotspotUserProfiles : [];
+    // R3 — global Hotspot users: `undefined` when the snapshot does not carry
+    // them. Never coerced to `[]`: "not carried" must not read as "no user".
+    const hotspotUsers = Array.isArray(snapshot.hotspotUsers) ? snapshot.hotspotUsers : undefined;
     const queueTypes = Array.isArray(snapshot.queueTypes) ? snapshot.queueTypes : [];
     const schedulers = Array.isArray(snapshot.schedulers) ? snapshot.schedulers : [];
     const existingBackups = Array.isArray(snapshot.existingBackups) ? snapshot.existingBackups : [];
@@ -522,6 +559,11 @@ export class RouterDiscoveryEngineService {
       'hotspotServers',
       'hotspotServerProfiles',
       'hotspotUserProfiles',
+      // Global Hotspot users: gates the CLEAN_SETUP user-profile cleanup (a
+      // profile may only be declared unreferenced after a proven read of the
+      // users that could still point at it). Optional by design — a failed
+      // read withholds that cleanup only, never the whole report.
+      'hotspotUsers',
       // PPPoE read state: gates the smart PPPoE planning path (only an 'OK'
       // read may prove the router has no PPPoE client). Deliberately NOT in
       // coreQueryKeys — a failed PPPoE read blocks only the PPPoE flow, not
@@ -548,8 +590,41 @@ export class RouterDiscoveryEngineService {
       collectionReads['clientSnapshotIncomplete'] = 'FAILED';
     } else {
       for (const key of trackedCollections) {
-        collectionReads[key] = Array.isArray((snapshot as any)?.[key]) ? 'OK' : 'NOT_READ';
+        // R2: the profile rows may arrive under the legacy `hotspotProfiles`
+        // key — field presence is evaluated on the RESOLVED rows, so a legacy
+        // client that only sends the old key is still a proven read.
+        const carried =
+          key === 'hotspotServerProfiles'
+            ? Array.isArray(hotspotServerProfilesRaw)
+            : Array.isArray((snapshot as any)?.[key]);
+        collectionReads[key] = carried ? 'OK' : 'NOT_READ';
       }
+    }
+
+    // ---- Payload-trust gate (R1/R2/R3): an 'OK' claim must be backed by a
+    // usable payload. Field presence alone is NOT proof:
+    //  * hotspotServers: name-only rows cannot be scoped to the intended
+    //    interface → a blind `/ip/hotspot/add` (duplicate server) and an
+    //    unscoped removal would both become possible, so the state becomes
+    //    FAILED (unknown) and BOTH are withheld downstream;
+    //  * hotspotServerProfiles: 'OK' with no rows under either key would fake
+    //    a proven-empty profile list (duplicate `/ip/hotspot/profile/add`);
+    //  * hotspotUsers: 'OK' with no rows would fake "no user references this
+    //    profile" and authorise deleting a profile that is still in use.
+    const payloadTrustGates: Array<{ key: string; proven: boolean; reason?: string }> = [
+      { key: 'hotspotServers', proven: hotspotServersPayload.proven, reason: hotspotServersPayload.reason },
+      { key: 'hotspotServerProfiles', proven: Array.isArray(hotspotServerProfilesRaw) },
+      { key: 'hotspotUsers', proven: Array.isArray(hotspotUsers) },
+    ];
+    const payloadTrustWarnings: string[] = [];
+    for (const gate of payloadTrustGates) {
+      if (collectionReads[gate.key] !== 'OK' || gate.proven) continue;
+      collectionReads[gate.key] = 'FAILED';
+      payloadTrustWarnings.push(
+        gate.key === 'hotspotServers'
+          ? `بيانات خوادم الهوتسبوت في اللقطة المرسلة غير كافية لتحديد التعارض (اسم فقط بلا interface/id — السبب: ${gate.reason ?? 'غير معروف'}) — عُولجت الحالة كقراءة فاشلة: لن تُخطط أي إضافة أو حذف حتى تصل بيانات كاملة.`
+          : `حقول (${gate.key}) في اللقطة المرسلة مفقودة رغم ادعاء نجاح القراءة — عُولجت الحالة كقراءة فاشلة لمنع افتراض غياب مُثبت.`,
+      );
     }
     const coreQueryKeys = new Set<string>([
       'systemResource',
@@ -574,6 +649,10 @@ export class RouterDiscoveryEngineService {
         ([key]) =>
           `تعذر جلب (${key}) من اللقطة المرسلة — الحالة غير معروفة ولن تُستخدم لإنشاء عناصر جديدة.`,
       );
+    // Precise operator-facing reason behind each payload-trust downgrade
+    // (R1/R2/R3): the generic message above says WHAT is unknown, this says
+    // WHY the claimed 'OK' payload could not be trusted.
+    completenessWarnings.push(...payloadTrustWarnings);
 
     const { osFamily, majorVersion, minorVersion } = this.capabilityService.parseRouterOsVersion(
       resource.version || meta.rosVersion || '7.15',
@@ -653,6 +732,9 @@ export class RouterDiscoveryEngineService {
       hotspotServers,
       hotspotServerProfiles,
       hotspotUserProfiles,
+      // `undefined` when the snapshot carried no user rows (never `[]`): the
+      // read state below decides whether they may be trusted.
+      hotspotUsers,
       queueTypes,
       schedulers,
       existingBackups,

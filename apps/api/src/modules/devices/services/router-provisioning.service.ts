@@ -31,6 +31,7 @@ import { PrismaService } from '../../../core/database/prisma.service';
 import { MikrotikClientFactory } from '../../../core/mikrotik/mikrotik-client.factory';
 import { EncryptionService } from '../../../core/security/encryption.service';
 import { PlanSigningService } from '../../../core/security/signing.service';
+import { resolveSnapshotHotspotServers } from '../../../core/discovery/hotspot-servers-payload.util';
 import {
   IMikrotikClient,
   RouterResource,
@@ -186,11 +187,12 @@ export class RouterProvisioningService {
       dhcpServers: normalizeArray(raw?.dhcpServers),
       natRules: normalizeArray(raw?.natRules),
       routes: normalizeArray(raw?.routes),
-      hotspotServers: Array.isArray(raw?.hotspotServers)
-        ? raw.hotspotServers
-            .map((h: any) => (typeof h === 'string' ? { name: h } : normalizeEntry(h)))
-            .filter(Boolean)
-        : [],
+      // R1: rows are normalized AND the payload is proven (name + interface on
+      // every row) before `resolveSnapshotCollectionReads` below may report an
+      // 'OK' state for this collection — a name-only legacy row yields an
+      // unknown state, so neither a blind `/ip/hotspot/add` nor a removal can
+      // be planned from it.
+      hotspotServers: resolveSnapshotHotspotServers(raw?.hotspotServers).rows,
       mangleRules: normalizeArray(raw?.mangleRules),
       filterRules: normalizeArray(raw?.filterRules),
       hotspotUserProfiles: normalizeArray(raw?.hotspotUserProfiles),
@@ -202,7 +204,17 @@ export class RouterProvisioningService {
       // a proven empty collection because readers consult the read state.
       pppoeClients: normalizeArray(raw?.pppoeClients),
       dhcpNetworks: normalizeArray(raw?.dhcpNetworks),
-      hotspotServerProfiles: normalizeArray(raw?.hotspotServerProfiles ?? raw?.hotspotProfiles),
+      // R2: legacy clients send the rows under `hotspotProfiles`; the NEW key
+      // wins whenever it carries an array (explicit precedence, never a merge
+      // of two possibly contradicting lists).
+      hotspotServerProfiles: normalizeArray(
+        RouterProvisioningService.resolveHotspotServerProfileRows(raw),
+      ),
+      // R3: `undefined` when the snapshot carries no user rows — "not
+      // carried" must never read as "no user references this profile".
+      hotspotUsers: Array.isArray(raw?.hotspotUsers)
+        ? normalizeArray(raw.hotspotUsers)
+        : undefined,
       dns: raw?.dns && typeof raw.dns === 'object' ? raw.dns : undefined,
       walledGarden:
         raw?.walledGarden && typeof raw.walledGarden === 'object'
@@ -236,6 +248,10 @@ export class RouterProvisioningService {
     'hotspotServers',
     'hotspotServerProfiles',
     'hotspotUserProfiles',
+    // Global Hotspot users: gates the CLEAN_SETUP user-profile cleanup (see
+    // base/routeros adapters) — a profile may only be declared unreferenced
+    // after a proven read of the users that could still point at it.
+    'hotspotUsers',
     // PPPoE read state gates the smart PPPoE planning path (see
     // base-routeros.adapter): only an 'OK' read may prove the router has no
     // PPPoE client, so a snapshot without this key can never authorize an add.
@@ -247,17 +263,66 @@ export class RouterProvisioningService {
   ] as const;
 
   /**
+   * R2 — resolved Hotspot SERVER-profile rows.
+   *
+   * The NEW key `hotspotServerProfiles` is the contract; older clients still
+   * send `hotspotProfiles`. Precedence is explicit — the new key wins whenever
+   * it carries an array — and the two lists are NEVER merged (merging two
+   * possibly contradicting lists would fabricate a state nobody read).
+   * Returns `undefined` when neither key carries an array.
+   */
+  private static resolveHotspotServerProfileRows(
+    raw: Record<string, unknown> | undefined,
+  ): unknown[] | undefined {
+    if (Array.isArray(raw?.['hotspotServerProfiles'])) return raw['hotspotServerProfiles'];
+    if (Array.isArray(raw?.['hotspotProfiles'])) return raw['hotspotProfiles'];
+    return undefined;
+  }
+
+  /**
+   * R1/R2/R3 — payload-trust gate: an 'OK' claim must be backed by a usable
+   * payload. Field presence alone is never proof.
+   *
+   *  * `hotspotServers`: name-only rows cannot be scoped to the intended
+   *    interface, so a blind `/ip/hotspot/add` (duplicate server) and an
+   *    unscoped removal both become possible → state becomes FAILED and BOTH
+   *    are withheld downstream (fail-closed);
+   *  * `hotspotServerProfiles`: 'OK' with no rows under either key would fake
+   *    a proven-empty profile list (duplicate `/ip/hotspot/profile/add`);
+   *  * `hotspotUsers`: 'OK' with no rows would fake "no user references this
+   *    profile" and authorise deleting a profile still in use.
+   */
+  private applySnapshotPayloadTrust(
+    raw: Record<string, unknown> | undefined,
+    out: CollectionReadMap,
+  ): void {
+    const profileRows = RouterProvisioningService.resolveHotspotServerProfileRows(raw);
+    const gates: Array<[key: string, proven: boolean]> = [
+      ['hotspotServers', resolveSnapshotHotspotServers(raw?.['hotspotServers']).proven],
+      ['hotspotServerProfiles', Array.isArray(profileRows)],
+      ['hotspotUsers', Array.isArray(raw?.['hotspotUsers'])],
+    ];
+    for (const [key, proven] of gates) {
+      if (out[key] === 'OK' && !proven) out[key] = 'FAILED';
+    }
+  }
+
+  /**
    * Resolves the per-collection read state carried by a snapshot:
    *  1. explicit `collectionReads` metadata wins (filled per tracked key with
    *     NOT_READ so a partial map can never look complete);
    *  2. a snapshot the client declared incomplete without per-collection
    *     detail proves nothing (clientSnapshotIncomplete = FAILED);
    *  3. legacy snapshots derive strictly from field presence — a missing
-   *     field is NOT_READ, never "proven empty".
+   *     field is NOT_READ, never "proven empty";
+   *  4. in every branch the payload-trust gate may still DOWNGRADE an 'OK'
+   *     claim that is not backed by usable rows (see applySnapshotPayloadTrust).
    */
-  private resolveSnapshotCollectionReads(raw: any): CollectionReadMap {
+  private resolveSnapshotCollectionReads(
+    raw: Record<string, unknown> | undefined,
+  ): CollectionReadMap {
     const out: CollectionReadMap = {};
-    const explicit = normalizeCollectionReads(raw?.collectionReads);
+    const explicit = normalizeCollectionReads(raw?.['collectionReads']);
     if (explicit) {
       for (const key of RouterProvisioningService.SNAPSHOT_COLLECTION_KEYS) {
         out[key] = explicit[key] ?? 'NOT_READ';
@@ -265,15 +330,20 @@ export class RouterProvisioningService {
       for (const [key, state] of Object.entries(explicit)) {
         if (!(key in out)) out[key] = state;
       }
-      return out;
-    }
-    if (raw && typeof raw === 'object' && raw.isComplete === false) {
+    } else if (raw && raw['isComplete'] === false) {
       out['clientSnapshotIncomplete'] = 'FAILED';
-      return out;
+    } else {
+      for (const key of RouterProvisioningService.SNAPSHOT_COLLECTION_KEYS) {
+        // R2: profile rows may arrive under the legacy `hotspotProfiles` key —
+        // presence is evaluated on the RESOLVED rows.
+        const carried =
+          key === 'hotspotServerProfiles'
+            ? RouterProvisioningService.resolveHotspotServerProfileRows(raw) !== undefined
+            : Array.isArray(raw?.[key]);
+        out[key] = carried ? 'OK' : 'NOT_READ';
+      }
     }
-    for (const key of RouterProvisioningService.SNAPSHOT_COLLECTION_KEYS) {
-      out[key] = raw && Array.isArray(raw[key]) ? 'OK' : 'NOT_READ';
-    }
+    this.applySnapshotPayloadTrust(raw, out);
     return out;
   }
 
@@ -1478,7 +1548,7 @@ export class RouterProvisioningService {
       if (client.listDhcpClients) {
         try {
           liveDhcpClients = await client.listDhcpClients();
-        } catch (_) {}
+        } catch { /* optional read — keep the previous value */ }
       }
 
       if (
@@ -1999,7 +2069,7 @@ export class RouterProvisioningService {
                   const normalizedPools = poolsRes.map((r: any) => (r?.attributes ? { id: r.attributes['.id'], ...r.attributes } : r));
                   matchedPool = normalizedPools.find((p: any) => p?.name === poolName);
                 }
-              } catch (_) {}
+              } catch { /* optional read — keep the previous value */ }
             }
 
             if (!matchedPool) {
@@ -2061,7 +2131,7 @@ export class RouterProvisioningService {
                 if (client.listDhcpLeases) {
                   activeCount += (await client.listDhcpLeases()).length;
                 }
-              } catch (_) {}
+              } catch { /* optional read — keep the previous value */ }
 
               if (activeCount > 0 && !dto.allowOverwrite) {
                 executedStages.push({
@@ -2119,7 +2189,7 @@ export class RouterProvisioningService {
                   );
                   recheckPool = normalized2.find((p: any) => p?.name === poolName);
                 }
-              } catch (_) {
+              } catch {
                 recheckPool = undefined;
               }
               // Post-write proof: the re-read must describe the same address
@@ -2180,7 +2250,7 @@ export class RouterProvisioningService {
               try {
                 const profiles = await client.listHotspotProfiles();
                 matchedProfile = profiles.find((p) => p.name === hsProfileName);
-              } catch (_) {}
+              } catch { /* optional read — keep the previous value */ }
             }
 
             if (!matchedProfile) {
@@ -2652,7 +2722,7 @@ export class RouterProvisioningService {
             !!targetProf &&
             !!targetProf.rateLimit &&
             targetProf.rateLimit.trim() === desiredRateLimit;
-        } catch (_) {
+        } catch {
           profileSpeedVerified = false;
         }
       }
@@ -2695,7 +2765,7 @@ export class RouterProvisioningService {
           }
         }
       }
-    } catch (_) {
+    } catch {
       securityPoliciesVerified = false;
     }
 
@@ -2724,7 +2794,7 @@ export class RouterProvisioningService {
         );
         portalFilesVerified = hasLogin && hasAlogin;
       }
-    } catch (_) {
+    } catch {
       portalFilesVerified = false;
     }
 

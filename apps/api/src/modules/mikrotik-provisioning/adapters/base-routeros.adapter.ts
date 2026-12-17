@@ -118,6 +118,39 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     );
   }
 
+  /**
+   * R3 — may a Hotspot USER PROFILE be declared UNREFERENCED (and removed)?
+   *
+   * Zero ACTIVE SESSIONS proves nothing about static users: a card assigned
+   * `profile=<name>` keeps that reference while offline, and the provisioning
+   * flow never removes `/ip/hotspot/user` rows. The only trusted evidence is a
+   * proven read of the GLOBAL users list (`/ip/hotspot/user`).
+   *
+   * Fail-closed — returns `false` (withhold the removal) when:
+   *   * the users collection was not read / not carried (`FAILED`/`NOT_READ`
+   *     or `hotspotUsers` missing) — "unread" is never "nobody references it";
+   *   * any user carries an EMPTY profile — RouterOS still assigns it some
+   *     profile (the default one), so its target is unknown.
+   *
+   * Deliberately silent: this is an optional CLEAN_SETUP cleanup, so a
+   * withheld removal must not block the requested work (same precedent as the
+   * sessions gate for user profiles) — nothing unsafe is ever planned.
+   */
+  protected isUserProfileUnreferenced(
+    discovery: FullRouterDiscoveryReport,
+    profileName: string,
+  ): boolean {
+    const usersRead = this.collectionRead(discovery, 'hotspotUsers');
+    const users = discovery.hotspotUsers;
+    if (usersRead !== 'OK' || !Array.isArray(users)) return false;
+    for (const user of users) {
+      const profile = String((user as { profile?: unknown } | undefined)?.profile ?? '').trim();
+      if (!profile) return false;
+      if (profile === profileName) return false;
+    }
+    return true;
+  }
+
   /** Dependencies that reference the given IP pool (DHCP / Hotspot servers). */
   protected collectPoolDependencies(
     discovery: FullRouterDiscoveryReport,
@@ -1040,14 +1073,34 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
       const keptServers = discovery.hotspotServers.filter(
         (hs) => !isRemovableForeignServer(hs),
       );
-      for (const prof of discovery.hotspotServerProfiles) {
-        if (
+      const removableProfiles = discovery.hotspotServerProfiles.filter(
+        (prof) =>
           prof.name !== 'default' &&
           prof.name !== serverProfileName &&
-          !keptServers.some((s) => s.profile === prof.name) &&
-          prof.id &&
-          isValidRouterOsId(prof.id)
-        ) {
+          Boolean(prof.id) &&
+          isValidRouterOsId(prof.id),
+      );
+      // R2 — a KEPT server that carries NO profile cannot be proven not to
+      // reference one of those profiles (RouterOS reports `default` when the
+      // property is unset and a partial snapshot may simply not carry it).
+      // Deleting on that assumption could remove a profile a running server
+      // still points at, so the removal is withheld AND surfaced as an
+      // unknown-discovery block — the plan may not proceed on a guess.
+      const keptServerWithoutProfile =
+        removableProfiles.length > 0 &&
+        keptServers.some((hs) => !String(hs.profile ?? '').trim());
+      if (keptServerWithoutProfile) {
+        const unprofiled = keptServers.find((hs) => !String(hs.profile ?? '').trim());
+        this.pushResolutionIssue(input, {
+          kind: 'DISCOVERY_UNKNOWN',
+          collection: 'hotspotServerProfiles',
+          resourceType: 'Hotspot Server Profile',
+          identifier: unprofiled?.name || serverProfileName,
+          message: `الخادم المُبقي (${unprofiled?.name || 'بدون اسم'}) لا يحمل حقل الملف التعريفي في البيانات المقروءة — لا يمكن إثبات أن بروفايلات خوادم الهوتسبوت القديمة غير مستخدمة، وأُلغي حذفها (Fail-Closed) — أعد قراءة الخوادم من الراوتر ثم أعد التزويد.`,
+        });
+      } else {
+        for (const prof of removableProfiles) {
+          if (keptServers.some((s) => s.profile === prof.name)) continue;
           cmds.push(
             this.makeCmd(
               order++,
