@@ -2398,12 +2398,28 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
 
         // 3 instead of 4: the unconditional `/ip/hotspot/user/profile/set`
         // against the guessed `*0` id is gone — the default user profile is
-        // only touched when its state was READ and differs (rule B). The
-        // remaining hotspot commands (profile add, named user profile add,
-        // server add) are still asserted to carry no unsupported =comment=.
+        // only touched when its state was READ and differs (rule B).
+        //
+        // OWNERSHIP MARKERS (Smart Legacy Reconciliation): a command we use to
+        // CREATE a Hotspot server / server-profile now carries our marker
+        // comment so the provenance layer can later PROVE ownership without
+        // relying on names. The marker is fixed, secret-free, and is never
+        // written by a `set` — a legacy resource must never be retro-marked.
         expect(hotspotProfileCmds.length).toBeGreaterThanOrEqual(3);
         for (const cmd of hotspotProfileCmds) {
-          expect(cmd.command).not.toContain('=comment=');
+          if (cmd.command.startsWith('/ip/hotspot/profile/add')) {
+            expect(cmd.command).toContain('=comment=SudaFi-Profile');
+          } else if (cmd.command.startsWith('/ip/hotspot/add')) {
+            expect(cmd.command).toContain('=comment=SudaFi-Managed');
+          } else {
+            expect(cmd.command).not.toContain('=comment=');
+          }
+          const commentWord = cmd.command
+            .split(/\s+/)
+            .find((w) => w.startsWith('=comment='));
+          if (commentWord) {
+            expect(commentWord).toMatch(/^=comment=SudaFi-(Profile|Managed)$/);
+          }
         }
       });
 

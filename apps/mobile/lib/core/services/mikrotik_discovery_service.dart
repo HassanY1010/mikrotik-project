@@ -12,6 +12,8 @@ import '../models/models.dart';
 import 'ntp_duplicate_reconciler.dart';
 import 'provisioning_verification.dart';
 import 'hotspot_target_resolution.dart';
+import 'hotspot_ownership.dart';
+import 'hotspot_reconciliation.dart';
 
 /// Structured REST operation representation with verified HTTP method, path, and payload
 class MikrotikRestOperation {
@@ -3290,6 +3292,9 @@ class MikrotikDiscoveryService {
     String directoryName = 'hotspot',
     String? applyToProfile,
     String? clientInterface,
+    String? applyToServer,
+    bool htmlDirectoryConfirmed = false,
+    Map<String, dynamic>? htmlDirectoryApproval,
     int apiPort = 8728,
     bool useSsl = false,
     bool overwriteConfirmed = false,
@@ -3353,6 +3358,20 @@ class MikrotikDiscoveryService {
         );
       }
 
+      // 1b. PROVENANCE (Smart Legacy Reconciliation). Flutter has no database,
+      //     so the only admissible evidence here is the RouterOS `comment`
+      //     marker we write at creation time — the STRONGEST evidence. The
+      //     identity binding for a local publish is "this call opened THE
+      //     connection it is now reading from", which holds by construction.
+      final ownership = classifyRouterRows(
+        tenantId: 'local-portal-publish',
+        deviceId: host,
+        routerIdentityOk: true,
+        servers: _asRouterAttributes(serverRows),
+        profiles: _asRouterAttributes(profileRows),
+      );
+
+      final explicitServer = (applyToServer ?? '').trim();
       final resolution = resolveHotspotTarget(
         profilesReadOk: true, // sendCommand throws on transport failure
         serversReadOk: true,
@@ -3360,6 +3379,10 @@ class MikrotikDiscoveryService {
         servers: _asRouterAttributes(serverRows),
         requestedProfileName: applyToProfile,
         clientInterface: clientInterface,
+        preferredServerNames: explicitServer.isEmpty ? null : [explicitServer],
+        ownershipByServer: ownership.byServer,
+        ownershipByProfile: ownership.byProfile,
+        autoReconcile: true,
       );
       if (!resolution.ok || resolution.target == null) {
         final f = resolution.failure!;
@@ -3405,6 +3428,72 @@ class MikrotikDiscoveryService {
             htmlDirectoryOverride: overrideDir,
           );
         }
+      }
+
+      // 1c. RECONCILIATION PLAN (Smart Legacy Reconciliation). Runs AFTER the
+      //     override gate and strictly BEFORE any file is written. The plan
+      //     only ever permits REUSE / UPDATE_OWNED; anything else stops the
+      //     publish with a structured payload for the disambiguation dialog.
+      //     Nothing is modified by this check — it is read-only.
+      HotspotOwnershipFinding? profileOwnershipFinding;
+      for (final f in ownership.findings) {
+        if (f.resource == HotspotOwnershipResource.hotspotServerProfile &&
+            f.name == targetProfileName) {
+          profileOwnershipFinding = f;
+          break;
+        }
+      }
+      final serverOwnershipMap = <String, HotspotOwnershipFinding>{};
+      for (final f in ownership.findings) {
+        if (f.resource == HotspotOwnershipResource.hotspotServer) {
+          serverOwnershipMap[f.name] = f;
+        }
+      }
+
+      final reconciliationPlan = planHotspotReconciliation(
+        resolution: resolution,
+        profileOwnership: profileOwnershipFinding,
+        serverOwnership: serverOwnershipMap,
+        desiredHtmlDirectory: stagingDir,
+        htmlDirectoryApproved: htmlDirectoryConfirmed,
+        // APPROVAL BINDING: this local session's identity is fixed by
+        // construction (this call opened THE connection it reads from), and
+        // the operator's approval only counts while it still matches this
+        // context AND the freshly resolved target — any drift cancels it.
+        publishContext: HotspotPublishContext(
+          routerIdentity: host,
+          tenantId: 'local-portal-publish',
+          deviceId: host,
+        ),
+        approvalBinding: htmlDirectoryApproval == null
+            ? null
+            : HotspotApprovalBinding.fromJson(htmlDirectoryApproval),
+      );
+
+      if (reconciliationPlan.action == ReconciliationAction.blockUnsafe) {
+        throw PortalPublishException(
+          code: 'RECONCILIATION_BLOCKED',
+          message: reconciliationPlan.message,
+          profileName: reconciliationPlan.profileName,
+          plan: reconciliationPlan.toJson(),
+          candidates: reconciliationPlan.candidates
+              .map((c) => {'server': c.server, 'interface': c.interfaceName, 'profile': c.profile})
+              .toList(),
+        );
+      }
+
+      if (reconciliationPlan.action == ReconciliationAction.requireUserSelection) {
+        throw PortalPublishException(
+          code: 'TARGET_SELECTION_REQUIRED',
+          message: reconciliationPlan.message,
+          profileName: reconciliationPlan.profileName,
+          ownership: profileOwnershipFinding?.classification ?? HotspotOwnershipClass.unknown,
+          ownershipReason: profileOwnershipFinding?.reason,
+          plan: reconciliationPlan.toJson(),
+          candidates: reconciliationPlan.candidates
+              .map((c) => {'server': c.server, 'interface': c.interfaceName, 'profile': c.profile, 'ownership': c.ownership})
+              .toList(),
+        );
       }
 
       // Stage [validation]: central size budget in UTF-8 BYTES (never chars).
@@ -3936,6 +4025,9 @@ class PortalPublishException implements Exception {
     this.rollbackVerified,
     this.rollbackReadBackHtmlDirectory,
     this.candidates,
+    this.plan,
+    this.ownership,
+    this.ownershipReason,
   });
 
   final String code;
@@ -3952,6 +4044,17 @@ class PortalPublishException implements Exception {
   /// Server/profile candidates behind an ambiguous or unserved-interface
   /// resolution failure (see hotspot_target_resolution.dart).
   final List<Map<String, String>>? candidates;
+
+  /// Reconciliation plan behind TARGET_SELECTION_REQUIRED /
+  /// RECONCILIATION_BLOCKED (see hotspot_reconciliation.dart). Carries the
+  /// action, reason, html-directory from/to and authorization so the
+  /// disambiguation dialog can show exactly what would change.
+  final Map<String, dynamic>? plan;
+
+  /// Ownership class + Arabic reason of the resolved target (see
+  /// hotspot_ownership.dart) — shown verbatim in the disambiguation dialog.
+  final String? ownership;
+  final String? ownershipReason;
 
   @override
   String toString() => message;

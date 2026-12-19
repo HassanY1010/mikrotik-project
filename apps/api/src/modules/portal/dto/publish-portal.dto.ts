@@ -14,6 +14,54 @@ export class PortalFileItemDto {
   encoding?: 'utf-8' | 'base64';
 }
 
+/**
+ * Context binding of an operator's html-directory approval on an
+ * UNKNOWN-owned Hotspot Server Profile. The server re-validates EVERY field
+ * against its own session identity and the freshly resolved target right
+ * before writing; any drift cancels the approval (fail-closed) and the
+ * publish stops again with TARGET_SELECTION_REQUIRED.
+ *
+ * Clients never invent these values: they echo `plan.approvalBinding` from
+ * the TARGET_SELECTION_REQUIRED response that showed them the dialog.
+ */
+export class HtmlDirectoryApprovalDto {
+  @ApiPropertyOptional({ description: 'Router identity (connection host) the approval was granted for' })
+  @IsString()
+  routerIdentity: string;
+
+  @ApiPropertyOptional({ description: 'Tenant of the session that granted the approval' })
+  @IsString()
+  tenantId: string;
+
+  @ApiPropertyOptional({ description: 'Device (router record) of the session that granted the approval' })
+  @IsString()
+  deviceId: string;
+
+  @ApiPropertyOptional({ description: 'Stable RouterOS .id of the approved Hotspot Server' })
+  @IsString()
+  serverId: string;
+
+  @ApiPropertyOptional({ description: 'Name of the approved Hotspot Server' })
+  @IsString()
+  serverName: string;
+
+  @ApiPropertyOptional({ description: 'Server Profile name the approval was granted for' })
+  @IsString()
+  profileName: string;
+
+  @ApiPropertyOptional({ description: 'Stable RouterOS .id of that Server Profile' })
+  @IsString()
+  profileId: string;
+
+  @ApiPropertyOptional({ description: 'html-directory value at the moment the operator approved' })
+  @IsString()
+  currentHtmlDirectory: string;
+
+  @ApiPropertyOptional({ description: 'html-directory value the publish wants to write' })
+  @IsString()
+  desiredHtmlDirectory: string;
+}
+
 export class PublishPortalDto {
   @ApiPropertyOptional({ description: 'ID of the template to compile and publish' })
   @IsUUID('4', { message: 'templateId must be a valid UUID' })
@@ -45,6 +93,34 @@ export class PublishPortalDto {
   @IsString()
   @IsOptional()
   clientInterface?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Explicit Hotspot server name to target. Used by the Smart Legacy Reconciliation disambiguation dialog ("pick another"). Only narrows the candidate set — it never widens it.',
+    example: 'hs-sudafi',
+  })
+  @IsString()
+  @IsOptional()
+  applyToServer?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Explicit human approval to switch html-directory on a Hotspot Server Profile whose ownership could NOT be proven by the provenance layer. Without it the publish stops with TARGET_SELECTION_REQUIRED and changes nothing. The approval only takes effect together with htmlDirectoryApproval (context binding) and only while every bound value still matches the live state.',
+    default: false,
+  })
+  @IsBoolean()
+  @IsOptional()
+  htmlDirectoryConfirmed?: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      'Context binding of htmlDirectoryConfirmed: the exact router/tenant/device/server/profile/html-directory values the operator saw and approved (echoed from plan.approvalBinding). Any mismatch with the live state at write time voids the approval — TARGET_SELECTION_REQUIRED is raised again and nothing is written.',
+    type: HtmlDirectoryApprovalDto,
+  })
+  @ValidateNested()
+  @Type(() => HtmlDirectoryApprovalDto)
+  @IsOptional()
+  htmlDirectoryApproval?: HtmlDirectoryApprovalDto;
 
   @ApiPropertyOptional({
     description: 'Custom portal files imported from user device (HTML, CSS, JS, images)',

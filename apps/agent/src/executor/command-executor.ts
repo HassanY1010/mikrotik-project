@@ -302,6 +302,15 @@ export class CommandExecutor {
             files,
             applyToProfile: payload?.applyToProfile,
             clientInterface: payload?.clientInterface,
+            // Disambiguation-dialog answer ("pick another") — narrowing only.
+            applyToServer: payload?.applyToServer,
+            // Explicit operator approval of the html-directory switch on an
+            // UNKNOWN-owned profile, together with its CONTEXT BINDING and
+            // the API-supplied session identity. The worker re-validates the
+            // binding against the live target — a drifted approval is refused.
+            htmlDirectoryConfirmed: payload?.htmlDirectoryConfirmed === true,
+            htmlDirectoryApproval: payload?.htmlDirectoryApproval ?? null,
+            publishContext: payload?.publishContext ?? null,
             // Forward the user's explicit overwrite consent; without this the
             // worker would (correctly) refuse to replace existing staging files.
             overwriteConfirmed: payload?.overwriteConfirmed === true,
@@ -332,6 +341,13 @@ export class CommandExecutor {
         operationId,
         status: 'FAILED',
         errorMessage: safeError,
+        // Structured stop payload (Smart Legacy Reconciliation): lets the
+        // backend/UI render the disambiguation dialog with the authoritative
+        // approvalBinding instead of re-parsing the message text. Carries no
+        // credentials — it is a pure plan snapshot (names, ids, directories).
+        ...(err?.reconciliationPlan
+          ? { result: { reconciliationPlan: err.reconciliationPlan } }
+          : {}),
       };
     }
   }

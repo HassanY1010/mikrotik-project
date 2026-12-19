@@ -1,0 +1,1476 @@
+{
+  "$comment": "Shared TS<->Dart contract fixture for Smart Legacy Reconciliation. Consumed by apps/api/src/modules/portal/hotspot-reconciliation.contract.spec.ts AND apps/mobile/test/hotspot_reconciliation_contract_test.dart — both MUST produce identical verdicts for every case. Pure data: no secrets, no real router, mock rows only.",
+  "version": 1,
+  "markers": {
+    "HOTSPOT_SERVER": "SudaFi-Managed",
+    "HOTSPOT_SERVER_PROFILE": "SudaFi-Profile",
+    "HOTSPOT_USER_PROFILE": "SudaFi-UserProfile"
+  },
+  "ownershipClasses": [
+    "APP_CANONICAL",
+    "APP_CONFIGURED",
+    "APP_LOGGED",
+    "UNKNOWN"
+  ],
+  "reconciliationActions": [
+    "REUSE",
+    "UPDATE_OWNED",
+    "CREATE_NEW",
+    "REQUIRE_USER_SELECTION",
+    "BLOCK_UNSAFE"
+  ],
+  "allowedUpdatePaths": [
+    "html-directory",
+    "disabled"
+  ],
+  "forbiddenRouterCommands": [
+    "/ip/hotspot/remove",
+    "/ip/hotspot/profile/remove",
+    "/ip/hotspot/user/remove",
+    "/ip/hotspot/user/profile/remove",
+    "/interface/remove",
+    "/ip/pool/remove",
+    "/ip/dhcp-server/remove",
+    "/ip/firewall/nat/remove",
+    "/ip/firewall/filter/remove",
+    "/ip/route/remove",
+    "/system/reset-configuration",
+    "/system/reboot"
+  ],
+  "ownershipCases": [
+    {
+      "id": "AC-01",
+      "title": "Marker comment written by us proves ownership (APP_CANONICAL / HIGH)",
+      "resource": "HOTSPOT_SERVER_PROFILE",
+      "name": "hsp-sudafi",
+      "comment": "SudaFi-Profile",
+      "evidence": [],
+      "identity": {
+        "tenantOk": true,
+        "deviceOk": true,
+        "routerIdentityOk": true
+      },
+      "expect": {
+        "classification": "APP_CANONICAL",
+        "confidence": "HIGH",
+        "proven": true
+      }
+    },
+    {
+      "id": "AC-02",
+      "title": "Persisted provisioning configuration proves ownership (APP_CONFIGURED / HIGH)",
+      "resource": "HOTSPOT_SERVER",
+      "name": "hs-sudafi",
+      "comment": null,
+      "evidence": [
+        {
+          "source": "PROVISIONING_CONFIGURATION",
+          "reference": "cfg-123",
+          "detail": "إعداد تزويد محفوظ لهذا الجهاز والمستأجر."
+        }
+      ],
+      "identity": {
+        "tenantOk": true,
+        "deviceOk": true,
+        "routerIdentityOk": true
+      },
+      "expect": {
+        "classification": "APP_CONFIGURED",
+        "confidence": "HIGH",
+        "proven": true
+      }
+    },
+    {
+      "id": "AC-03",
+      "title": "Provisioning operation / command log proves ownership (APP_LOGGED / MEDIUM)",
+      "resource": "HOTSPOT_SERVER_PROFILE",
+      "name": "legacy-hsp",
+      "comment": null,
+      "evidence": [
+        {
+          "source": "PROVISIONING_COMMAND_LOG",
+          "reference": "log-9",
+          "detail": "أمر تزويد منفّذ مسجّل لهذا الجهاز والمستأجر."
+        }
+      ],
+      "identity": {
+        "tenantOk": true,
+        "deviceOk": true,
+        "routerIdentityOk": true
+      },
+      "expect": {
+        "classification": "APP_LOGGED",
+        "confidence": "MEDIUM",
+        "proven": true
+      }
+    },
+    {
+      "id": "AC-04",
+      "title": "No admissible evidence => UNKNOWN, never modified automatically",
+      "resource": "HOTSPOT_SERVER_PROFILE",
+      "name": "hsprof1",
+      "comment": null,
+      "evidence": [],
+      "identity": {
+        "tenantOk": true,
+        "deviceOk": true,
+        "routerIdentityOk": true
+      },
+      "expect": {
+        "classification": "UNKNOWN",
+        "confidence": "NONE",
+        "proven": false
+      }
+    },
+    {
+      "id": "AC-05",
+      "title": "Broken identity binding collapses even a marker comment to UNKNOWN (fail-closed)",
+      "resource": "HOTSPOT_SERVER_PROFILE",
+      "name": "hsp-sudafi",
+      "comment": "SudaFi-Profile",
+      "evidence": [
+        {
+          "source": "PROVISIONING_CONFIGURATION",
+          "reference": "cfg-123",
+          "detail": "إعداد تزويد محفوظ."
+        }
+      ],
+      "identity": {
+        "tenantOk": true,
+        "deviceOk": false,
+        "routerIdentityOk": true
+      },
+      "expect": {
+        "classification": "UNKNOWN",
+        "confidence": "NONE",
+        "proven": false
+      }
+    },
+    {
+      "id": "AC-06",
+      "title": "Name/prefix similarity (hsp-sudafi, no marker) is NEVER evidence",
+      "resource": "HOTSPOT_SERVER_PROFILE",
+      "name": "hsp-sudafi",
+      "comment": null,
+      "evidence": [],
+      "identity": {
+        "tenantOk": true,
+        "deviceOk": true,
+        "routerIdentityOk": true
+      },
+      "expect": {
+        "classification": "UNKNOWN",
+        "confidence": "NONE",
+        "proven": false
+      }
+    },
+    {
+      "id": "AC-07",
+      "title": "A Hotspot USER profile marker never proves SERVER profile ownership (no conflation)",
+      "resource": "HOTSPOT_SERVER_PROFILE",
+      "name": "hsp-sudafi",
+      "comment": "SudaFi-UserProfile",
+      "evidence": [],
+      "identity": {
+        "tenantOk": true,
+        "deviceOk": true,
+        "routerIdentityOk": true
+      },
+      "expect": {
+        "classification": "UNKNOWN",
+        "confidence": "NONE",
+        "proven": false
+      }
+    }
+  ],
+  "resolutionCases": [
+    {
+      "id": "AC-08",
+      "title": "A failed read of either list is a hard ROUTER_READ_FAILED — never a fallback",
+      "params": {
+        "profilesReadOk": false,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot"
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "expect": {
+        "ok": false,
+        "code": "ROUTER_READ_FAILED"
+      }
+    },
+    {
+      "id": "AC-09",
+      "title": "No Hotspot server at all => NO_HOTSPOT_SERVER (profile existence ≠ service)",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot"
+          }
+        ],
+        "servers": [],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "expect": {
+        "ok": false,
+        "code": "NO_HOTSPOT_SERVER"
+      }
+    },
+    {
+      "id": "AC-10",
+      "title": "A disabled server is ignored and reports NO_HOTSPOT_SERVER",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot"
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2",
+            "disabled": "yes"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "expect": {
+        "ok": false,
+        "code": "NO_HOTSPOT_SERVER"
+      }
+    },
+    {
+      "id": "AC-11",
+      "title": "A requested profile that does not exist is refused — no substitution",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot"
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "hsprof-not-there",
+        "clientInterface": ""
+      },
+      "expect": {
+        "ok": false,
+        "code": "REQUESTED_PROFILE_NOT_FOUND"
+      }
+    },
+    {
+      "id": "AC-12",
+      "title": "An existing profile with no enabled server bound to it is refused",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot"
+          },
+          {
+            ".id": "*2",
+            "name": "hsp-unbound",
+            "html-directory": "hotspot"
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "hsp-unbound",
+        "clientInterface": ""
+      },
+      "expect": {
+        "ok": false,
+        "code": "PROFILE_NOT_BOUND_TO_SERVER"
+      }
+    },
+    {
+      "id": "AC-13",
+      "title": "Several enabled servers on DIFFERENT profiles => AMBIGUOUS_SERVER (no first-record-wins)",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "Mikrotik",
+            "html-directory": "hotspot"
+          },
+          {
+            ".id": "*2",
+            "name": "hsp-sudafi",
+            "html-directory": "hotspot"
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-old",
+            "profile": "Mikrotik",
+            "interface": "ether2"
+          },
+          {
+            ".id": "*s2",
+            "name": "hs-sudafi",
+            "profile": "hsp-sudafi",
+            "interface": "ether3"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "expect": {
+        "ok": false,
+        "code": "AMBIGUOUS_SERVER",
+        "candidateCount": 2
+      }
+    },
+    {
+      "id": "AC-14",
+      "title": "clientInterface narrows the candidates to the served interface",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "Mikrotik",
+            "html-directory": "hotspot"
+          },
+          {
+            ".id": "*2",
+            "name": "hsp-sudafi",
+            "html-directory": "hotspot"
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-old",
+            "profile": "Mikrotik",
+            "interface": "ether2"
+          },
+          {
+            ".id": "*s2",
+            "name": "hs-sudafi",
+            "profile": "hsp-sudafi",
+            "interface": "ether3"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": "ether3"
+      },
+      "expect": {
+        "ok": true,
+        "profileName": "hsp-sudafi",
+        "selectionBasis": "client-interface",
+        "ownershipNarrowed": false,
+        "ownershipUncertain": true,
+        "serverCount": 1
+      }
+    },
+    {
+      "id": "AC-15",
+      "title": "preferredServerNames (applyToServer dialog hint) narrows — narrowing only, never widening",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "Mikrotik",
+            "html-directory": "hotspot"
+          },
+          {
+            ".id": "*2",
+            "name": "hsp-sudafi",
+            "html-directory": "hotspot"
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-old",
+            "profile": "Mikrotik",
+            "interface": "ether2"
+          },
+          {
+            ".id": "*s2",
+            "name": "hs-sudafi",
+            "profile": "hsp-sudafi",
+            "interface": "ether3"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": "",
+        "preferredServerNames": [
+          "hs-sudafi"
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "profileName": "hsp-sudafi",
+        "selectionBasis": "preferred-server",
+        "ownershipNarrowed": false,
+        "ownershipUncertain": true,
+        "serverCount": 1
+      }
+    },
+    {
+      "id": "AC-16",
+      "title": "Provenance (autoReconcile) narrows to the provably-owned target only",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "Mikrotik",
+            "html-directory": "hotspot"
+          },
+          {
+            ".id": "*2",
+            "name": "hsp-sudafi",
+            "html-directory": "hotspot"
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-old",
+            "profile": "Mikrotik",
+            "interface": "ether2"
+          },
+          {
+            ".id": "*s2",
+            "name": "hs-sudafi",
+            "profile": "hsp-sudafi",
+            "interface": "ether3"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": "",
+        "autoReconcile": true,
+        "ownershipByProfile": {
+          "Mikrotik": "UNKNOWN",
+          "hsp-sudafi": "APP_CANONICAL"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "profileName": "hsp-sudafi",
+        "selectionBasis": "ownership",
+        "ownershipNarrowed": true,
+        "ownershipUncertain": false,
+        "serverCount": 1
+      }
+    },
+    {
+      "id": "AC-17",
+      "title": "Provenance NEVER widens a choice: nothing provably ours => still AMBIGUOUS_SERVER",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "Mikrotik",
+            "html-directory": "hotspot"
+          },
+          {
+            ".id": "*2",
+            "name": "hsp-sudafi",
+            "html-directory": "hotspot"
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-old",
+            "profile": "Mikrotik",
+            "interface": "ether2"
+          },
+          {
+            ".id": "*s2",
+            "name": "hs-sudafi",
+            "profile": "hsp-sudafi",
+            "interface": "ether3"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": "",
+        "autoReconcile": true,
+        "ownershipByProfile": {
+          "Mikrotik": "UNKNOWN",
+          "hsp-sudafi": "UNKNOWN"
+        }
+      },
+      "expect": {
+        "ok": false,
+        "code": "AMBIGUOUS_SERVER",
+        "candidateCount": 2
+      }
+    }
+  ],
+  "reconciliationCases": [
+    {
+      "id": "AC-18",
+      "title": "html-directory already matches => REUSE, zero writes, UNKNOWN ownership is fine",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot-staging",
+            "html-directory-override": ""
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "planInput": {
+        "desiredHtmlDirectory": "hotspot-staging",
+        "htmlDirectoryApproved": false,
+        "profileOwnership": {
+          "name": "hsp-a",
+          "classification": "UNKNOWN",
+          "confidence": "NONE"
+        }
+      },
+      "expect": {
+        "action": "REUSE",
+        "reason": "HTML_DIRECTORY_ALREADY_MATCHES",
+        "authorization": "NONE",
+        "requiresUserSelection": false,
+        "updatePaths": [],
+        "htmlDirectoryFrom": "hotspot-staging",
+        "htmlDirectoryTo": "hotspot-staging"
+      }
+    },
+    {
+      "id": "AC-19",
+      "title": "Proven-owned profile + real dir change => UPDATE_OWNED, html-directory only",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot",
+            "html-directory-override": ""
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "planInput": {
+        "desiredHtmlDirectory": "hotspot-staging",
+        "htmlDirectoryApproved": false,
+        "profileOwnership": {
+          "name": "hsp-a",
+          "classification": "APP_CANONICAL",
+          "confidence": "HIGH"
+        }
+      },
+      "expect": {
+        "action": "UPDATE_OWNED",
+        "reason": "HTML_DIRECTORY_UPDATE_ON_PROVEN_RESOURCE",
+        "authorization": "PROVEN_OWNERSHIP",
+        "requiresUserSelection": false,
+        "updatePaths": [
+          "html-directory"
+        ],
+        "htmlDirectoryFrom": "hotspot",
+        "htmlDirectoryTo": "hotspot-staging"
+      }
+    },
+    {
+      "id": "AC-20",
+      "title": "UNKNOWN-owned profile + dir change + NO approval => REQUIRE_USER_SELECTION, zero writes",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot",
+            "html-directory-override": ""
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "planInput": {
+        "desiredHtmlDirectory": "hotspot-staging",
+        "htmlDirectoryApproved": false,
+        "profileOwnership": {
+          "name": "hsp-a",
+          "classification": "UNKNOWN",
+          "confidence": "NONE"
+        }
+      },
+      "expect": {
+        "action": "REQUIRE_USER_SELECTION",
+        "reason": "UNKNOWN_OWNERSHIP_HTML_DIRECTORY_CHANGE",
+        "authorization": "NONE",
+        "requiresUserSelection": true,
+        "updatePaths": [],
+        "htmlDirectoryFrom": "hotspot",
+        "htmlDirectoryTo": "hotspot-staging"
+      }
+    },
+    {
+      "id": "AC-21",
+      "title": "UNKNOWN-owned profile + context-BINDING approval matching the live target => UPDATE_OWNED / EXPLICIT_APPROVAL",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot",
+            "html-directory-override": ""
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "planInput": {
+        "desiredHtmlDirectory": "hotspot-staging",
+        "htmlDirectoryApproved": true,
+        "profileOwnership": {
+          "name": "hsp-a",
+          "classification": "UNKNOWN",
+          "confidence": "NONE"
+        },
+        "publishContext": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1"
+        },
+        "approvalBinding": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1",
+          "serverId": "*s1",
+          "serverName": "hs-a",
+          "profileName": "hsp-a",
+          "profileId": "*1",
+          "currentHtmlDirectory": "hotspot",
+          "desiredHtmlDirectory": "hotspot-staging"
+        }
+      },
+      "expect": {
+        "action": "UPDATE_OWNED",
+        "reason": "HTML_DIRECTORY_UPDATE_ON_APPROVED_RESOURCE",
+        "authorization": "EXPLICIT_APPROVAL",
+        "requiresUserSelection": false,
+        "updatePaths": [
+          "html-directory"
+        ],
+        "htmlDirectoryFrom": "hotspot",
+        "htmlDirectoryTo": "hotspot-staging"
+      }
+    },
+    {
+      "id": "AC-22",
+      "title": "A request to touch a forbidden field is BLOCK_UNSAFE and is never executed",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot",
+            "html-directory-override": ""
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "planInput": {
+        "desiredHtmlDirectory": "hotspot-staging",
+        "htmlDirectoryApproved": true,
+        "profileOwnership": {
+          "name": "hsp-a",
+          "classification": "APP_CANONICAL",
+          "confidence": "HIGH"
+        },
+        "forbiddenRequests": [
+          {
+            "path": "interface",
+            "reason": "تغيير الواجهة ممنوع في مسار النشر."
+          }
+        ]
+      },
+      "expect": {
+        "action": "BLOCK_UNSAFE",
+        "reason": "FORBIDDEN_FIELD_REQUEST",
+        "authorization": "NONE",
+        "requiresUserSelection": false,
+        "updatePaths": [],
+        "htmlDirectoryFrom": null,
+        "htmlDirectoryTo": null
+      }
+    },
+    {
+      "id": "AC-23",
+      "title": "A failed Discovery/resolution is never bypassed => BLOCK_UNSAFE with the resolver code",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot"
+          }
+        ],
+        "servers": [],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "planInput": {
+        "desiredHtmlDirectory": "hotspot-staging",
+        "htmlDirectoryApproved": true,
+        "profileOwnership": {
+          "name": "hsp-a",
+          "classification": "APP_CANONICAL",
+          "confidence": "HIGH"
+        }
+      },
+      "expect": {
+        "action": "BLOCK_UNSAFE",
+        "reason": "NO_HOTSPOT_SERVER",
+        "authorization": "NONE",
+        "requiresUserSelection": false,
+        "updatePaths": [],
+        "htmlDirectoryFrom": null,
+        "htmlDirectoryTo": null
+      }
+    },
+    {
+      "id": "AC-26",
+      "title": "Approval bound to a DIFFERENT desired html-directory is void (desired value drift)",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot",
+            "html-directory-override": ""
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "planInput": {
+        "desiredHtmlDirectory": "hotspot-staging",
+        "htmlDirectoryApproved": true,
+        "profileOwnership": {
+          "name": "hsp-a",
+          "classification": "UNKNOWN",
+          "confidence": "NONE"
+        },
+        "publishContext": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1"
+        },
+        "approvalBinding": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1",
+          "serverId": "*s1",
+          "serverName": "hs-a",
+          "profileName": "hsp-a",
+          "profileId": "*1",
+          "currentHtmlDirectory": "hotspot",
+          "desiredHtmlDirectory": "portal2-staging"
+        }
+      },
+      "expect": {
+        "action": "REQUIRE_USER_SELECTION",
+        "reason": "APPROVAL_BINDING_MISMATCH",
+        "authorization": "NONE",
+        "requiresUserSelection": true,
+        "updatePaths": [],
+        "htmlDirectoryFrom": "hotspot",
+        "htmlDirectoryTo": "hotspot-staging",
+        "approvalBindingMismatch": "desiredHtmlDirectory"
+      }
+    },
+    {
+      "id": "AC-27",
+      "title": "Approval bound to ANOTHER Server Profile is void — reusing it on a new target is refused (profile drift)",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot",
+            "html-directory-override": ""
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "planInput": {
+        "desiredHtmlDirectory": "hotspot-staging",
+        "htmlDirectoryApproved": true,
+        "profileOwnership": {
+          "name": "hsp-a",
+          "classification": "UNKNOWN",
+          "confidence": "NONE"
+        },
+        "publishContext": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1"
+        },
+        "approvalBinding": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1",
+          "serverId": "*s1",
+          "serverName": "hs-a",
+          "profileName": "hsp-other",
+          "profileId": "*7",
+          "currentHtmlDirectory": "hotspot",
+          "desiredHtmlDirectory": "hotspot-staging"
+        }
+      },
+      "expect": {
+        "action": "REQUIRE_USER_SELECTION",
+        "reason": "APPROVAL_BINDING_MISMATCH",
+        "authorization": "NONE",
+        "requiresUserSelection": true,
+        "updatePaths": [],
+        "htmlDirectoryFrom": "hotspot",
+        "htmlDirectoryTo": "hotspot-staging",
+        "approvalBindingMismatch": "profileName"
+      }
+    },
+    {
+      "id": "AC-28",
+      "title": "Approval bound to ANOTHER Hotspot Server is void (stable server id drift)",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot",
+            "html-directory-override": ""
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "planInput": {
+        "desiredHtmlDirectory": "hotspot-staging",
+        "htmlDirectoryApproved": true,
+        "profileOwnership": {
+          "name": "hsp-a",
+          "classification": "UNKNOWN",
+          "confidence": "NONE"
+        },
+        "publishContext": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1"
+        },
+        "approvalBinding": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1",
+          "serverId": "*s9",
+          "serverName": "hs-other",
+          "profileName": "hsp-a",
+          "profileId": "*1",
+          "currentHtmlDirectory": "hotspot",
+          "desiredHtmlDirectory": "hotspot-staging"
+        }
+      },
+      "expect": {
+        "action": "REQUIRE_USER_SELECTION",
+        "reason": "APPROVAL_BINDING_MISMATCH",
+        "authorization": "NONE",
+        "requiresUserSelection": true,
+        "updatePaths": [],
+        "htmlDirectoryFrom": "hotspot",
+        "htmlDirectoryTo": "hotspot-staging",
+        "approvalBindingMismatch": "serverId"
+      }
+    },
+    {
+      "id": "AC-29",
+      "title": "Approval bound to the PREVIOUS html-directory value is void (current value drift on the router)",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot",
+            "html-directory-override": ""
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "planInput": {
+        "desiredHtmlDirectory": "hotspot-staging",
+        "htmlDirectoryApproved": true,
+        "profileOwnership": {
+          "name": "hsp-a",
+          "classification": "UNKNOWN",
+          "confidence": "NONE"
+        },
+        "publishContext": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1"
+        },
+        "approvalBinding": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1",
+          "serverId": "*s1",
+          "serverName": "hs-a",
+          "profileName": "hsp-a",
+          "profileId": "*1",
+          "currentHtmlDirectory": "legacy-dir",
+          "desiredHtmlDirectory": "hotspot-staging"
+        }
+      },
+      "expect": {
+        "action": "REQUIRE_USER_SELECTION",
+        "reason": "APPROVAL_BINDING_MISMATCH",
+        "authorization": "NONE",
+        "requiresUserSelection": true,
+        "updatePaths": [],
+        "htmlDirectoryFrom": "hotspot",
+        "htmlDirectoryTo": "hotspot-staging",
+        "approvalBindingMismatch": "currentHtmlDirectory"
+      }
+    },
+    {
+      "id": "AC-30",
+      "title": "Approval granted for ANOTHER router identity is void (router identity drift)",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot",
+            "html-directory-override": ""
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "planInput": {
+        "desiredHtmlDirectory": "hotspot-staging",
+        "htmlDirectoryApproved": true,
+        "profileOwnership": {
+          "name": "hsp-a",
+          "classification": "UNKNOWN",
+          "confidence": "NONE"
+        },
+        "publishContext": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1"
+        },
+        "approvalBinding": {
+          "routerIdentity": "10.0.0.9",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1",
+          "serverId": "*s1",
+          "serverName": "hs-a",
+          "profileName": "hsp-a",
+          "profileId": "*1",
+          "currentHtmlDirectory": "hotspot",
+          "desiredHtmlDirectory": "hotspot-staging"
+        }
+      },
+      "expect": {
+        "action": "REQUIRE_USER_SELECTION",
+        "reason": "APPROVAL_BINDING_MISMATCH",
+        "authorization": "NONE",
+        "requiresUserSelection": true,
+        "updatePaths": [],
+        "htmlDirectoryFrom": "hotspot",
+        "htmlDirectoryTo": "hotspot-staging",
+        "approvalBindingMismatch": "routerIdentity"
+      }
+    },
+    {
+      "id": "AC-31",
+      "title": "Approval granted in ANOTHER tenant session is void (tenant drift)",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot",
+            "html-directory-override": ""
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "planInput": {
+        "desiredHtmlDirectory": "hotspot-staging",
+        "htmlDirectoryApproved": true,
+        "profileOwnership": {
+          "name": "hsp-a",
+          "classification": "UNKNOWN",
+          "confidence": "NONE"
+        },
+        "publishContext": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1"
+        },
+        "approvalBinding": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-2",
+          "deviceId": "device-1",
+          "serverId": "*s1",
+          "serverName": "hs-a",
+          "profileName": "hsp-a",
+          "profileId": "*1",
+          "currentHtmlDirectory": "hotspot",
+          "desiredHtmlDirectory": "hotspot-staging"
+        }
+      },
+      "expect": {
+        "action": "REQUIRE_USER_SELECTION",
+        "reason": "APPROVAL_BINDING_MISMATCH",
+        "authorization": "NONE",
+        "requiresUserSelection": true,
+        "updatePaths": [],
+        "htmlDirectoryFrom": "hotspot",
+        "htmlDirectoryTo": "hotspot-staging",
+        "approvalBindingMismatch": "tenantId"
+      }
+    },
+    {
+      "id": "AC-32",
+      "title": "Approval granted for ANOTHER device is void (device drift)",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot",
+            "html-directory-override": ""
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "planInput": {
+        "desiredHtmlDirectory": "hotspot-staging",
+        "htmlDirectoryApproved": true,
+        "profileOwnership": {
+          "name": "hsp-a",
+          "classification": "UNKNOWN",
+          "confidence": "NONE"
+        },
+        "publishContext": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1"
+        },
+        "approvalBinding": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-2",
+          "serverId": "*s1",
+          "serverName": "hs-a",
+          "profileName": "hsp-a",
+          "profileId": "*1",
+          "currentHtmlDirectory": "hotspot",
+          "desiredHtmlDirectory": "hotspot-staging"
+        }
+      },
+      "expect": {
+        "action": "REQUIRE_USER_SELECTION",
+        "reason": "APPROVAL_BINDING_MISMATCH",
+        "authorization": "NONE",
+        "requiresUserSelection": true,
+        "updatePaths": [],
+        "htmlDirectoryFrom": "hotspot",
+        "htmlDirectoryTo": "hotspot-staging",
+        "approvalBindingMismatch": "deviceId"
+      }
+    },
+    {
+      "id": "AC-33",
+      "title": "Approval flag WITHOUT any context binding is void (no binding sent)",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot",
+            "html-directory-override": ""
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "planInput": {
+        "desiredHtmlDirectory": "hotspot-staging",
+        "htmlDirectoryApproved": true,
+        "profileOwnership": {
+          "name": "hsp-a",
+          "classification": "UNKNOWN",
+          "confidence": "NONE"
+        },
+        "publishContext": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1"
+        }
+      },
+      "expect": {
+        "action": "REQUIRE_USER_SELECTION",
+        "reason": "APPROVAL_BINDING_MISSING",
+        "authorization": "NONE",
+        "requiresUserSelection": true,
+        "updatePaths": [],
+        "htmlDirectoryFrom": "hotspot",
+        "htmlDirectoryTo": "hotspot-staging",
+        "approvalBindingMismatch": "MISSING"
+      }
+    },
+    {
+      "id": "AC-34",
+      "title": "A context-perfect approval still cannot authorise a forbidden field (approval never bypasses safety)",
+      "params": {
+        "profilesReadOk": true,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot",
+            "html-directory-override": ""
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "planInput": {
+        "desiredHtmlDirectory": "hotspot-staging",
+        "htmlDirectoryApproved": true,
+        "profileOwnership": {
+          "name": "hsp-a",
+          "classification": "UNKNOWN",
+          "confidence": "NONE"
+        },
+        "publishContext": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1"
+        },
+        "approvalBinding": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1",
+          "serverId": "*s1",
+          "serverName": "hs-a",
+          "profileName": "hsp-a",
+          "profileId": "*1",
+          "currentHtmlDirectory": "hotspot",
+          "desiredHtmlDirectory": "hotspot-staging"
+        },
+        "forbiddenRequests": [
+          {
+            "path": "interface",
+            "reason": "تغيير الواجهة ممنوع في مسار النشر."
+          }
+        ]
+      },
+      "expect": {
+        "action": "BLOCK_UNSAFE",
+        "reason": "FORBIDDEN_FIELD_REQUEST",
+        "authorization": "NONE",
+        "requiresUserSelection": false,
+        "updatePaths": [],
+        "htmlDirectoryFrom": null,
+        "htmlDirectoryTo": null
+      }
+    },
+    {
+      "id": "AC-35",
+      "title": "Discovery failure is never bypassed — even with a context-perfect approval (zero writes)",
+      "params": {
+        "profilesReadOk": false,
+        "serversReadOk": true,
+        "profiles": [
+          {
+            ".id": "*1",
+            "name": "hsp-a",
+            "html-directory": "hotspot",
+            "html-directory-override": ""
+          }
+        ],
+        "servers": [
+          {
+            ".id": "*s1",
+            "name": "hs-a",
+            "profile": "hsp-a",
+            "interface": "ether2"
+          }
+        ],
+        "requestedProfileName": "",
+        "clientInterface": ""
+      },
+      "planInput": {
+        "desiredHtmlDirectory": "hotspot-staging",
+        "htmlDirectoryApproved": true,
+        "profileOwnership": {
+          "name": "hsp-a",
+          "classification": "UNKNOWN",
+          "confidence": "NONE"
+        },
+        "publishContext": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1"
+        },
+        "approvalBinding": {
+          "routerIdentity": "192.168.88.1",
+          "tenantId": "tenant-1",
+          "deviceId": "device-1",
+          "serverId": "*s1",
+          "serverName": "hs-a",
+          "profileName": "hsp-a",
+          "profileId": "*1",
+          "currentHtmlDirectory": "hotspot",
+          "desiredHtmlDirectory": "hotspot-staging"
+        }
+      },
+      "expect": {
+        "action": "BLOCK_UNSAFE",
+        "reason": "ROUTER_READ_FAILED",
+        "authorization": "NONE",
+        "requiresUserSelection": false,
+        "updatePaths": [],
+        "htmlDirectoryFrom": null,
+        "htmlDirectoryTo": null
+      }
+    }
+  ],
+  "commandPolicyCases": [
+    {
+      "id": "AC-24",
+      "title": "No destructive RouterOS command may ever be produced; only html-directory / disabled may be updated",
+      "allowedUpdatePaths": [
+        "html-directory",
+        "disabled"
+      ],
+      "forbiddenRouterCommands": [
+        "/ip/hotspot/remove",
+        "/ip/hotspot/profile/remove",
+        "/ip/hotspot/user/remove",
+        "/ip/hotspot/user/profile/remove",
+        "/interface/remove",
+        "/ip/pool/remove",
+        "/ip/dhcp-server/remove",
+        "/ip/firewall/nat/remove",
+        "/ip/firewall/filter/remove",
+        "/ip/route/remove",
+        "/system/reset-configuration",
+        "/system/reboot"
+      ]
+    }
+  ],
+  "parityCases": [
+    {
+      "id": "AC-25",
+      "title": "TS and Dart must produce identical verdicts for EVERY case in this fixture"
+    }
+  ]
+}

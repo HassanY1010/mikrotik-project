@@ -116,6 +116,12 @@ class _MockRouterOsBinaryServer {
   /// When true, /ip/hotspot/print fails — a read failure must never be
   /// swallowed into a "pick anything" fallback.
   bool failHotspotServerRead = false;
+  /// RouterOS `comment` emitted on every Hotspot SERVER PROFILE row.
+  /// The default represents a device THIS app provisioned (ownership proven).
+  /// Pass `null` to simulate a LEGACY resource created outside the app —
+  /// ownership is then UNKNOWN and the publish must ask for approval instead
+  /// of touching it silently (Smart Legacy Reconciliation).
+  String? profileComment;
   /// Seed an existing file on the mock router (name must include directories,
   /// e.g. `hotspot-staging/login.html`).
   void seedFile(String name, int size) {
@@ -123,6 +129,11 @@ class _MockRouterOsBinaryServer {
     final id = _fileIdsByName.putIfAbsent(name, () => '*s${_fileIdsByName.length + 1}');
     _fileNamesById[id] = name;
   }
+
+  /// `=comment=...` words for a Hotspot PROFILE row — empty when the row
+  /// simulates a legacy, unmarked resource (ownership UNKNOWN).
+  List<String> _profileCommentAttr() =>
+      profileComment == null ? <String>[] : ['=comment=$profileComment'];
 
   // Read-back sequencing counters (verification print vs the read print that
   // follows a restore attempt).
@@ -140,6 +151,7 @@ class _MockRouterOsBinaryServer {
     this.activeSessions = const [],
     String profileHtmlDirectory = 'hotspot',
     String profileHtmlDirectoryOverride = '',
+    this.profileComment = 'SudaFi-Profile',
   })  : _profileHtmlDirectory = profileHtmlDirectory,
         _profileHtmlDirectoryOverride = profileHtmlDirectoryOverride,
         resourceAttrs = resourceAttrs ??
@@ -392,6 +404,7 @@ class _MockRouterOsBinaryServer {
           '=name=hsprof1',
           '=html-directory=${rollbackReadBackValue ?? _profileHtmlDirectory}',
           '=html-directory-override=$_profileHtmlDirectoryOverride',
+          ..._profileCommentAttr(),
         ]));
         socket.add(_encodeSentence(['!done']));
         return;
@@ -406,6 +419,7 @@ class _MockRouterOsBinaryServer {
           '=name=hsprof1',
           '=html-directory=$value',
           '=html-directory-override=$_profileHtmlDirectoryOverride',
+          ..._profileCommentAttr(),
         ]));
         for (final e in extraProfiles.entries) {
           socket.add(_encodeSentence([
@@ -414,6 +428,7 @@ class _MockRouterOsBinaryServer {
             '=name=${e.key}',
             '=html-directory=${e.value}',
             '=html-directory-override=',
+            ..._profileCommentAttr(),
           ]));
         }
         socket.add(_encodeSentence(['!done']));
@@ -425,6 +440,7 @@ class _MockRouterOsBinaryServer {
         '=name=hsprof1',
         '=html-directory=$_profileHtmlDirectory',
         '=html-directory-override=$_profileHtmlDirectoryOverride',
+        ..._profileCommentAttr(),
       ]));
       for (final e in extraProfiles.entries) {
         socket.add(_encodeSentence([
@@ -433,6 +449,7 @@ class _MockRouterOsBinaryServer {
           '=name=${e.key}',
           '=html-directory=${e.value}',
           '=html-directory-override=',
+          ..._profileCommentAttr(),
         ]));
       }
       socket.add(_encodeSentence(['!done']));
@@ -1130,6 +1147,8 @@ void main() {
       bool overwriteConfirmed = false,
       String applyToProfile = 'hsprof1',
       String? clientInterface,
+      String? applyToServer,
+      bool htmlDirectoryConfirmed = false,
     }) {
       final discovery = MikrotikDiscoveryService();
       return discovery.publishPortalLocally(
@@ -1140,6 +1159,8 @@ void main() {
         directoryName: 'hotspot',
         applyToProfile: applyToProfile,
         clientInterface: clientInterface,
+        applyToServer: applyToServer,
+        htmlDirectoryConfirmed: htmlDirectoryConfirmed,
         apiPort: rosServer.port,
         overwriteConfirmed: overwriteConfirmed,
       );
@@ -1529,6 +1550,384 @@ void main() {
         (res['resolutionNotes'] as List).join(' '),
         contains('لم يتم اختيار خادم واحد عشوائياً'),
       );
+    });
+
+    // --- SMART LEGACY RECONCILIATION: local publish safety gates (AC-01..AC-25) ---
+    // Same contract as the API and the LAN Agent: the plan runs AFTER the
+    // override gate and strictly BEFORE the first file write. Nothing here
+    // ever talks to a real router — `_MockRouterOsBinaryServer` is in-memory.
+
+    const forbiddenRouterCommands = <String>[
+      '/ip/hotspot/remove',
+      '/ip/hotspot/profile/remove',
+      '/ip/hotspot/user/remove',
+      '/ip/hotspot/user/profile/remove',
+      '/interface/remove',
+      '/ip/pool/remove',
+      '/ip/dhcp-server/remove',
+      '/ip/firewall/nat/remove',
+      '/ip/firewall/filter/remove',
+      '/ip/route/remove',
+      '/system/reset-configuration',
+      '/system/reboot',
+    ];
+
+    bool hasForbiddenCommand(List<List<String>> log) =>
+        log.any((c) => forbiddenRouterCommands.contains(c.first));
+
+    bool didWriteAnything(List<List<String>> log) => log.any(
+          (c) =>
+              c.first == '/file/add' ||
+              c.first == '/file/set' ||
+              c.first == '/file/remove' ||
+              c.first == '/ip/hotspot/profile/set' ||
+              c.first == '/ip/hotspot/profile/add' ||
+              c.first == '/ip/hotspot/add' ||
+              c.first == '/ip/hotspot/set' ||
+              c.first == '/interface/set',
+        );
+
+    bool wroteSensitiveField(List<List<String>> log) => log.any(
+          (c) => c.any(
+            (w) =>
+                w.startsWith('=interface=') ||
+                w.startsWith('=profile=') ||
+                w.startsWith('=address-pool=') ||
+                w.startsWith('=hotspot-address=') ||
+                w.startsWith('=dns-name=') ||
+                w.startsWith('=disabled='),
+          ),
+        );
+
+    Future<PortalPublishException> expectLocalPublishFailure(
+      _MockRouterOsBinaryServer server, {
+      String? applyToProfile = 'hsprof1',
+      String? applyToServer,
+      bool htmlDirectoryConfirmed = false,
+      Map<String, dynamic>? htmlDirectoryApproval,
+    }) {
+      final discovery = MikrotikDiscoveryService();
+      return expectPublishFailure(discovery.publishPortalLocally(
+        host: '127.0.0.1',
+        username: 'admin',
+        password: 'secret',
+        files: portalFiles,
+        directoryName: 'hotspot',
+        applyToProfile: applyToProfile,
+        applyToServer: applyToServer,
+        htmlDirectoryConfirmed: htmlDirectoryConfirmed,
+        htmlDirectoryApproval: htmlDirectoryApproval,
+        apiPort: server.port,
+      ));
+    }
+
+    test('AC-20: an UNKNOWN-owned profile stops the local publish BEFORE any write', () async {
+      final server = _MockRouterOsBinaryServer(legacyMd5: false, profileComment: null);
+      await server.start();
+      try {
+        final ex = await expectLocalPublishFailure(server);
+
+        expect(ex.code, 'TARGET_SELECTION_REQUIRED');
+        expect(ex.plan?['action'], 'REQUIRE_USER_SELECTION');
+        expect(ex.plan?['reason'], 'UNKNOWN_OWNERSHIP_HTML_DIRECTORY_CHANGE');
+        expect(ex.plan?['authorization'], 'NONE');
+        expect(ex.plan?['requiresUserSelection'], isTrue);
+        expect(ex.plan?['updates'], isEmpty);
+        expect(ex.ownership, 'UNKNOWN');
+        expect(ex.ownershipReason, isNotNull);
+        expect(ex.profileName, 'hsprof1');
+        expect(ex.candidates, hasLength(1));
+
+        expect(didWriteAnything(server.commandLog), isFalse);
+        expect(hasForbiddenCommand(server.commandLog), isFalse);
+        expect(server._profileHtmlDirectory, 'hotspot');
+      } finally {
+        await server.stop();
+      }
+    });
+
+    test('AC-21: explicit approval BOUND to the exact context allows ONLY the html-directory write',
+        () async {
+      final server = _MockRouterOsBinaryServer(legacyMd5: false, profileComment: null);
+      await server.start();
+      try {
+        final discovery = MikrotikDiscoveryService();
+
+        // Step 1 — the approval flag ALONE (no context binding) is refused
+        // and the thrown plan carries the binding to echo back.
+        final refusal = await expectLocalPublishFailure(
+          server,
+          htmlDirectoryConfirmed: true,
+        );
+        expect(refusal.code, 'TARGET_SELECTION_REQUIRED');
+        expect(refusal.plan?['reason'], 'APPROVAL_BINDING_MISSING');
+        expect(refusal.plan?['approvalBindingMismatch'], 'MISSING');
+        expect(refusal.plan?['updates'], isEmpty);
+        expect(didWriteAnything(server.commandLog), isFalse);
+        expect(server._profileHtmlDirectory, 'hotspot');
+
+        // The binding is built from THIS local session's identity + the
+        // freshly resolved target — never from client-chosen values.
+        final binding =
+            Map<String, dynamic>.from(refusal.plan?['approvalBinding'] as Map);
+        expect(binding, {
+          'routerIdentity': '127.0.0.1',
+          'tenantId': 'local-portal-publish',
+          'deviceId': '127.0.0.1',
+          'serverId': isNotEmpty,
+          'serverName': isNotEmpty,
+          'profileName': 'hsprof1',
+          'profileId': isNotEmpty,
+          'currentHtmlDirectory': 'hotspot',
+          'desiredHtmlDirectory': 'hotspot-staging',
+        });
+
+        // Step 2 — echo the binding unchanged: only html-directory switches.
+        final res = await discovery.publishPortalLocally(
+          host: '127.0.0.1',
+          username: 'admin',
+          password: 'secret',
+          files: portalFiles,
+          directoryName: 'hotspot',
+          applyToProfile: 'hsprof1',
+          htmlDirectoryConfirmed: true,
+          htmlDirectoryApproval: binding,
+          apiPort: server.port,
+        );
+
+        expect(res['success'], isTrue);
+        expect(server._profileHtmlDirectory, 'hotspot-staging');
+
+        final sets =
+            server.commandLog.where((c) => c.first == '/ip/hotspot/profile/set').toList();
+        expect(sets, hasLength(1));
+        expect(sets.first, contains('=html-directory=hotspot-staging'));
+        expect(wroteSensitiveField(server.commandLog), isFalse);
+        expect(hasForbiddenCommand(server.commandLog), isFalse);
+      } finally {
+        await server.stop();
+      }
+    });
+
+    test('AC-26..AC-33 (integration): ANY drifted field of the approval binding voids it — zero writes',
+        () async {
+      final server = _MockRouterOsBinaryServer(legacyMd5: false, profileComment: null);
+      await server.start();
+      try {
+        // Capture the authoritative binding from the first refusal.
+        final refusal = await expectLocalPublishFailure(
+          server,
+          htmlDirectoryConfirmed: true,
+        );
+        final binding =
+            Map<String, dynamic>.from(refusal.plan?['approvalBinding'] as Map);
+        expect(binding, isNotEmpty);
+
+        final drifts = <String, Map<String, dynamic>>{
+          'desiredHtmlDirectory': {'desiredHtmlDirectory': 'another-staging'},
+          'profileName': {'profileName': 'another-profile'},
+          'profileId': {'profileId': '*9'},
+          'serverId': {'serverId': '*s9'},
+          'serverName': {'serverName': 'another-server'},
+          'currentHtmlDirectory': {'currentHtmlDirectory': 'legacy-dir'},
+          'routerIdentity': {'routerIdentity': '10.99.88.77'},
+          'tenantId': {'tenantId': 'another-tenant'},
+          'deviceId': {'deviceId': 'another-device'},
+        };
+
+        for (final entry in drifts.entries) {
+          final drifted = {...binding, ...entry.value};
+          final ex = await expectLocalPublishFailure(
+            server,
+            htmlDirectoryConfirmed: true,
+            htmlDirectoryApproval: drifted,
+          );
+          expect(ex.code, 'TARGET_SELECTION_REQUIRED');
+          expect(ex.plan?['reason'], 'APPROVAL_BINDING_MISMATCH');
+          expect(ex.plan?['approvalBindingMismatch'], entry.key);
+          expect(ex.plan?['updates'], isEmpty);
+          expect(server._profileHtmlDirectory, 'hotspot');
+        }
+
+        // NOT A SINGLE write happened during any of the replays.
+        expect(didWriteAnything(server.commandLog), isFalse);
+        expect(hasForbiddenCommand(server.commandLog), isFalse);
+      } finally {
+        await server.stop();
+      }
+    });
+
+    test('AC-19: a provably-owned profile (marker comment) is updated WITHOUT approval', () async {
+      final server = _MockRouterOsBinaryServer(legacyMd5: false);
+      await server.start();
+      try {
+        final discovery = MikrotikDiscoveryService();
+        final res = await discovery.publishPortalLocally(
+          host: '127.0.0.1',
+          username: 'admin',
+          password: 'secret',
+          files: portalFiles,
+          directoryName: 'hotspot',
+          applyToProfile: 'hsprof1',
+          apiPort: server.port,
+        );
+
+        expect(res['success'], isTrue);
+        expect(server._profileHtmlDirectory, 'hotspot-staging');
+        final sets =
+            server.commandLog.where((c) => c.first == '/ip/hotspot/profile/set').toList();
+        expect(sets, hasLength(1));
+        expect(wroteSensitiveField(server.commandLog), isFalse);
+        expect(hasForbiddenCommand(server.commandLog), isFalse);
+      } finally {
+        await server.stop();
+      }
+    });
+
+    test('AC-13/AC-15: an ambiguous router is refused until an explicit applyToServer hint', () async {
+      // 1) Two provably-owned profiles, no hint → refuse, zero writes.
+      final refused = _MockRouterOsBinaryServer(legacyMd5: false);
+      await refused.start();
+      try {
+        refused.extraProfiles['hsprof2'] = 'hotspot';
+        refused.extraHotspotServers.add({
+          '.id': '*s2',
+          'name': 'hs-second',
+          'interface': 'wlan2',
+          'profile': 'hsprof2',
+        });
+
+        final ex = await expectLocalPublishFailure(refused, applyToProfile: '');
+        expect(ex.code, 'AMBIGUOUS_SERVER');
+        expect(ex.candidates, hasLength(2));
+        expect(didWriteAnything(refused.commandLog), isFalse);
+        expect(hasForbiddenCommand(refused.commandLog), isFalse);
+        expect(refused._profileHtmlDirectory, 'hotspot');
+      } finally {
+        await refused.stop();
+      }
+
+      // 2) The dialog answer (applyToServer) narrows the choice → publish runs.
+      final hinted = _MockRouterOsBinaryServer(legacyMd5: false);
+      await hinted.start();
+      try {
+        hinted.extraProfiles['hsprof2'] = 'hotspot';
+        hinted.extraHotspotServers.add({
+          '.id': '*s2',
+          'name': 'hs-second',
+          'interface': 'wlan2',
+          'profile': 'hsprof2',
+        });
+
+        final discovery = MikrotikDiscoveryService();
+        final res = await discovery.publishPortalLocally(
+          host: '127.0.0.1',
+          username: 'admin',
+          password: 'secret',
+          files: portalFiles,
+          directoryName: 'hotspot',
+          applyToProfile: '',
+          applyToServer: 'hs-sudafi',
+          apiPort: hinted.port,
+        );
+
+        expect(res['success'], isTrue);
+        expect(res['profileUpdated'], 'hsprof1');
+        expect(hinted._profileHtmlDirectory, 'hotspot-staging');
+        // The other profile was never targeted by any settings write.
+        final sets = hinted.commandLog.where((c) => c.first == '/ip/hotspot/profile/set');
+        expect(sets.every((c) => !c.contains('=.id=*xhsprof2')), isTrue);
+        expect(hasForbiddenCommand(hinted.commandLog), isFalse);
+      } finally {
+        await hinted.stop();
+      }
+    });
+
+    test('AC-08/AC-09: a failed read or a missing server is never bypassed, even with a bound approval',
+        () async {
+      // A context-PERFECT looking binding: still worthless — Discovery runs
+      // first and a failed read/missing server blocks unconditionally.
+      final perfectBinding = <String, dynamic>{
+        'routerIdentity': '127.0.0.1',
+        'tenantId': 'local-portal-publish',
+        'deviceId': '127.0.0.1',
+        'serverId': '*s1',
+        'serverName': 'hs-sudafi',
+        'profileName': 'hsprof1',
+        'profileId': '*p1',
+        'currentHtmlDirectory': 'hotspot',
+        'desiredHtmlDirectory': 'hotspot-staging',
+      };
+
+      final failingRead = _MockRouterOsBinaryServer(legacyMd5: false);
+      await failingRead.start();
+      try {
+        failingRead.failHotspotServerRead = true;
+        final ex = await expectLocalPublishFailure(
+          failingRead,
+          htmlDirectoryConfirmed: true,
+          htmlDirectoryApproval: perfectBinding,
+        );
+        expect(ex.code, 'ROUTER_READ_FAILED');
+        expect(didWriteAnything(failingRead.commandLog), isFalse);
+        expect(hasForbiddenCommand(failingRead.commandLog), isFalse);
+        expect(failingRead._profileHtmlDirectory, 'hotspot');
+      } finally {
+        await failingRead.stop();
+      }
+
+      final noServer = _MockRouterOsBinaryServer(legacyMd5: false);
+      await noServer.start();
+      try {
+        noServer.hideHotspotServers = true;
+        final ex2 = await expectLocalPublishFailure(
+          noServer,
+          htmlDirectoryConfirmed: true,
+          htmlDirectoryApproval: perfectBinding,
+        );
+        expect(ex2.code, 'NO_HOTSPOT_SERVER');
+        expect(didWriteAnything(noServer.commandLog), isFalse);
+        expect(hasForbiddenCommand(noServer.commandLog), isFalse);
+        expect(noServer._profileHtmlDirectory, 'hotspot');
+      } finally {
+        await noServer.stop();
+      }
+    });
+
+    test('AC-24: a successful local publish only ever writes html-directory', () async {
+      final server = _MockRouterOsBinaryServer(legacyMd5: false);
+      await server.start();
+      try {
+        final discovery = MikrotikDiscoveryService();
+        await discovery.publishPortalLocally(
+          host: '127.0.0.1',
+          username: 'admin',
+          password: 'secret',
+          files: portalFiles,
+          directoryName: 'hotspot',
+          applyToProfile: 'hsprof1',
+          apiPort: server.port,
+        );
+
+        final settingsWrites = server.commandLog
+            .map((c) => c.first)
+            .where((h) =>
+                h == '/ip/hotspot/profile/set' ||
+                h == '/ip/hotspot/set' ||
+                h == '/ip/hotspot/add' ||
+                h == '/ip/hotspot/enable' ||
+                h == '/ip/hotspot/disable' ||
+                h == '/ip/hotspot/profile/add' ||
+                h == '/interface/set' ||
+                h == '/ip/pool/set' ||
+                h == '/ip/dhcp-server/set')
+            .toList();
+        expect(settingsWrites, ['/ip/hotspot/profile/set']);
+        expect(wroteSensitiveField(server.commandLog), isFalse);
+        expect(hasForbiddenCommand(server.commandLog), isFalse);
+      } finally {
+        await server.stop();
+      }
     });
 
     test('P0 no false success: unproven HTTP/auth stages are labelled, never claimed', () async {

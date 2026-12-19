@@ -28,11 +28,25 @@
  *      `requestedProfileName`). No "first record wins" selection ever happens.
  *   5. When several servers share the ONE resolved profile the publish is safe
  *      (html-directory lives on the profile), but the ambiguity is reported
- *      instead of silently pretending a single server was targeted.
+ *      instead of silently pretending a single server was requested.
+ *   6. SMART LEGACY RECONCILIATION (opt-in, `autoReconcile: true`): when the
+ *      caller supplies provenance (`ownershipByServer` / `ownershipByProfile`)
+ *      the ONLY extra power this resolver gains is narrowing Rule 4 — i.e. it
+ *      may drop candidates that are provably NOT ours so that an unambiguous,
+ *      provably-owned target remains. It never widens a selection, never
+ *      invents a target, and when ownership cannot disambiguate the outcome is
+ *      the same `AMBIGUOUS_SERVER` refusal as before. With `autoReconcile`
+ *      unset/false the behaviour is byte-for-byte the legacy one.
+ *   7. `preferredServerNames` / `preferredInterfaces` are ordered EXPLICIT
+ *      hints supplied by the operator/UI. They only ever narrow, and only when
+ *      at least one candidate matches; a hint that matches nothing is ignored
+ *      (with a note) rather than silently redirecting the publish.
  */
 
 /** Raw RouterOS `!re` attributes (all values are strings on the wire). */
 export type RouterAttributes = Record<string, string | undefined>;
+
+import type { HotspotOwnershipClass } from './hotspot-ownership';
 
 export type HotspotTargetErrorCode =
   /** Either the server list or the profile list could not be read. */
@@ -65,7 +79,37 @@ export interface ResolveHotspotTargetParams {
   requestedProfileName?: string | null;
   /** Interface that serves the client network, when the caller knows it. */
   clientInterface?: string | null;
+  /**
+   * Ordered EXPLICIT server-name hints (operator/UI selection). Narrowing only.
+   */
+  preferredServerNames?: string[] | null;
+  /** Ordered EXPLICIT interface hints. Narrowing only. */
+  preferredInterfaces?: string[] | null;
+  /**
+   * Provenance classification per server `name` (from the ownership layer).
+   * Absent entry == UNKNOWN. Only consulted when `autoReconcile` is true.
+   */
+  ownershipByServer?: Record<string, HotspotOwnershipClass> | null;
+  /**
+   * Provenance classification per profile `name`. Only consulted when
+   * `autoReconcile` is true.
+   */
+  ownershipByProfile?: Record<string, HotspotOwnershipClass> | null;
+  /**
+   * Opt-in: allow provenance to break Rule-4 ties (never to widen a choice).
+   * Default false => the exact legacy behaviour.
+   */
+  autoReconcile?: boolean;
 }
+
+/** Which rule actually produced the resolved target (for audit + dialog). */
+export type HotspotSelectionBasis =
+  | 'requested-profile'
+  | 'client-interface'
+  | 'preferred-interface'
+  | 'preferred-server'
+  | 'ownership'
+  | 'single-bound';
 
 export interface ResolvedHotspotTarget {
   ok: true;
@@ -87,6 +131,19 @@ export interface ResolvedHotspotTarget {
   serverInterface: string | null;
   /** True when more than one enabled server is bound to the resolved profile. */
   serverAmbiguous: boolean;
+  /** Which narrowing rule finally produced this target. */
+  selectionBasis: HotspotSelectionBasis;
+  /**
+   * True when provenance (`ownershipBy*` + `autoReconcile`) narrowed the
+   * candidate set. Never true when the caller supplied no provenance.
+   */
+  ownershipNarrowed: boolean;
+  /**
+   * True when the resolved target could NOT be proven to belong to this app.
+   * The publish path may still REUSE it, but must not modify it without an
+   * explicit human approval (see hotspot-reconciliation.ts).
+   */
+  ownershipUncertain: boolean;
   notes: string[];
 }
 
@@ -109,6 +166,11 @@ function isDisabled(attrs: RouterAttributes): boolean {
   return TRUE_VALUES.has(raw);
 }
 
+/** Proven ownership classes (mirrors isProvenOwnership in hotspot-ownership). */
+function isProvenOwnershipClass(cls: HotspotOwnershipClass | undefined): boolean {
+  return cls === 'APP_CANONICAL' || cls === 'APP_CONFIGURED' || cls === 'APP_LOGGED';
+}
+
 function failure(
   code: HotspotTargetErrorCode,
   message: string,
@@ -127,10 +189,25 @@ export function resolveHotspotTarget(params: ResolveHotspotTargetParams): Hotspo
     servers,
     requestedProfileName = null,
     clientInterface = null,
+    preferredServerNames = null,
+    preferredInterfaces = null,
+    ownershipByServer = null,
+    ownershipByProfile = null,
+    autoReconcile = false,
   } = params;
 
   const requested = requestedProfileName ? requestedProfileName.trim() : '';
   const iface = clientInterface ? clientInterface.trim() : '';
+  const preferredServers = (preferredServerNames ?? [])
+    .map((n) => (n ?? '').trim())
+    .filter((n) => n.length > 0);
+  const preferredIfaces = (preferredInterfaces ?? [])
+    .map((n) => (n ?? '').trim())
+    .filter((n) => n.length > 0);
+
+  let selectionBasis: HotspotSelectionBasis = requested ? 'requested-profile' : 'single-bound';
+  let ownershipNarrowed = false;
+  const notes: string[] = [];
 
   // Rule 1: read failures are fatal — a silent fallback is a false success.
   if (!profilesReadOk || !serversReadOk) {
@@ -213,6 +290,71 @@ export function resolveHotspotTarget(params: ResolveHotspotTargetParams): Hotspo
       );
     }
     candidates = onInterface;
+    selectionBasis = 'client-interface';
+  }
+
+  // Ordered EXPLICIT interface hints: narrowing only, and only when at least
+  // one candidate actually matches. A hint that matches nothing is ignored
+  // (with a note) — a hint must never silently redirect the publish.
+  if (!iface && preferredIfaces.length > 0) {
+    const matchedHint = preferredIfaces.find((hint) =>
+      candidates.some((s) => (s['interface'] ?? '').trim() === hint),
+    );
+    if (matchedHint !== undefined) {
+      const hinted = candidates.filter((s) => (s['interface'] ?? '').trim() === matchedHint);
+      candidates = hinted;
+      selectionBasis = 'preferred-interface';
+      notes.push(`تم ضيّق المرشحين حسب واجهة محددة صراحةً (${matchedHint}).`);
+    } else {
+      notes.push(
+        `لم يطابق أي مرشح الواجهات المقترحة (${preferredIfaces.join('، ')}) — تم تجاهل الاقتراح والاعتماد على القراءة الحالية.`,
+      );
+    }
+  }
+
+  // Ordered EXPLICIT server-name hints: same narrowing-only contract.
+  if (preferredServers.length > 0) {
+    const matchedHint = preferredServers.find((hint) =>
+      candidates.some((s) => (s['name'] ?? '').trim() === hint),
+    );
+    if (matchedHint !== undefined) {
+      const hinted = candidates.filter((s) => (s['name'] ?? '').trim() === matchedHint);
+      candidates = hinted;
+      selectionBasis = 'preferred-server';
+      notes.push(`تم ضيّق المرشحين حسب اسم خادم محدد صراحةً (${matchedHint}).`);
+    } else {
+      notes.push(
+        `لم يطابق أي مرشح أسماء الخوادم المقترحة (${preferredServers.join('، ')}) — تم تجاهل الاقتراح والاعتماد على القراءة الحالية.`,
+      );
+    }
+  }
+
+  // Rule 6 (opt-in): provenance may only NARROW the candidate set so that a
+  // provably-owned, unambiguous target remains. It never widens a choice and
+  // never manufactures one: when nothing is provably ours the candidates are
+  // left untouched and Rule 4 refuses exactly as before.
+  if (autoReconcile && candidates.length > 1) {
+    const owned = candidates.filter((s) =>
+      isProvenOwnershipClass(ownershipByProfile?.[(s['profile'] ?? '').trim()]) ||
+      isProvenOwnershipClass(ownershipByServer?.[(s['name'] ?? '').trim()]),
+    );
+
+    if (owned.length > 0 && owned.length < candidates.length) {
+      const dropped = candidates.length - owned.length;
+      candidates = owned;
+      ownershipNarrowed = true;
+      selectionBasis = 'ownership';
+      notes.push(
+        `استُبعد ${dropped} مرشحاً غير مثبت ملكيتها، وتم الاعتماد فقط على ${owned.length} مورد مثبت ملكيته عبر سجلات التطبيق (${Array.from(new Set(owned.map((s) => (s['profile'] ?? '').trim()))).join('، ')}).`,
+      );
+    } else if (owned.length === candidates.length) {
+      ownershipNarrowed = true;
+      notes.push('جميع المرشحين مثبت ملكيتها عبر سجلات التطبيق — لا حاجة لاستبعاد أي مرشح.');
+    } else {
+      notes.push(
+        'لم يثبت التطبيق ملكية أي مرشح — لن يُستخدم هذا الدليل لاختيار واحد تلقائياً، وسينطبق قاعدة رفض الغموض أدناه.',
+      );
+    }
   }
 
   // Rule 4: different profiles = ambiguous = refused (no arbitrary pick).
@@ -232,7 +374,6 @@ export function resolveHotspotTarget(params: ResolveHotspotTargetParams): Hotspo
     return failure('ROUTER_READ_FAILED', `تعذر قراءة بيانات البروفايل (${profileName}) من الراوتر.${NO_CHANGE_NOTE}`);
   }
 
-  const notes: string[] = [];
   if (requested && resolution === 'requested') {
     notes.push(`تم احترام البروفايل المطلوب صراحةً (${requested}).`);
   }
@@ -249,6 +390,11 @@ export function resolveHotspotTarget(params: ResolveHotspotTargetParams): Hotspo
   }
 
   const primaryServer = candidates.length === 1 ? candidates[0] : null;
+  const resolvedServerKey = primaryServer ? (primaryServer['name'] ?? '').trim() : '';
+  const resolvedClass =
+    ownershipByProfile?.[profileName] ??
+    (resolvedServerKey ? ownershipByServer?.[resolvedServerKey] : undefined);
+  const ownershipUncertain = !isProvenOwnershipClass(resolvedClass);
 
   return {
     ok: true,
@@ -263,6 +409,9 @@ export function resolveHotspotTarget(params: ResolveHotspotTargetParams): Hotspo
     serverName: primaryServer ? (primaryServer['name'] ?? '').trim() || null : null,
     serverInterface: primaryServer ? (primaryServer['interface'] ?? '').trim() || null : null,
     serverAmbiguous,
+    selectionBasis,
+    ownershipNarrowed,
+    ownershipUncertain,
     notes,
   };
 }

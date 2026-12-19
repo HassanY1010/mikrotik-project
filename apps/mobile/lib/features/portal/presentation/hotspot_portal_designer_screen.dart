@@ -1,7 +1,9 @@
 // ignore_for_file: deprecated_member_use
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:dio/dio.dart';
 import 'package:file_picker/file_picker.dart';
 import '../../../core/constants/api_endpoints.dart';
 import '../../../core/providers.dart';
@@ -306,11 +308,69 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
         payload['files'] = _importedBundle!.files.map((f) => f.toJson()).toList();
       }
 
-      // 3. Send upload request to backend
-      final res = await apiClient.post(
-        ApiEndpoints.portalPublish(targetId),
-        data: payload,
-      );
+      // 3. Send upload request to backend.
+      //
+      // SMART LEGACY RECONCILIATION: when the backend cannot prove ownership
+      // of the resolved target (or the plan needs an explicit approval for the
+      // html-directory switch) it stops with TARGET_SELECTION_REQUIRED BEFORE
+      // writing anything. The dialog below then offers exactly three choices:
+      // "use the suggested target" / "pick another" / "cancel" — nothing is
+      // ever auto-modified without that answer.
+      Response<dynamic>? res;
+      _TargetSelectionDecision? decision;
+      for (var attempt = 0; attempt < 3; attempt++) {
+        if (decision != null) {
+          if (decision.approveHtmlDirectory) {
+            payload['htmlDirectoryConfirmed'] = true;
+            // APPROVAL BINDING: echo the plan's authoritative binding so the
+            // backend can verify the consent still matches the live target.
+            if (decision.approvalBinding != null) {
+              payload['htmlDirectoryApproval'] = decision.approvalBinding;
+            }
+          }
+          if (decision.server != null) {
+            payload['applyToServer'] = decision.server;
+          }
+        }
+        try {
+          res = await apiClient.post(
+            ApiEndpoints.portalPublish(targetId),
+            data: payload,
+          );
+          break;
+        } on DioException catch (err) {
+          final pending = _extractTargetSelection(err);
+          // Not a target-selection stop (or already asked twice) → original
+          // error propagates untouched.
+          if (pending == null || attempt == 2) rethrow;
+          if (mounted) setState(() => _isPublishing = false);
+          final next = await _showTargetSelectionDialog(
+            routerName: selectedRouter.name,
+            request: pending,
+          );
+          if (next == null) {
+            // Cancel: the backend already stopped before any write.
+            if (mounted) {
+              setState(() {
+                _isPublishing = false;
+                _isInspecting = false;
+              });
+            }
+            return;
+          }
+          if (mounted) setState(() => _isPublishing = true);
+          decision = next;
+        }
+      }
+      if (res == null) {
+        if (mounted) {
+          setState(() {
+            _isPublishing = false;
+            _isInspecting = false;
+          });
+        }
+        return;
+      }
 
       final raw = res.data;
       final data = (raw is Map && raw['data'] != null) ? raw['data'] : raw;
@@ -339,39 +399,72 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
         }
 
         final discovery = ref.read(mikrotikDiscoveryServiceProvider);
-        Map<String, dynamic> localRes;
-        try {
-          localRes = await discovery.publishPortalLocally(
-            host: selectedRouter.host,
-            username: selectedRouter.username.isNotEmpty ? selectedRouter.username : 'admin',
-            password: sessionPassword!,
-            files: files,
-            directoryName: 'hotspot',
-            // Empty target = unified discovery (profile bound to the enabled
-            // Hotspot server); a hardcoded name would be silently rejected.
-            applyToProfile: '',
-            apiPort: selectedRouter.apiPort,
-            useSsl: selectedRouter.useSsl,
-            overwriteConfirmed: forceOverwrite,
-          );
-        } on PortalPublishException catch (ex) {
-          // Explicit consent is mandatory: when the service reports existing
-          // staging files, ask the user. Dismissing the dialog is NOT consent,
-          // and nothing is overwritten without a positive answer.
-          if (ex.code == 'OVERWRITE_CONFIRMATION_REQUIRED' && !forceOverwrite) {
-            setState(() {
-              _isPublishing = false;
-              _isInspecting = false;
-            });
-            final confirmed = await _showOverwriteWarningDialog(
-              routerName: selectedRouter.name,
-              directoryName: ex.directory ?? 'hotspot-staging',
-              existingFilesCount: ex.existingFilesCount ?? 0,
+        Map<String, dynamic>? localRes;
+        // Same disambiguation contract as the backend path: the local LAN
+        // publish also stops with TARGET_SELECTION_REQUIRED before writing and
+        // waits for "use suggested" / "pick another" / "cancel".
+        _TargetSelectionDecision? localDecision;
+        for (var attempt = 0; attempt < 3; attempt++) {
+          try {
+            localRes = await discovery.publishPortalLocally(
+              host: selectedRouter.host,
+              username: selectedRouter.username.isNotEmpty ? selectedRouter.username : 'admin',
+              password: sessionPassword!,
+              files: files,
+              directoryName: 'hotspot',
+              // Empty target = unified discovery (profile bound to the enabled
+              // Hotspot server); a hardcoded name would be silently rejected.
+              applyToProfile: '',
+              applyToServer: localDecision?.server,
+              htmlDirectoryConfirmed: localDecision?.approveHtmlDirectory ?? false,
+              htmlDirectoryApproval: localDecision?.approvalBinding,
+              apiPort: selectedRouter.apiPort,
+              useSsl: selectedRouter.useSsl,
+              overwriteConfirmed: forceOverwrite,
             );
-            if (!confirmed) return;
-            return _deployPortalToRouter(isReadyMade: isReadyMade, forceOverwrite: true);
+            break;
+          } on PortalPublishException catch (ex) {
+            // Explicit consent is mandatory: when the service reports existing
+            // staging files, ask the user. Dismissing the dialog is NOT consent,
+            // and nothing is overwritten without a positive answer.
+            if (ex.code == 'OVERWRITE_CONFIRMATION_REQUIRED' && !forceOverwrite) {
+              setState(() {
+                _isPublishing = false;
+                _isInspecting = false;
+              });
+              final confirmed = await _showOverwriteWarningDialog(
+                routerName: selectedRouter.name,
+                directoryName: ex.directory ?? 'hotspot-staging',
+                existingFilesCount: ex.existingFilesCount ?? 0,
+              );
+              if (!confirmed) return;
+              return _deployPortalToRouter(isReadyMade: isReadyMade, forceOverwrite: true);
+            }
+
+            if (ex.code != 'TARGET_SELECTION_REQUIRED' || attempt == 2) rethrow;
+
+            setState(() => _isPublishing = false);
+            final next = await _showTargetSelectionDialog(
+              routerName: selectedRouter.name,
+              request: _TargetSelectionRequest.fromPortalException(ex),
+            );
+            if (next == null) {
+              setState(() {
+                _isPublishing = false;
+                _isInspecting = false;
+              });
+              return;
+            }
+            setState(() => _isPublishing = true);
+            localDecision = next;
           }
-          rethrow;
+        }
+        if (localRes == null) {
+          setState(() {
+            _isPublishing = false;
+            _isInspecting = false;
+          });
+          return;
         }
 
         msg = localRes['message']?.toString() ??
@@ -429,6 +522,254 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
       }
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // Smart Legacy Reconciliation: target-selection disambiguation
+  // ---------------------------------------------------------------------------
+  /// Extracts the structured `TARGET_SELECTION_REQUIRED` payload from the
+  /// backend (NestJS HttpExceptionFilter → `error.code` + `error.details`).
+  /// Returns null for every other failure so it can never swallow an error.
+  static _TargetSelectionRequest? _extractTargetSelection(DioException err) {
+    final raw = err.response?.data;
+    Map<String, dynamic>? map;
+    if (raw is Map) {
+      map = Map<String, dynamic>.from(raw);
+    } else if (raw is String && raw.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) map = Map<String, dynamic>.from(decoded);
+      } catch (_) {
+        return null;
+      }
+    }
+    if (map == null) return null;
+
+    final error = map['error'];
+    final code = error is Map
+        ? error['code']?.toString()
+        : (map['code']?.toString() ?? error?.toString());
+    if (code != 'TARGET_SELECTION_REQUIRED') return null;
+
+    final details = (error is Map ? error['details'] : null) ?? map['details'];
+    final detailsMap = details is Map ? Map<String, dynamic>.from(details) : const <String, dynamic>{};
+    return _TargetSelectionRequest(
+      message: (error is Map ? error['message'] : null)?.toString() ??
+          map['message']?.toString() ??
+          'تعذر تحديد الهدف المطلوب للنشر تلقائياً.',
+      profileName: detailsMap['profileName']?.toString() ?? map['profileName']?.toString(),
+      ownership: detailsMap['ownership']?.toString(),
+      ownershipReason: detailsMap['ownershipReason']?.toString(),
+      plan: detailsMap['plan'] is Map ? Map<String, dynamic>.from(detailsMap['plan'] as Map) : null,
+      candidates: _candidateList(detailsMap['candidates'] ?? map['candidates']),
+    );
+  }
+
+  /// The context binding the backend attached to the plan
+  /// (`plan.approvalBinding`) — echoed back verbatim on approval so the
+  /// server can verify the consent still matches the live target.
+  static Map<String, dynamic>? _approvalBindingOf(_TargetSelectionRequest request) {
+    final raw = request.plan?['approvalBinding'];
+    if (raw is Map) return Map<String, dynamic>.from(raw);
+    return null;
+  }
+
+  static List<Map<String, String>> _candidateList(dynamic raw) {
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map>()
+        .map((c) => Map<String, String>.from(
+              c.map((k, v) => MapEntry(k.toString(), v?.toString() ?? '')),
+            ))
+        .toList();
+  }
+
+  /// Arabic disambiguation dialog: shows the suggested server / profile /
+  /// interface / html-directory / ownership state + reason and a warning, and
+  /// offers exactly: use suggested / pick another / cancel.
+  Future<_TargetSelectionDecision?> _showTargetSelectionDialog({
+    required String routerName,
+    required _TargetSelectionRequest request,
+  }) async {
+    final plan = request.plan ?? const <String, dynamic>{};
+    final suggestedServer =
+        (plan['serverName']?.toString() ?? request.candidates.firstOrNull?['server'] ?? '')
+            .trim();
+    final suggestedProfile =
+        (plan['profileName']?.toString() ?? request.profileName ?? '').trim();
+    final suggestedInterface = (plan['interfaceName']?.toString() ?? '').trim();
+    final htmlFrom = (plan['htmlDirectoryFrom']?.toString() ?? '').trim();
+    final htmlTo = (plan['htmlDirectoryTo']?.toString() ?? '').trim();
+    final reason = (plan['reason']?.toString() ?? '').trim();
+    final ownership = (request.ownership ?? 'UNKNOWN').trim();
+
+    final ownershipLabel = switch (ownership) {
+      'APP_CANONICAL' => 'مثبتة (تعليق إدارة التطبيق)',
+      'APP_CONFIGURED' => 'مثبتة (سجل تزويد التطبيق)',
+      'APP_LOGGED' => 'مثبتة (سجل أوامر التطبيق)',
+      _ => 'غير مثبتة (مورد قديم/غير معروف)',
+    };
+
+    // Dialog state lives OUTSIDE the StatefulBuilder so a rebuild (e.g. after
+    // ticking a radio) keeps the user's in-progress choice.
+    var showPicker = false;
+    var pickedServer = suggestedServer;
+
+    return showDialog<_TargetSelectionDecision>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          return AlertDialog(
+            backgroundColor: ctx.bgCard,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(18),
+              side: const BorderSide(color: Color(0xFFF59E0B), width: 1.5),
+            ),
+            title: Row(
+              children: [
+                const Icon(Icons.rule_rounded, color: Color(0xFFF59E0B), size: 24),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'تحديد هدف النشر يدوياً',
+                    style: TextStyle(
+                        color: ctx.textPrimary, fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    request.message,
+                    style: TextStyle(color: ctx.textSecondary, fontSize: 13, height: 1.5),
+                  ),
+                  const SizedBox(height: 12),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: ctx.bgCard,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0xFFF59E0B).withOpacity(0.35)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _kv(ctx, 'الراوتر', routerName),
+                        _kv(ctx, 'الخادم المقترح', suggestedServer.isEmpty ? '—' : suggestedServer),
+                        _kv(ctx, 'البروفايل', suggestedProfile.isEmpty ? '—' : suggestedProfile),
+                        _kv(ctx, 'الواجهة', suggestedInterface.isEmpty ? '—' : suggestedInterface),
+                        _kv(ctx, 'html-directory الحالي', htmlFrom.isEmpty ? '—' : htmlFrom),
+                        if (htmlTo.isNotEmpty) _kv(ctx, 'html-directory بعد النشر', htmlTo),
+                        _kv(ctx, 'حالة الملكية', ownershipLabel),
+                        if (reason.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: Text(
+                              'السبب: $reason',
+                              style: TextStyle(color: ctx.textSecondary, fontSize: 12, height: 1.4),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF59E0B).withOpacity(0.12),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0xFFF59E0B).withOpacity(0.3)),
+                    ),
+                    child: const Text(
+                      'تحذير: لن يتغيّر أي إعداد على الراوتر قبل اختيارك. الاختيار "المقترح" يغيّر html-directory على البروفايل الظاهر أعلاه فقط، ولا يحذف أي خادم أو بروفايل أو واجهة.',
+                      style: TextStyle(color: Color(0xFFF59E0B), fontSize: 12, height: 1.4),
+                    ),
+                  ),
+                  if (showPicker) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      'اختر خادماً آخر من المرشحين:',
+                      style: TextStyle(color: ctx.textPrimary, fontSize: 13, fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 6),
+                    for (final c in request.candidates)
+                      RadioListTile<String>(
+                        dense: true,
+                        value: c['server'] ?? '',
+                        groupValue: pickedServer,
+                        onChanged: (v) => setDialogState(() => pickedServer = v ?? ''),
+                        title: Text(
+                          '${c['server'] ?? '?'} — بروفايل ${c['profile'] ?? '?'} — واجهة ${c['interface'] ?? '-'}',
+                          style: TextStyle(color: ctx.textSecondary, fontSize: 12),
+                        ),
+                        subtitle: Text(
+                          'ملكية: ${c['ownership'] ?? 'UNKNOWN'}',
+                          style: TextStyle(color: ctx.textSecondary, fontSize: 11),
+                        ),
+                      ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: Text('إلغاء', style: TextStyle(color: ctx.textSecondary)),
+              ),
+              if (request.candidates.isNotEmpty)
+                TextButton(
+                  onPressed: () =>
+                      setDialogState(() => showPicker = !showPicker),
+                  child: Text(
+                    showPicker ? 'إخفاء القائمة' : 'اختيار خادم آخر',
+                    style: const TextStyle(color: Color(0xFF3B82F6)),
+                  ),
+                ),
+              ElevatedButton(
+                onPressed: () => Navigator.of(ctx).pop(
+                  showPicker && pickedServer.isNotEmpty && pickedServer != suggestedServer
+                      ? _TargetSelectionDecision(approveHtmlDirectory: false, server: pickedServer)
+                      : _TargetSelectionDecision(
+                          approveHtmlDirectory: true,
+                          server: null,
+                          // Echo the backend's authoritative binding verbatim:
+                          // the approval is only valid for THIS router, tenant,
+                          // device, server, profile and both directory values.
+                          approvalBinding: _approvalBindingOf(request),
+                        ),
+                ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF10B981),
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                ),
+                child: const Text('استخدام المقترح'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  static Widget _kv(BuildContext ctx, String k, String v) => Padding(
+        padding: const EdgeInsets.only(bottom: 4),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('$k: ',
+                style: TextStyle(color: ctx.textSecondary, fontSize: 12, fontWeight: FontWeight.bold)),
+            Expanded(
+              child: Text(v, style: TextStyle(color: ctx.textPrimary, fontSize: 12, height: 1.4)),
+            ),
+          ],
+        ),
+      );
 
   // ---------------------------------------------------------------------------
   // Dialogs: Overwrite Warning & Deployment Success
@@ -1878,4 +2219,58 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
       ],
     );
   }
+}
+
+/// Structured `TARGET_SELECTION_REQUIRED` payload coming from either the
+/// backend (NestJS exception filter) or the local LAN publish service.
+class _TargetSelectionRequest {
+  const _TargetSelectionRequest({
+    required this.message,
+    this.profileName,
+    this.ownership,
+    this.ownershipReason,
+    this.plan,
+    this.candidates = const [],
+  });
+
+  final String message;
+  final String? profileName;
+  final String? ownership;
+  final String? ownershipReason;
+  final Map<String, dynamic>? plan;
+  final List<Map<String, String>> candidates;
+
+  /// Builds the same request from the local `PortalPublishException`, which
+  /// already carries `plan` + `candidates` (see hotspot_reconciliation.dart).
+  factory _TargetSelectionRequest.fromPortalException(PortalPublishException ex) {
+    return _TargetSelectionRequest(
+      message: ex.message,
+      profileName: ex.profileName,
+      ownership: ex.ownership ?? 'UNKNOWN',
+      ownershipReason: ex.ownershipReason,
+      plan: ex.plan,
+      candidates: (ex.candidates ?? const <Map<String, String>>[]),
+    );
+  }
+}
+
+/// The user's answer to the disambiguation dialog.
+class _TargetSelectionDecision {
+  const _TargetSelectionDecision({
+    required this.approveHtmlDirectory,
+    this.server,
+    this.approvalBinding,
+  });
+
+  /// "use the suggested target" ? approve the html-directory switch.
+  final bool approveHtmlDirectory;
+
+  /// "pick another" ? explicit server name narrowing hint.
+  final String? server;
+
+  /// Context binding echoed from `plan.approvalBinding`: the approval only
+  /// applies to that exact router/tenant/device/server/profile/directory set.
+  /// A changed target or value on retry voids it (the backend stops again
+  /// with TARGET_SELECTION_REQUIRED and the dialog is shown anew).
+  final Map<String, dynamic>? approvalBinding;
 }

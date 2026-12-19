@@ -18,7 +18,16 @@
 //      "First record wins" selection never happens.
 //   5. Several servers sharing the ONE resolved profile is reported
 //      (serverAmbiguous) instead of pretending a single server was targeted.
+//   6. SMART LEGACY RECONCILIATION (opt-in, autoReconcile: true): provenance
+//      may only NARROW Rule 4 down to provably-owned targets. It never widens
+//      a selection and never invents one; when ownership cannot disambiguate,
+//      the result is the same AMBIGUOUS_SERVER refusal.
+//   7. preferredServerNames / preferredInterfaces are ordered EXPLICIT hints.
+//      They only narrow, and only when at least one candidate matches; a hint
+//      that matches nothing is ignored (with a note).
 // =============================================================================
+
+import 'hotspot_ownership.dart';
 
 /// Raw RouterOS `!re` attributes (values are strings on the wire).
 typedef RouterAttributes = Map<String, String?>;
@@ -67,6 +76,9 @@ class ResolvedHotspotTarget {
     required this.htmlDirectoryOverride,
     required this.servers,
     required this.serverAmbiguous,
+    required this.selectionBasis,
+    required this.ownershipNarrowed,
+    required this.ownershipUncertain,
     required this.notes,
   });
 
@@ -78,6 +90,16 @@ class ResolvedHotspotTarget {
   final String htmlDirectoryOverride;
   final List<RouterAttributes> servers;
   final bool serverAmbiguous;
+
+  /// Which narrowing rule finally produced this target.
+  final String selectionBasis;
+
+  /// True when provenance narrowed the candidate set.
+  final bool ownershipNarrowed;
+
+  /// True when the resolved target could NOT be proven to belong to this app.
+  final bool ownershipUncertain;
+
   final List<String> notes;
 
   String get profileId => _clean(profile, '.id');
@@ -129,9 +151,26 @@ HotspotResolutionResult resolveHotspotTarget({
   required List<RouterAttributes> servers,
   String? requestedProfileName,
   String? clientInterface,
+  List<String>? preferredServerNames,
+  List<String>? preferredInterfaces,
+  Map<String, String>? ownershipByServer,
+  Map<String, String>? ownershipByProfile,
+  bool autoReconcile = false,
 }) {
   final requested = (requestedProfileName ?? '').trim();
   final iface = (clientInterface ?? '').trim();
+  final preferredServers = (preferredServerNames ?? [])
+      .map((n) => n.trim())
+      .where((n) => n.isNotEmpty)
+      .toList();
+  final preferredIfaces = (preferredInterfaces ?? [])
+      .map((n) => n.trim())
+      .where((n) => n.isNotEmpty)
+      .toList();
+
+  var selectionBasis = requested.isNotEmpty ? 'requested-profile' : 'single-bound';
+  var ownershipNarrowed = false;
+  final notes = <String>[];
 
   // Rule 1: read failures are fatal — a silent fallback is a false success.
   if (!profilesReadOk || !serversReadOk) {
@@ -225,6 +264,75 @@ HotspotResolutionResult resolveHotspotTarget({
       );
     }
     candidates = onInterface;
+    selectionBasis = 'client-interface';
+  }
+
+  // Ordered EXPLICIT interface hints: narrowing only, and only when at least
+  // one candidate actually matches. A hint that matches nothing is ignored
+  // (with a note) — a hint must never silently redirect the publish.
+  if (iface.isEmpty && preferredIfaces.isNotEmpty) {
+    String? matchedHint;
+    for (final hint in preferredIfaces) {
+      if (candidates.any((s) => _clean(s, 'interface') == hint)) {
+        matchedHint = hint;
+        break;
+      }
+    }
+    if (matchedHint != null) {
+      candidates = candidates.where((s) => _clean(s, 'interface') == matchedHint).toList();
+      selectionBasis = 'preferred-interface';
+      notes.add('تم ضيّق المرشحين حسب واجهة محددة صراحةً ($matchedHint).');
+    } else {
+      notes.add('لم يطابق أي مرشح الواجهات المقترحة (${preferredIfaces.join('، ')}) — تم تجاهل الاقتراح والاعتماد على القراءة الحالية.');
+    }
+  }
+
+  // Ordered EXPLICIT server-name hints: same narrowing-only contract.
+  if (preferredServers.isNotEmpty) {
+    String? matchedHint;
+    for (final hint in preferredServers) {
+      if (candidates.any((s) => _clean(s, 'name') == hint)) {
+        matchedHint = hint;
+        break;
+      }
+    }
+    if (matchedHint != null) {
+      candidates = candidates.where((s) => _clean(s, 'name') == matchedHint).toList();
+      selectionBasis = 'preferred-server';
+      notes.add('تم ضيّق المرشحين حسب اسم خادم محدد صراحةً ($matchedHint).');
+    } else {
+      notes.add('لم يطابق أي مرشح أسماء الخوادم المقترحة (${preferredServers.join('، ')}) — تم تجاهل الاقتراح والاعتماد على القراءة الحالية.');
+    }
+  }
+
+  // Rule 6 (opt-in): provenance may only NARROW the candidate set so that a
+  // provably-owned, unambiguous target remains. It never widens a choice and
+  // never manufactures one: when nothing is provably ours the candidates are
+  // left untouched and Rule 4 refuses exactly as before.
+  if (autoReconcile && candidates.length > 1) {
+    bool isProvenClass(String? cls) => isProvenOwnership(cls ?? HotspotOwnershipClass.unknown);
+
+    final owned = candidates
+        .where(
+          (s) =>
+              isProvenClass(ownershipByProfile?[_clean(s, 'profile')]) ||
+              isProvenClass(ownershipByServer?[_clean(s, 'name')]),
+        )
+        .toList();
+
+    if (owned.isNotEmpty && owned.length < candidates.length) {
+      final dropped = candidates.length - owned.length;
+      candidates = owned;
+      ownershipNarrowed = true;
+      selectionBasis = 'ownership';
+      final ownedProfileNames = owned.map((s) => _clean(s, 'profile')).toSet().join('، ');
+      notes.add('استُبعد $dropped مرشحاً غير مثبت ملكيتها، وتم الاعتماد فقط على ${owned.length} مورد مثبت ملكيته عبر سجلات التطبيق ($ownedProfileNames).');
+    } else if (owned.length == candidates.length) {
+      ownershipNarrowed = true;
+      notes.add('جميع المرشحين مثبت ملكيتها عبر سجلات التطبيق — لا حاجة لاستبعاد أي مرشح.');
+    } else {
+      notes.add('لم يثبت التطبيق ملكية أي مرشح — لن يُستخدم هذا الدليل لاختيار واحد تلقائياً، وسينطبق قاعدة رفض الغموض أدناه.');
+    }
   }
 
   // Rule 4: different profiles = ambiguous = refused (no arbitrary pick).
@@ -250,7 +358,6 @@ HotspotResolutionResult resolveHotspotTarget({
     );
   }
 
-  final notes = <String>[];
   if (requested.isNotEmpty && resolution == 'requested') {
     notes.add('تم احترام البروفايل المطلوب صراحةً ($requested).');
   }
@@ -270,6 +377,14 @@ HotspotResolutionResult resolveHotspotTarget({
     );
   }
 
+  final primaryServerLocal = candidates.length == 1 ? candidates.first : null;
+  final resolvedServerKey = primaryServerLocal == null ? '' : _clean(primaryServerLocal, 'name');
+  var resolvedClass = ownershipByProfile?[profileName];
+  if (resolvedClass == null && resolvedServerKey.isNotEmpty) {
+    resolvedClass = ownershipByServer?[resolvedServerKey];
+  }
+  final ownershipUncertain = !isProvenOwnership(resolvedClass ?? HotspotOwnershipClass.unknown);
+
   return HotspotResolutionResult.success(
     ResolvedHotspotTarget(
       resolution: resolution,
@@ -279,6 +394,9 @@ HotspotResolutionResult resolveHotspotTarget({
       htmlDirectoryOverride: _clean(profile, 'html-directory-override'),
       servers: candidates,
       serverAmbiguous: serverAmbiguous,
+      selectionBasis: selectionBasis,
+      ownershipNarrowed: ownershipNarrowed,
+      ownershipUncertain: ownershipUncertain,
       notes: notes,
     ),
   );

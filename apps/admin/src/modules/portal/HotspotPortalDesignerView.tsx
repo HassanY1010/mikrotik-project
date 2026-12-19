@@ -15,6 +15,148 @@ import {
 import { apiClient } from '../../core/api/api-client';
 import { DeviceItem, HotspotPortalConfigItem, AgentCommandStatusItem } from '../../core/types/view-models';
 
+/**
+ * Structured `TARGET_SELECTION_REQUIRED` payload produced by the shared
+ * reconciliation layer (packages/shared-types/src/hotspot-reconciliation.ts)
+ * and forwarded by the NestJS HttpExceptionFilter in `error.details`.
+ */
+export interface TargetSelectionCandidate {
+  server: string;
+  interface: string;
+  profile: string;
+  ownership: string;
+}
+
+export interface TargetSelectionRequest {
+  message: string;
+  profileName?: string;
+  ownership?: string;
+  ownershipReason?: string;
+  plan?: {
+    action?: string;
+    reason?: string;
+    serverName?: string | null;
+    profileName?: string | null;
+    interfaceName?: string | null;
+    htmlDirectoryFrom?: string | null;
+    htmlDirectoryTo?: string | null;
+    authorization?: string;
+    message?: string;
+    /**
+     * Context binding of the html-directory approval: the exact
+     * router/tenant/device/server/profile/directory values the operator is
+     * approving. Echoed back verbatim; the backend voids the approval if any
+     * of them drifted from the live state.
+     */
+    approvalBinding?: Record<string, string> | null;
+    /** 'MISSING' or the drifted field name when a submitted approval was voided. */
+    approvalBindingMismatch?: string | null;
+  } | null;
+  candidates: TargetSelectionCandidate[];
+}
+
+/**
+ * Extracts the target-selection stop from ANY error shape raised on the
+ * publish path (sync API error or async agent command failure). Returns null
+ * for every other error so it can never swallow a different failure.
+ */
+export function extractTargetSelection(err: unknown): TargetSelectionRequest | null {
+  if (!err) return null;
+  const anyErr = err as {
+    message?: string;
+    data?: { code?: string; error?: { code?: string; message?: string; details?: unknown }; plan?: unknown };
+  };
+  const payload = anyErr.data;
+  const code =
+    payload?.error?.code || payload?.code || (anyErr.message?.includes('TARGET_SELECTION_REQUIRED') ? 'TARGET_SELECTION_REQUIRED' : undefined);
+  if (code !== 'TARGET_SELECTION_REQUIRED') return null;
+
+  const details = (payload?.error?.details ?? payload?.plan ?? null) as Record<string, unknown> | null;
+  const plan = (details?.plan ?? null) as TargetSelectionRequest['plan'];
+  const rawCandidates = (details?.candidates ?? null) as unknown;
+  const candidates: TargetSelectionCandidate[] = Array.isArray(rawCandidates)
+    ? rawCandidates
+        .filter((c): c is Record<string, unknown> => Boolean(c) && typeof c === 'object')
+        .map((c) => ({
+          server: String(c.server ?? ''),
+          interface: String(c.interface ?? ''),
+          profile: String(c.profile ?? ''),
+          ownership: String(c.ownership ?? 'UNKNOWN'),
+        }))
+    : [];
+
+  return {
+    message:
+      payload?.error?.message ||
+      plan?.message ||
+      anyErr.message ||
+      'تعذر تحديد الهدف المطلوب للنشر تلقائياً — يرجى اختيار الهدف يدوياً.',
+    profileName: (details?.profileName as string | undefined) ?? plan?.profileName ?? undefined,
+    ownership: details?.ownership as string | undefined,
+    ownershipReason: details?.ownershipReason as string | undefined,
+    plan: plan ?? null,
+    candidates,
+  };
+}
+
+/**
+ * Parses the Agent's textual stop
+ * `[hotspot-reconciliation:TARGET_SELECTION_REQUIRED] <message> (candidates: ...)`
+ * — the LAN worker has no HTTP body, only `cmd.errorMessage`.
+ */
+export function extractTargetSelectionFromAgentError(message: string | null | undefined): TargetSelectionRequest | null {
+  if (!message || !message.includes('TARGET_SELECTION_REQUIRED')) return null;
+  const stripped = message.replace('[hotspot-reconciliation:TARGET_SELECTION_REQUIRED]', '').trim();
+  const candidateMatch = stripped.match(/candidates:\s*([^)]*)\)/);
+  const candidates: TargetSelectionCandidate[] = [];
+  if (candidateMatch?.[1]) {
+    for (const part of candidateMatch[1].split(',').map((s) => s.trim()).filter(Boolean)) {
+      const [server, profile, rest] = part.split('/');
+      const iface = (rest ?? '').split(':')[0] ?? '';
+      const ownership = (rest ?? '').split(':')[1] ?? 'UNKNOWN';
+      if (!server) continue;
+      candidates.push({ server, profile: profile ?? '', interface: iface, ownership });
+    }
+  }
+  return {
+    message: stripped.replace(/\s*\(candidates:[^)]*\)/, '').trim(),
+    ownership: 'UNKNOWN',
+    plan: null,
+    candidates,
+  };
+}
+
+/**
+ * Preferred source for the Agent-path dialog: the structured plan the LAN
+ * worker attached to its FAILED result. Unlike the message text it carries
+ * the authoritative `approvalBinding`, so an approval can actually be bound
+ * to context on this path too.
+ */
+export function selectionFromAgentPlan(
+  plan: Record<string, any>,
+): TargetSelectionRequest | null {
+  if (!plan || typeof plan !== 'object') return null;
+  const candidates: TargetSelectionCandidate[] = Array.isArray(plan.candidates)
+    ? plan.candidates
+        .filter((c): c is Record<string, unknown> => Boolean(c) && typeof c === 'object')
+        .map((c) => ({
+          server: String(c.server ?? ''),
+          interface: String(c.interface ?? ''),
+          profile: String(c.profile ?? ''),
+          ownership: String(c.ownership ?? 'UNKNOWN'),
+        }))
+    : [];
+  return {
+    message: String(
+      plan.message || 'تعذر تحديد الهدف المطلوب للنشر تلقائياً — يرجى اختيار الهدف يدوياً.',
+    ),
+    profileName: plan.profileName ?? undefined,
+    ownership: 'UNKNOWN',
+    plan,
+    candidates,
+  };
+}
+
 const PRESET_STYLES = {
   MODERN_DARK: {
     label: 'الوضع الداكن (Modern Dark)',
@@ -91,6 +233,13 @@ export const HotspotPortalDesignerView: React.FC = () => {
   const [applyToProfile, setApplyToProfile] = useState<string>('');
   const [isPublishing, setIsPublishing] = useState<boolean>(false);
   const [commandStatus, setCommandStatus] = useState<AgentCommandStatusItem | null>(null);
+
+  // Smart Legacy Reconciliation — disambiguation dialog state. Populated only
+  // when the backend/agent stops with TARGET_SELECTION_REQUIRED BEFORE any
+  // write; nothing is ever published until the operator answers.
+  const [targetSelection, setTargetSelection] = useState<TargetSelectionRequest | null>(null);
+  const [targetChoice, setTargetChoice] = useState<string>('suggested');
+  const [targetPickedServer, setTargetPickedServer] = useState<string>('');
 
   // Load initial templates and devices
   useEffect(() => {
@@ -370,7 +519,14 @@ export const HotspotPortalDesignerView: React.FC = () => {
     'يوجد ملفات سابقة في مجلد النشر على الراوتر. هل تريد تأكيد استبدالها بالمحتوى الجديد؟';
 
   // Publish to Router via LAN Agent (optionally with explicit overwrite consent)
-  const dispatchPublish = async (overwriteConfirmed: boolean) => {
+  const dispatchPublish = async (
+    overwriteConfirmed: boolean,
+    extra: {
+      htmlDirectoryConfirmed?: boolean;
+      applyToServer?: string;
+      htmlDirectoryApproval?: Record<string, string>;
+    } = {},
+  ) => {
     const res = await apiClient.post<{
       operationId: string;
       queuedCommandId: string;
@@ -381,6 +537,13 @@ export const HotspotPortalDesignerView: React.FC = () => {
       directoryName: targetDirectory || 'hotspot',
       applyToProfile: applyToProfile || undefined,
       overwriteConfirmed: overwriteConfirmed || undefined,
+      // Smart Legacy Reconciliation: only set after an explicit operator
+      // answer in the disambiguation dialog — never silently. The approval
+      // travels with its CONTEXT BINDING so the backend can void it if the
+      // target or a bound value changed since the operator saw it.
+      ...(extra.htmlDirectoryConfirmed ? { htmlDirectoryConfirmed: true } : {}),
+      ...(extra.htmlDirectoryApproval ? { htmlDirectoryApproval: extra.htmlDirectoryApproval } : {}),
+      ...(extra.applyToServer ? { applyToServer: extra.applyToServer } : {}),
     });
 
     const cmdId = res?.queuedCommandId || res?.operationId;
@@ -395,7 +558,13 @@ export const HotspotPortalDesignerView: React.FC = () => {
   };
 
   // Publish to Router via LAN Agent
-  const handlePublishToRouter = async () => {
+  const handlePublishToRouter = async (
+    decision: {
+      htmlDirectoryConfirmed?: boolean;
+      applyToServer?: string;
+      htmlDirectoryApproval?: Record<string, string>;
+    } = {},
+  ) => {
     if (!selectedDeviceId) {
       setToastMessage({ text: 'يرجى اختيار جهاز راوتر ميكروتك أولاً', type: 'error' });
       return;
@@ -408,17 +577,37 @@ export const HotspotPortalDesignerView: React.FC = () => {
       await handleSaveTemplate();
 
       // 2. Dispatch publish command to API -> Agent queue
-      await dispatchPublish(false);
+      await dispatchPublish(false, decision);
     } catch (err: any) {
+      // Smart Legacy Reconciliation: the shared layer stopped BEFORE any write
+      // because ownership could not be proven. Show the disambiguation dialog
+      // (use suggested / pick another / cancel) — never guess on its behalf.
+      const selection = extractTargetSelection(err);
+      if (selection) {
+        setTargetSelection(selection);
+        setTargetChoice('suggested');
+        setTargetPickedServer(selection.candidates[0]?.server ?? '');
+        setIsPublishing(false);
+        return;
+      }
+
       // Overwrite protection: ask for explicit consent, then retry once
       if (
         needsOverwriteConfirmation(err?.message, err?.data) &&
         window.confirm(OVERWRITE_CONFIRM_PROMPT)
       ) {
         try {
-          await dispatchPublish(true);
+          await dispatchPublish(true, decision);
           return;
         } catch (retryErr: any) {
+          const retrySelection = extractTargetSelection(retryErr);
+          if (retrySelection) {
+            setTargetSelection(retrySelection);
+            setTargetChoice('suggested');
+            setTargetPickedServer(retrySelection.candidates[0]?.server ?? '');
+            setIsPublishing(false);
+            return;
+          }
           setToastMessage({ text: retryErr.message || 'فشل في نشر التصميم إلى الراوتر', type: 'error' });
           setIsPublishing(false);
           return;
@@ -427,6 +616,26 @@ export const HotspotPortalDesignerView: React.FC = () => {
       setToastMessage({ text: err.message || 'فشل في نشر التصميم إلى الراوتر', type: 'error' });
       setIsPublishing(false);
     }
+  };
+
+  // Operator answered the disambiguation dialog → retry with ONLY that answer.
+  const confirmTargetSelection = () => {
+    if (!targetSelection) return;
+    const decision =
+      targetChoice === 'pick' && targetPickedServer
+        ? { applyToServer: targetPickedServer }
+        : {
+            htmlDirectoryConfirmed: true,
+            // APPROVAL BINDING: echo the plan's authoritative binding
+            // verbatim — the approval applies only to that exact
+            // router/tenant/device/server/profile/directory set, and the
+            // backend stops again if any of it changed meanwhile.
+            ...(targetSelection.plan?.approvalBinding
+              ? { htmlDirectoryApproval: targetSelection.plan.approvalBinding }
+              : {}),
+          };
+    setTargetSelection(null);
+    void handlePublishToRouter(decision);
   };
 
   const pollCommandStatus = (cmdId: string, overwriteConfirmed = false) => {
@@ -458,6 +667,27 @@ export const HotspotPortalDesignerView: React.FC = () => {
             ) {
               setIsPublishing(false);
               void dispatchPublish(true);
+              return;
+            }
+            // Smart Legacy Reconciliation (Agent path): the LAN worker stopped
+            // BEFORE writing anything because ownership could not be proven.
+            // Prefer the STRUCTURED plan attached to the FAILED result (it
+            // carries the approvalBinding); fall back to message parsing.
+            const agentPlan =
+              cmd.result && typeof cmd.result === 'object'
+                ? (cmd.result as Record<string, any>).reconciliationPlan
+                : null;
+            const agentSelection =
+              cmd.status === 'FAILED'
+                ? agentPlan
+                  ? selectionFromAgentPlan(agentPlan)
+                  : extractTargetSelectionFromAgentError(cmd.errorMessage)
+                : null;
+            if (agentSelection) {
+              setIsPublishing(false);
+              setTargetSelection(agentSelection);
+              setTargetChoice('suggested');
+              setTargetPickedServer(agentSelection.candidates[0]?.server ?? '');
               return;
             }
             setIsPublishing(false);
@@ -940,7 +1170,7 @@ export const HotspotPortalDesignerView: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={handlePublishToRouter}
+                onClick={() => handlePublishToRouter()}
                 disabled={isPublishing}
                 style={{
                   padding: '0.625rem 1.25rem',
@@ -957,6 +1187,103 @@ export const HotspotPortalDesignerView: React.FC = () => {
               >
                 {isPublishing ? <RefreshCw className="animate-spin" size={16} /> : <UploadCloud size={16} />}
                 {isPublishing ? 'جاري النشر عبر الوكيل...' : 'تأكيد ونشر'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Smart Legacy Reconciliation — target selection disambiguation */}
+      {targetSelection && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0, 0, 0, 0.65)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 1100, padding: '1rem', backdropFilter: 'blur(4px)' }}>
+          <div style={{ background: 'var(--bg-card)', borderRadius: '20px', border: '1px solid #F59E0B', width: '100%', maxWidth: '560px', padding: '1.75rem', boxShadow: 'var(--shadow-lg)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginBottom: '1rem' }}>
+              <AlertCircle className="text-amber-400" size={24} />
+              <h3 style={{ fontSize: '1.125rem', fontWeight: 700, color: 'var(--text-primary)', margin: 0 }}>
+                تحديد هدف النشر يدوياً
+              </h3>
+            </div>
+
+            <p style={{ fontSize: '0.875rem', color: 'var(--text-secondary)', lineHeight: 1.6, margin: '0 0 1rem 0' }}>
+              {targetSelection.message}
+            </p>
+
+            <div style={{ padding: '0.875rem', background: 'var(--bg-card-alt)', border: '1px solid var(--border)', borderRadius: '10px', marginBottom: '1rem', fontSize: '0.8125rem', color: 'var(--text-primary)', lineHeight: 1.9 }}>
+              <div><strong>البروفايل:</strong> {targetSelection.plan?.profileName || targetSelection.profileName || '—'}</div>
+              <div><strong>الخادم المقترح:</strong> {targetSelection.plan?.serverName || targetSelection.candidates[0]?.server || '—'}</div>
+              <div><strong>الواجهة:</strong> {targetSelection.plan?.interfaceName || targetSelection.candidates[0]?.interface || '—'}</div>
+              <div><strong>html-directory الحالي:</strong> {targetSelection.plan?.htmlDirectoryFrom || '—'}</div>
+              {targetSelection.plan?.htmlDirectoryTo && (
+                <div><strong>html-directory بعد النشر:</strong> {targetSelection.plan.htmlDirectoryTo}</div>
+              )}
+              <div>
+                <strong>حالة الملكية:</strong>{' '}
+                {targetSelection.ownership === 'APP_CANONICAL' ? 'مثبتة (تعليق إدارة التطبيق)'
+                  : targetSelection.ownership === 'APP_CONFIGURED' ? 'مثبتة (سجل تزويد التطبيق)'
+                  : targetSelection.ownership === 'APP_LOGGED' ? 'مثبتة (سجل أوامر التطبيق)'
+                  : 'غير مثبتة (مورد قديم/غير معروف)'}
+              </div>
+              {targetSelection.ownershipReason && (
+                <div style={{ color: 'var(--text-secondary)' }}><strong>السبب:</strong> {targetSelection.ownershipReason}</div>
+              )}
+            </div>
+
+            <div style={{ padding: '0.75rem', background: 'rgba(245, 158, 11, 0.12)', border: '1px solid rgba(245, 158, 11, 0.3)', borderRadius: '10px', fontSize: '0.75rem', color: '#F59E0B', lineHeight: 1.6, marginBottom: '1rem' }}>
+              تحذير: لن يتغيّر أي إعداد على الراوتر قبل اختيارك. «استخدام المقترح» يغيّر html-directory على البروفايل الظاهر أعلاه فقط، ولا يحذف أي خادم أو بروفايل أو واجهة.
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', marginBottom: '1.25rem' }}>
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: '0.5rem', fontSize: '0.8125rem', color: 'var(--text-primary)', cursor: 'pointer' }}>
+                <input type="radio" name="targetChoice" checked={targetChoice === 'suggested'} onChange={() => setTargetChoice('suggested')} style={{ marginTop: '0.2rem' }} />
+                <span>استخدام الهدف المقترح (وتأكيد تغيير html-directory)</span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: '0.5rem', fontSize: '0.8125rem', color: 'var(--text-primary)', cursor: 'pointer' }}>
+                <input type="radio" name="targetChoice" checked={targetChoice === 'pick'} onChange={() => setTargetChoice('pick')} style={{ marginTop: '0.2rem' }} />
+                <span>اختيار خادم آخر من المرشحين</span>
+              </label>
+              {targetChoice === 'pick' && targetSelection.candidates.length > 0 && (
+                <select
+                  value={targetPickedServer}
+                  onChange={(e) => setTargetPickedServer(e.target.value)}
+                  style={{ width: '100%', padding: '0.5rem 0.75rem', background: 'var(--bg-input)', border: '1px solid var(--border)', borderRadius: '8px', color: 'var(--text-primary)', marginRight: '1.5rem' }}
+                >
+                  {targetSelection.candidates.map((c) => (
+                    <option key={`${c.server}-${c.profile}`} value={c.server}>
+                      {c.server} — بروفايل {c.profile} — واجهة {c.interface || '-'} — ملكية {c.ownership}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  setTargetSelection(null);
+                  setIsPublishing(false);
+                  setToastMessage({ text: 'تم إلغاء النشر — لم يتغيّر أي إعداد على الراوتر.', type: 'success' });
+                }}
+                style={{ padding: '0.625rem 1.25rem', background: 'var(--bg-card-alt)', color: 'var(--text-primary)', border: '1px solid var(--border)', borderRadius: '8px', cursor: 'pointer' }}
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                onClick={confirmTargetSelection}
+                disabled={targetChoice === 'pick' && !targetPickedServer}
+                style={{
+                  padding: '0.625rem 1.25rem',
+                  background: 'linear-gradient(135deg, #10B981, #0EA5E9)',
+                  color: '#FFFFFF',
+                  border: 'none',
+                  borderRadius: '8px',
+                  fontWeight: 700,
+                  cursor: targetChoice === 'pick' && !targetPickedServer ? 'not-allowed' : 'pointer',
+                  opacity: targetChoice === 'pick' && !targetPickedServer ? 0.6 : 1,
+                }}
+              >
+                متابعة النشر بالاختيار
               </button>
             </div>
           </div>

@@ -58,6 +58,23 @@ export class HttpExceptionFilter implements ExceptionFilter {
           errorMessage = String(resp['message']);
         }
       }
+
+      // Smart Legacy Reconciliation: TARGET_SELECTION_REQUIRED /
+      // RECONCILIATION_BLOCKED carry the reconciliation `plan`, the server
+      // `candidates`, the target `profileName` and the `ownership` verdict so
+      // the client can render the disambiguation dialog. Without this the
+      // structured payload would be dropped by the filter and the UI could
+      // only show a sentence. Only ADDED fields — nothing existing changes.
+      const structuredKeys = ['plan', 'candidates', 'profileName', 'ownership', 'ownershipReason'];
+      const structured: Record<string, unknown> = {};
+      for (const key of structuredKeys) {
+        if (resp[key] !== undefined && resp[key] !== null) structured[key] = resp[key];
+      }
+      if (Object.keys(structured).length > 0) {
+        details = typeof details === 'object' && details !== null && !Array.isArray(details)
+          ? { ...(details as Record<string, unknown>), ...structured }
+          : structured;
+      }
     }
 
     const errorPayload: ApiErrorResponse = {

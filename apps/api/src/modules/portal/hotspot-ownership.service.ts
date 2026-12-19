@@ -1,0 +1,243 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { PrismaService } from '../../core/database/prisma.service';
+import {
+  SUDAFI_OWNERSHIP_MARKERS,
+  classifyRouterRows,
+  type HotspotOwnershipEvidence,
+  type HotspotOwnershipMaps,
+  type HotspotOwnershipResource,
+  type RouterAttributes,
+} from '@mikrotik-saas/shared-types';
+
+/** How many persisted rows of each evidence source we are willing to read. */
+const MAX_CONFIGURATION_ROWS = 50;
+const MAX_OPERATION_ROWS = 50;
+const MAX_COMMAND_LOG_ROWS = 300;
+const MAX_JSON_DEPTH = 6;
+
+/**
+ * Keys inside provisioning config/snapshot JSON that name a Hotspot resource.
+ * Deliberately explicit: we never infer a name from a free-text field, and we
+ * never treat a name SIMILAR to our defaults as evidence (that is the whole
+ * point of this layer).
+ */
+const RESOURCE_NAME_KEYS: Record<string, HotspotOwnershipResource> = {
+  serverName: 'HOTSPOT_SERVER',
+  serverProfileName: 'HOTSPOT_SERVER_PROFILE',
+  userProfileName: 'HOTSPOT_USER_PROFILE',
+};
+
+/** RouterOS creation commands whose `=name=` we accept as creation evidence. */
+const CREATION_PREFIXES: Array<{ prefix: string; resource: HotspotOwnershipResource }> = [
+  { prefix: '/ip/hotspot/user/profile/add', resource: 'HOTSPOT_USER_PROFILE' },
+  { prefix: '/ip/hotspot/profile/add', resource: 'HOTSPOT_SERVER_PROFILE' },
+  { prefix: '/ip/hotspot/add', resource: 'HOTSPOT_SERVER' },
+];
+
+export interface CollectHotspotOwnershipParams {
+  tenantId: string;
+  deviceId: string;
+  /**
+   * True only when the RouterOS reads used for this publish were performed
+   * over the connection opened for THIS device in THIS request.
+   */
+  routerIdentityOk: boolean;
+  /** Raw `!re` rows from `/ip/hotspot/print`. */
+  servers: RouterAttributes[];
+  /** Raw `!re` rows from `/ip/hotspot/profile/print`. */
+  profiles: RouterAttributes[];
+}
+
+/**
+ * Provenance (ownership) layer for Hotspot resources.
+ *
+ * Answers: "did WE create this server / server-profile, and on what proof?"
+ * for every resource visible on the router right now.
+ *
+ * Evidence admitted (in strength order):
+ *   1. a RouterOS `comment` marker we write at creation time
+ *      (`SudaFi-Managed` / `SudaFi-Profile` / `SudaFi-UserProfile`)
+ *   2. provisioning_configurations.hotspotConfig for the SAME tenant+device
+ *   3. provisioning_operations.configSnapshot  for the SAME tenant+device
+ *   4. provisioning_command_logs.commandMasked for the SAME tenant+device
+ *
+ * Names are only ever used as LOOKUP KEYS — never as proof. If the identity
+ * binding fails, or a DB read fails, the result degrades to UNKNOWN (fail
+ * closed): nothing is ever modified on the strength of a missing read.
+ */
+@Injectable()
+export class HotspotOwnershipService {
+  private readonly logger = new Logger(HotspotOwnershipService.name);
+
+  constructor(private readonly prisma: PrismaService) {}
+
+  async collect(params: CollectHotspotOwnershipParams): Promise<HotspotOwnershipMaps> {
+    const { tenantId, deviceId, servers, profiles } = params;
+    const evidence = await this.collectEvidence(tenantId, deviceId);
+    return classifyRouterRows({ ...params, evidence, servers, profiles });
+  }
+
+  /**
+   * Loads the persisted evidence for (tenantId, deviceId) ONLY.
+   * Public so the publish path can combine it with the router `comment`
+   * markers even when it classifies rows itself.
+   */
+  collectEvidence(
+    tenantId: string,
+    deviceId: string,
+  ): Promise<Map<string, HotspotOwnershipEvidence[]>> {
+    return this.loadEvidence(tenantId, deviceId);
+  }
+
+  /**
+   * Loads persisted evidence scoped to (tenantId, deviceId) only.
+   * Any failure yields EMPTY evidence — which classifies as UNKNOWN, i.e. the
+   * conservative outcome. A failed read is never turned into "probably ours".
+   */
+  private async loadEvidence(
+    tenantId: string,
+    deviceId: string,
+  ): Promise<Map<string, HotspotOwnershipEvidence[]>> {
+    const byKey = new Map<string, HotspotOwnershipEvidence[]>();
+    const push = (resource: HotspotOwnershipResource, name: string, ev: HotspotOwnershipEvidence) => {
+      if (!name) return;
+      const key = `${resource} ${name}`;
+      const list = byKey.get(key);
+      if (list) list.push(ev);
+      else byKey.set(key, [ev]);
+    };
+
+    if (typeof (this.prisma as any).withTenantRls !== 'function') {
+      return byKey;
+    }
+
+    try {
+      await (this.prisma as any).withTenantRls(tenantId, async (tx: PrismaService) => {
+        const configurations = await tx.provisioningConfiguration.findMany({
+          where: { tenantId, deviceId },
+          select: { id: true, hotspotConfig: true, createdAt: true },
+          orderBy: { createdAt: 'desc' },
+          take: MAX_CONFIGURATION_ROWS,
+        });
+        for (const row of configurations) {
+          for (const [resource, name] of extractResourceNames(row.hotspotConfig)) {
+            push(resource, name, {
+              source: 'PROVISIONING_CONFIGURATION',
+              reference: row.id,
+              detail: `إعداد تزويد محفوظ (${row.id}) يذكر هذا الاسم.`,
+              observedAt: row.createdAt ? new Date(row.createdAt).toISOString() : undefined,
+            });
+          }
+        }
+
+        const operations = await tx.provisioningOperation.findMany({
+          where: { tenantId, deviceId },
+          select: { id: true, configSnapshot: true, createdAt: true },
+          orderBy: { createdAt: 'desc' },
+          take: MAX_OPERATION_ROWS,
+        });
+        for (const row of operations) {
+          for (const [resource, name] of extractResourceNames(row.configSnapshot)) {
+            push(resource, name, {
+              source: 'PROVISIONING_OPERATION',
+              reference: row.id,
+              detail: `عملية تزويد محفوظة (${row.id}) تذكر هذا الاسم.`,
+              observedAt: row.createdAt ? new Date(row.createdAt).toISOString() : undefined,
+            });
+          }
+        }
+
+        const commandLogs = await tx.provisioningCommandLog.findMany({
+          where: { tenantId, operation: { deviceId } },
+          select: { id: true, commandMasked: true, createdAt: true },
+          orderBy: { createdAt: 'desc' },
+          take: MAX_COMMAND_LOG_ROWS,
+        });
+        for (const row of commandLogs) {
+          for (const [resource, name] of extractCreatedNames(row.commandMasked)) {
+            push(resource, name, {
+              source: 'PROVISIONING_COMMAND_LOG',
+              reference: row.id,
+              detail: `أمر إنشاء مسجل (${row.id}) لهذا الاسم.`,
+              observedAt: row.createdAt ? new Date(row.createdAt).toISOString() : undefined,
+            });
+          }
+        }
+      });
+    } catch (err) {
+      // Fail closed: no evidence -> UNKNOWN -> nothing is auto-modified.
+      this.logger.warn(
+        `Provenance evidence read failed for device ${deviceId}; falling back to UNKNOWN ownership (${(err as Error)?.message ?? err})`,
+      );
+      byKey.clear();
+    }
+
+    return byKey;
+  }
+}
+
+/**
+ * Recursively collects the EXPLICIT resource-name keys from a provisioning
+ * config/snapshot JSON. Unknown shapes are ignored rather than guessed.
+ */
+export function extractResourceNames(
+  value: unknown,
+  depth = 0,
+  out: Array<[HotspotOwnershipResource, string]> = [],
+): Array<[HotspotOwnershipResource, string]> {
+  if (value === null || value === undefined || depth > MAX_JSON_DEPTH) return out;
+
+  if (Array.isArray(value)) {
+    for (const item of value) extractResourceNames(item, depth + 1, out);
+    return out;
+  }
+
+  if (typeof value === 'object') {
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      const resource = RESOURCE_NAME_KEYS[key];
+      if (resource && typeof child === 'string') {
+        const name = child.trim();
+        if (name) out.push([resource, name]);
+      }
+      extractResourceNames(child, depth + 1, out);
+    }
+    return out;
+  }
+
+  return out;
+}
+
+/**
+ * Extracts `=name=` values from RouterOS CREATION commands only (`/add`).
+ * A `set`/`remove` command is never treated as proof that we created anything.
+ */
+export function extractCreatedNames(
+  commandMasked: string | null | undefined,
+): Array<[HotspotOwnershipResource, string]> {
+  const out: Array<[HotspotOwnershipResource, string]> = [];
+  if (!commandMasked) return out;
+
+  for (const segment of String(commandMasked).split(';')) {
+    const trimmed = segment.trim();
+    const hit = CREATION_PREFIXES.find((c) => trimmed.startsWith(c.prefix));
+    if (!hit) continue;
+    const match = /=name=(\S+)/.exec(trimmed);
+    if (!match) continue;
+    const name = match[1].trim();
+    if (name) out.push([hit.resource, name]);
+  }
+  return out;
+}
+
+/**
+ * True when a RouterOS comment on a resource is one of OUR creation markers.
+ * Used by the publish paths to show a human-readable ownership badge.
+ */
+export function isSudaFiOwnershipComment(
+  resource: HotspotOwnershipResource,
+  comment: string | null | undefined,
+): boolean {
+  const raw = (comment ?? '').trim();
+  if (!raw) return false;
+  return raw === SUDAFI_OWNERSHIP_MARKERS[resource] || raw === 'SudaFi-Managed';
+}

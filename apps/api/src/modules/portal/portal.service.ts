@@ -18,6 +18,7 @@ import {
   HOTSPOT_PAGE_PROBE,
   HotspotPageProbe,
 } from './hotspot-page-probe';
+import { HotspotOwnershipService } from './hotspot-ownership.service';
 import {
   CreatePortalTemplateDto,
   UpdatePortalTemplateDto,
@@ -32,12 +33,17 @@ import {
   HotspotInspectionResult,
   PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES,
   resolveHotspotTarget,
+  planHotspotReconciliation,
+  classifyRouterRows,
+  type ReconciliationPlan,
+  type HotspotOwnershipFinding,
   notTestedStage,
   isPortalFullyOperational,
   pendingPublishVerification,
   type HotspotPublishVerification,
   type PublishVerificationStage,
   type RouterAttributes,
+  type HotspotOwnershipEvidence,
 } from '@mikrotik-saas/shared-types';
 
 @Injectable()
@@ -58,6 +64,13 @@ export class PortalService {
      * is reported as NOT_TESTED instead of being claimed as a pass.
      */
     @Optional() @Inject(HOTSPOT_PAGE_PROBE) private readonly pageProbe?: HotspotPageProbe,
+    /**
+     * Provenance layer (optional so existing unit tests keep compiling).
+     * When absent, every resource classifies as UNKNOWN and the publish path
+     * degrades to the conservative behaviour: no automatic modification of a
+     * Hotspot resource without an explicit human approval.
+     */
+    @Optional() private readonly hotspotOwnership?: HotspotOwnershipService,
   ) {}
 
   private isPrivateHost(host?: string): boolean {
@@ -715,6 +728,13 @@ export class PortalService {
         //     profile MUST be referenced by an ENABLED Hotspot Server, and no
         //     "first profile wins" fallback exists anymore — an ambiguous choice
         //     (several servers on different profiles, or none bound) is refused.
+        //
+        //     SMART LEGACY RECONCILIATION: before resolving we collect PROVENANCE
+        //     (did WE create these resources?) from the marker comments on the
+        //     router plus the persisted provisioning records of THIS tenant +
+        //     device. Names are never used as proof. The provenance may only
+        //     NARROW an ambiguous candidate set down to provably-owned targets;
+        //     when it cannot, the publish stops exactly as before.
         let originalProfileName: string | undefined;
         let originalHtmlDirectory: string | undefined;
         let originalHtmlDirectoryOverride = '';
@@ -724,6 +744,8 @@ export class PortalService {
         let resolvedServerName: string | null = null;
         let resolvedServerAmbiguous = false;
         let resolutionNotes: string[] = [];
+        let reconciliationPlan: ReconciliationPlan | null = null;
+        let profileOwnershipFinding: HotspotOwnershipFinding | null = null;
 
         let profilesReadOk = false;
         let serversReadOk = false;
@@ -744,6 +766,34 @@ export class PortalService {
           this.logger.warn(`Could not read hotspot servers on ${device.name}: ${hsErr}`);
         }
 
+        // 3c-1. PROVENANCE. Identity is bound by construction here: `device`
+        //        was fetched for THIS tenant + THIS device and both reads above
+        //        ran over the connection opened for it in THIS request. Router
+        //        `comment` markers are admissible on their own (strongest
+        //        evidence); the persisted provisioning records of THIS tenant +
+        //        device are merged in when the DB layer is wired. When neither
+        //        exists every resource classifies UNKNOWN and the publish
+        //        degrades to the conservative path (nothing is auto-modified).
+        const serverRows = hsRecs.map((r: any) => (r.attributes ?? {}) as RouterAttributes);
+        const profileRows = profRecs.map((r: any) => (r.attributes ?? {}) as RouterAttributes);
+        const ownershipMaps = classifyRouterRows({
+          tenantId,
+          deviceId,
+          routerIdentityOk: true,
+          servers: serverRows,
+          profiles: profileRows,
+          evidence: this.hotspotOwnership
+            ? await this.hotspotOwnership.collectEvidence(tenantId, deviceId)
+            : new Map<string, HotspotOwnershipEvidence[]>(),
+        });
+
+        const serverOwnershipMap: Record<string, HotspotOwnershipFinding> = {};
+        const profileOwnershipMap: Record<string, HotspotOwnershipFinding> = {};
+        for (const finding of ownershipMaps.findings) {
+          if (finding.resource === 'HOTSPOT_SERVER') serverOwnershipMap[finding.name] = finding;
+          if (finding.resource === 'HOTSPOT_SERVER_PROFILE') profileOwnershipMap[finding.name] = finding;
+        }
+
         const targetResolution = resolveHotspotTarget({
           profilesReadOk,
           serversReadOk,
@@ -751,6 +801,10 @@ export class PortalService {
           servers: hsRecs.map((r: any) => (r.attributes ?? {}) as RouterAttributes),
           requestedProfileName: dto.applyToProfile?.trim() || null,
           clientInterface: dto.clientInterface?.trim() || null,
+          preferredServerNames: dto.applyToServer?.trim() ? [dto.applyToServer.trim()] : null,
+          ownershipByServer: ownershipMaps.byServer,
+          ownershipByProfile: ownershipMaps.byProfile,
+          autoReconcile: true,
         });
 
         if (!targetResolution.ok) {
@@ -797,6 +851,59 @@ export class PortalService {
             });
           }
         }
+
+        // 3c-3. RECONCILIATION PLAN (Smart Legacy Reconciliation). Runs AFTER
+        //       the override gate and strictly BEFORE any file is written.
+        //       The plan only ever permits REUSE / UPDATE_OWNED; anything else
+        //       stops the publish with a structured, human-readable payload so
+        //       the UI can show the disambiguation dialog. Nothing is modified
+        //       on this path — the check itself is read-only.
+        profileOwnershipFinding = profileOwnershipMap[targetResolution.profileName] ?? null;
+        reconciliationPlan = planHotspotReconciliation({
+          resolution: targetResolution,
+          profileOwnership: profileOwnershipFinding,
+          serverOwnership: serverOwnershipMap,
+          desiredHtmlDirectory: stagingDir,
+          htmlDirectoryApproved: dto.htmlDirectoryConfirmed === true,
+          // APPROVAL BINDING: the operator's consent only counts while it
+          // still matches this session's identity AND the freshly resolved
+          // target (server, profile, both html-directory values). Any drift
+          // voids it — the plan then returns REQUIRE_USER_SELECTION again.
+          publishContext: {
+            routerIdentity: (device as any).host ?? '',
+            tenantId,
+            deviceId,
+          },
+          approvalBinding: dto.htmlDirectoryApproval ?? null,
+        });
+
+        if (reconciliationPlan.action === 'BLOCK_UNSAFE') {
+          throw new BadGatewayException({
+            code: 'RECONCILIATION_BLOCKED',
+            message: `${reconciliationPlan.message} (${device.name})`,
+            plan: reconciliationPlan,
+            candidates: reconciliationPlan.candidates,
+          });
+        }
+
+        if (reconciliationPlan.action === 'REQUIRE_USER_SELECTION') {
+          throw new ConflictException({
+            code: 'TARGET_SELECTION_REQUIRED',
+            message: `${reconciliationPlan.message} (${device.name})`,
+            plan: reconciliationPlan,
+            candidates: reconciliationPlan.candidates,
+            profileName: targetResolution.profileName,
+            ownership:
+              profileOwnershipFinding && profileOwnershipFinding.classification !== 'UNKNOWN'
+                ? profileOwnershipFinding.classification
+                : 'UNKNOWN',
+            ownershipReason: profileOwnershipFinding?.reason ?? null,
+          });
+        }
+
+        this.logger.log(
+          `[Portal Reconciliation] ${device.name}: ${reconciliationPlan.action} (${reconciliationPlan.reason}) authorization=${reconciliationPlan.authorization}`,
+        );
 
         // 3d. Upload Files to Staging Directory (Lossless Binary Support)
         const filesWritten: string[] = [];
@@ -1183,6 +1290,18 @@ export class PortalService {
           files: filesToWrite,
           applyToProfile: dto.applyToProfile,
           clientInterface: dto.clientInterface,
+          applyToServer: dto.applyToServer,
+          htmlDirectoryConfirmed: dto.htmlDirectoryConfirmed,
+          // APPROVAL BINDING (agent path): forward the operator's bound
+          // approval together with THIS server's session identity, so the
+          // worker validates the consent against the same context the API
+          // queues under — never against client-chosen values.
+          htmlDirectoryApproval: dto.htmlDirectoryApproval ?? null,
+          publishContext: {
+            routerIdentity: (device as any).host ?? '',
+            tenantId,
+            deviceId,
+          },
           overwriteConfirmed: dto.overwriteConfirmed,
         },
       });

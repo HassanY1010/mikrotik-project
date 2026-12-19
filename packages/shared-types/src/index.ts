@@ -8,6 +8,7 @@
 
 // ---------- Enumerations ----------
 import type { HotspotPublishVerification } from './hotspot-target-resolution';
+import type { HotspotApprovalBinding, HotspotPublishContext } from './hotspot-reconciliation';
 
 /** Tenant account status */
 export enum TenantStatus {
@@ -589,6 +590,32 @@ export interface HotspotPortalPublishPayload {
    * by the resolver if they sit on different interfaces.
    */
   clientInterface?: string;
+  /**
+   * Explicit Hotspot server name (disambiguation dialog "pick another").
+   * Narrowing only — never widens the candidate set.
+   */
+  applyToServer?: string;
+  /**
+   * Explicit human approval to switch html-directory on a Server Profile the
+   * provenance layer could NOT prove we own. Without it the agent stops with
+   * `hotspot-reconciliation:TARGET_SELECTION_REQUIRED` before writing anything.
+   * The approval only counts together with `approvalBinding` below.
+   */
+  htmlDirectoryConfirmed?: boolean;
+  /**
+   * Context binding of that approval (echoed from the plan's
+   * `approvalBinding`): router identity, tenant, device, server, profile and
+   * both html-directory values. Any drift between this and the live state at
+   * write time cancels the approval — the publish stops again instead of
+   * reusing a stale consent.
+   */
+  htmlDirectoryApproval?: HotspotApprovalBinding | null;
+  /**
+   * Server-supplied identity of the publish session (set by the API when it
+   * queues this command). The worker validates `htmlDirectoryApproval`
+   * against this context — never against values the client chose.
+   */
+  publishContext?: HotspotPublishContext | null;
   overwriteConfirmed?: boolean;
 }
 
@@ -670,5 +697,10 @@ export interface HotspotInspectionResult {
 // ---------- Unified Hotspot target resolution + staged publish verification ----------
 // Single source of truth shared by the API, the LAN Agent and (mirrored) Flutter.
 export * from './hotspot-target-resolution';
+
+// ---------- Smart Legacy Reconciliation: provenance + safe target plan ----------
+// Same single-source-of-truth contract, mirrored line-for-line in Dart.
+export * from './hotspot-ownership';
+export * from './hotspot-reconciliation';
 
 

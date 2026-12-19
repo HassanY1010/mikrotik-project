@@ -33,6 +33,8 @@ import {
 import {
   PORTAL_TEXT_FILE_SIZE_BUDGET_BYTES,
   resolveHotspotTarget,
+  classifyRouterRows,
+  planHotspotReconciliation,
   notTestedStage,
   isPortalFullyOperational,
   type HotspotPublishVerification,
@@ -837,6 +839,13 @@ export class RouterOsWorker implements IRouterWorker {
     //    profile MUST be referenced by an ENABLED Hotspot Server, and there is
     //    no "first profile wins" fallback anymore — an ambiguous choice is
     //    refused instead of silently resolved.
+    //
+    //    SMART LEGACY RECONCILIATION: the Agent has no database, so its
+    //    provenance evidence is the RouterOS `comment` markers we write at
+    //    creation time (the STRONGEST evidence — admissible on its own). The
+    //    same shared classifier + reconciler run here, so the Agent can never
+    //    be tricked into modifying a resource the API already refused to
+    //    modify, and never issues a removal in this path.
     let originalProfileName: string | undefined;
     let originalHtmlDirectory: string | undefined;
     let originalHtmlDirectoryOverride = '';
@@ -870,6 +879,18 @@ export class RouterOsWorker implements IRouterWorker {
       serverReadError = hsErr instanceof Error ? hsErr.message : String(hsErr);
     }
 
+    // Provenance from the router itself. The LAN Agent is paired 1:1 with a
+    // single device over an authenticated socket, so the tenant/device/router
+    // identity binding holds by construction; there is no DB here, therefore
+    // no persisted-record evidence (comment markers alone decide).
+    const agentOwnership = classifyRouterRows({
+      tenantId: 'agent-paired-device',
+      deviceId: 'agent-paired-device',
+      routerIdentityOk: true,
+      servers: hsRecs,
+      profiles: profRecs,
+    });
+
     const targetResolution = resolveHotspotTarget({
       profilesReadOk,
       serversReadOk,
@@ -877,6 +898,10 @@ export class RouterOsWorker implements IRouterWorker {
       servers: hsRecs,
       requestedProfileName: payload.applyToProfile?.trim() || null,
       clientInterface: payload.clientInterface?.trim() || null,
+      preferredServerNames: payload.applyToServer?.trim() ? [payload.applyToServer.trim()] : null,
+      ownershipByServer: agentOwnership.byServer,
+      ownershipByProfile: agentOwnership.byProfile,
+      autoReconcile: true,
     });
 
     if (!targetResolution.ok) {
@@ -914,6 +939,55 @@ export class RouterOsWorker implements IRouterWorker {
           `[html-directory-override] Profile "${originalProfileName}" serves its pages from the active html-directory-override "${overrideDir}" (existing directory); changing html-directory alone would be a false success. Refusing to publish. The override was left untouched — clear or remove html-directory-override on the router manually, then retry.`,
         );
       }
+    }
+
+    // 3b-2. RECONCILIATION PLAN — runs AFTER the override gate and strictly
+    //       BEFORE any file is written. Nothing here is modified; the plan
+    //       either allows REUSE / UPDATE_OWNED or stops the publish with a
+    //       structured reason. The Agent never removes a Hotspot server or
+    //       profile in this path.
+    const profileOwnershipFinding =
+      agentOwnership.findings.find(
+        (f) => f.resource === 'HOTSPOT_SERVER_PROFILE' && f.name === targetResolution.profileName,
+      ) ?? null;
+    const serverOwnershipMap: Record<string, (typeof agentOwnership.findings)[number]> = {};
+    for (const finding of agentOwnership.findings) {
+      if (finding.resource === 'HOTSPOT_SERVER') serverOwnershipMap[finding.name] = finding;
+    }
+
+    const reconciliationPlan = planHotspotReconciliation({
+      resolution: targetResolution,
+      profileOwnership: profileOwnershipFinding,
+      serverOwnership: serverOwnershipMap,
+      desiredHtmlDirectory: stagingDir,
+      htmlDirectoryApproved: payload.htmlDirectoryConfirmed === true,
+      // APPROVAL BINDING: the queued payload carries the API's own session
+      // identity (publishContext) plus the operator's bound approval. The
+      // approval only counts while both still match the freshly resolved
+      // target — any drift cancels it instead of reusing a stale consent.
+      publishContext: payload.publishContext ?? {
+        routerIdentity: this.config.host ?? '',
+        tenantId: 'agent-paired-device',
+        deviceId: 'agent-paired-device',
+      },
+      approvalBinding: payload.htmlDirectoryApproval ?? null,
+    });
+
+    if (reconciliationPlan.action === 'BLOCK_UNSAFE') {
+      throw new Error(`[hotspot-reconciliation:${reconciliationPlan.reason}] ${reconciliationPlan.message}`);
+    }
+    if (reconciliationPlan.action === 'REQUIRE_USER_SELECTION') {
+      const selectionError: any = new Error(
+        `[hotspot-reconciliation:TARGET_SELECTION_REQUIRED] ${reconciliationPlan.message} ` +
+          `(candidates: ${reconciliationPlan.candidates
+            .map((c) => `${c.server}/${c.profile}/${c.interface || '-'}:${c.ownership}`)
+            .join(', ') || 'none'})`,
+      );
+      // Structured payload for the caller (the command executor attaches it
+      // to the FAILED result so the admin UI can render the dialog with the
+      // authoritative approvalBinding instead of parsing the message text).
+      selectionError.reconciliationPlan = reconciliationPlan;
+      throw selectionError;
     }
 
     // 4. Upload Files to Staging (Lossless Binary Support)

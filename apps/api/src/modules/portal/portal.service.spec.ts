@@ -255,7 +255,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
           if (cmd[0] === '/ip/hotspot/print') return hsServerReply('hsprof1');
           if (cmd[0] === '/ip/hotspot/profile/print') {
             return [
-              { type: '!re', attributes: { name: 'hsprof1', 'html-directory': 'hotspot' } },
+              { type: '!re', attributes: { name: 'hsprof1', 'html-directory': 'hotspot', comment: 'SudaFi-Profile' } },
             ];
           }
           if (cmd[0] === '/file/print') {
@@ -377,7 +377,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
           if (cmd[0] === '/ip/hotspot/print') return hsServerReply('hsprof1');
           if (cmd[0] === '/ip/hotspot/profile/print') {
             return [
-              { type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': profileHtmlDir } },
+              { type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': profileHtmlDir, comment: 'SudaFi-Profile' } },
             ];
           }
           if (cmd[0] === '/ip/hotspot/profile/set') {
@@ -473,7 +473,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
           if (cmd[0] === '/ip/hotspot/print') return hsServerReply('hsprof1');
           if (cmd[0] === '/ip/hotspot/profile/print') {
             return [
-              { type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': 'original-active-hotspot' } },
+              { type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': 'original-active-hotspot', comment: 'SudaFi-Profile' } },
             ];
           }
           if (cmd[0] === '/file/print' && typeof cmd[1] === 'string' && cmd[1]?.startsWith('?name=')) {
@@ -558,7 +558,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
           executedCommands.push(cmd);
           if (cmd[0] === '/ip/hotspot/print') return hsServerReply('hsprof1');
           if (cmd[0] === '/ip/hotspot/profile/print') {
-            return [{ type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': profileHtmlDir } }];
+            return [{ type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': profileHtmlDir, comment: 'SudaFi-Profile' } }];
           }
           if (cmd[0] === '/ip/hotspot/profile/set') {
             const htmlDirWord = cmd.find(
@@ -642,7 +642,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
           executedCommands.push(cmd);
           if (cmd[0] === '/ip/hotspot/print') return hsServerReply('hsprof1');
           if (cmd[0] === '/ip/hotspot/profile/print') {
-            return [{ type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': 'hotspot-staging' } }];
+            return [{ type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': 'hotspot-staging', comment: 'SudaFi-Profile' } }];
           }
           return [{ type: '!done' }];
         }),
@@ -738,6 +738,46 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
       expect(loginHtmlFile.content).toContain('type="hidden" id="password"');
     });
 
+    it('forwards the bound html-directory approval AND the server session identity to the agent queue', async () => {
+      const approval = {
+        routerIdentity: '',
+        tenantId: mockTenantId,
+        deviceId: mockDeviceId,
+        serverId: '*s1',
+        serverName: 'hs-sudafi',
+        profileName: 'hsprof1',
+        profileId: '*1',
+        currentHtmlDirectory: 'hotspot',
+        desiredHtmlDirectory: 'hotspot-staging',
+      };
+
+      await portalService.publishToRouter(mockTenantId, mockDeviceId, {
+        themePreset: 'MODERN_DARK',
+        htmlDirectoryConfirmed: true,
+        htmlDirectoryApproval: approval,
+      });
+
+      // The queued command carries BOTH the operator's bound approval and
+      // THIS server's own session identity — the worker re-validates the
+      // approval against them instead of trusting client-chosen values.
+      expect(agentService.queueCommand).toHaveBeenCalledWith(
+        mockTenantId,
+        mockDeviceId,
+        expect.objectContaining({
+          type: AgentCommandType.HOTSPOT_PORTAL_PUBLISH,
+          payload: expect.objectContaining({
+            htmlDirectoryConfirmed: true,
+            htmlDirectoryApproval: approval,
+            publishContext: {
+              routerIdentity: '',
+              tenantId: mockTenantId,
+              deviceId: mockDeviceId,
+            },
+          }),
+        }),
+      );
+    });
+
     it('should keep compiled login.html under 4096 bytes with visible username field, valid JS, CHAP+PAP support, and light theme contrast', () => {
       const modes = [
         HotspotPortalLoginMethod.VOUCHER,
@@ -799,7 +839,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
         executeCommand: jest.fn(async (cmd: (string | Buffer)[]) => {
           if (cmd[0] === '/ip/hotspot/print') return hsServerReply('hsprof1');
           if (cmd[0] === '/ip/hotspot/profile/print') {
-            return [{ type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': 'hotspot' } }];
+            return [{ type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': 'hotspot', comment: 'SudaFi-Profile' } }];
           }
           if (cmd[0] === '/file/print' && typeof cmd[1] === 'string' && cmd[1].startsWith('?name=')) {
             return [];
@@ -910,7 +950,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
           if (cmd[0] === '/ip/hotspot/print') return hsServerReply('hsprof1');
           if (cmd[0] === '/ip/hotspot/profile/print') {
             return [
-              { type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': 'original-hotspot' } },
+              { type: '!re', attributes: { '.id': '*1', name: 'hsprof1', 'html-directory': 'original-hotspot', comment: 'SudaFi-Profile' } },
             ];
           }
           if (cmd[0] === '/ip/hotspot/profile/set') {
@@ -984,8 +1024,8 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
           executedCommands.push(cmd);
           if (cmd[0] === '/ip/hotspot/profile/print') {
             return [
-              { type: '!re', attributes: { '.id': '*1', name: 'default', 'html-directory': profileDirs['*1'] } },
-              { type: '!re', attributes: { '.id': '*2', name: 'hsprof1', 'html-directory': profileDirs['*2'] } },
+              { type: '!re', attributes: { '.id': '*1', name: 'default', 'html-directory': profileDirs['*1'], comment: 'SudaFi-Profile' } },
+              { type: '!re', attributes: { '.id': '*2', name: 'hsprof1', 'html-directory': profileDirs['*2'], comment: 'SudaFi-Profile' } },
             ];
           }
           if (cmd[0] === '/ip/hotspot/print') {
@@ -1303,6 +1343,12 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
 
     type DirectRouterOptions = {
       profile?: { id?: string; name?: string; htmlDirectory?: string; override?: string };
+      /**
+       * RouterOS `comment` on the profile rows. `null`/`''` simulates a LEGACY
+       * resource created outside the app (ownership UNKNOWN) — the publish must
+       * then require explicit approval instead of touching it silently.
+       */
+      profileComment?: string | null;
       existingFiles?: Record<string, number>;
       omitSizeFor?: string[];
       dropStagingWrites?: boolean;
@@ -1315,7 +1361,13 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
       rollbackReadBackValue?: string;
       spawnOverrideDirOnUpload?: string;
       /** Extra profiles made visible by `/ip/hotspot/profile/print`. */
-      extraProfiles?: Array<{ id?: string; name: string; htmlDirectory?: string }>;
+      extraProfiles?: Array<{
+        id?: string;
+        name: string;
+        htmlDirectory?: string;
+        /** `null` simulates a legacy UNMARKED profile (ownership UNKNOWN). */
+        comment?: string | null;
+      }>;
       /** Profile the ENABLED Hotspot server is bound to (default: the profile under test). */
       serverProfile?: string;
       /** When true the only server present is DISABLED → NO_HOTSPOT_SERVER. */
@@ -1357,6 +1409,7 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
       };
       const sizeAttrs = (name: string): Record<string, string> =>
         omitSize.has(name) ? {} : { size: String(files.get(name)) };
+      const profileComment = opts.profileComment === undefined ? 'SudaFi-Profile' : opts.profileComment;
       const rows = (dirFor: (p: (typeof profiles)[number]) => string) =>
         profiles.map((p) => ({
           type: '!re',
@@ -1365,6 +1418,12 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
             name: p.name,
             'html-directory': dirFor(p),
             'html-directory-override': p.override,
+            // The default mock router represents a device THIS app provisioned,
+            // so its profiles carry our ownership marker (see hotspot-ownership).
+            // Passing `profileComment: null` simulates a legacy, unmarked
+            // resource whose ownership is UNKNOWN and must never be touched
+            // without explicit operator approval.
+            ...(profileComment ? { comment: profileComment } : {}),
           },
         }));
 
@@ -1461,6 +1520,9 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
                   name: p.name,
                   'html-directory': p.htmlDirectory ?? 'hotspot',
                   'html-directory-override': '',
+                  ...(p.comment === null
+                    ? {}
+                    : { comment: p.comment ?? 'SudaFi-Profile' }),
                 },
               })),
             ];
@@ -1551,6 +1613,433 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
         overwriteConfirmed: true,
         ...extra,
       } as any);
+
+    // --- SMART LEGACY RECONCILIATION: publish-path safety gates (AC-01..AC-25) ---
+    // Every command the mock router received is asserted. Nothing here ever
+    // talks to a real router: `makeDirectRouter` is an in-memory fake.
+
+    const FORBIDDEN_ROUTER_COMMANDS = [
+      '/ip/hotspot/remove',
+      '/ip/hotspot/profile/remove',
+      '/ip/hotspot/user/remove',
+      '/ip/hotspot/user/profile/remove',
+      '/interface/remove',
+      '/ip/pool/remove',
+      '/ip/dhcp-server/remove',
+      '/ip/firewall/nat/remove',
+      '/ip/firewall/filter/remove',
+      '/ip/route/remove',
+      '/system/reset-configuration',
+      '/system/reboot',
+    ];
+
+    const commandHeads = (commands: (string | Buffer)[][]) => commands.map((c) => String(c[0]));
+
+    /** Commands that could change router state — must never appear on a refusal. */
+    const WRITE_COMMANDS = [
+      '/file/add',
+      '/file/set',
+      '/file/remove',
+      '/ip/hotspot/add',
+      '/ip/hotspot/set',
+      '/ip/hotspot/remove',
+      '/ip/hotspot/enable',
+      '/ip/hotspot/disable',
+      '/ip/hotspot/profile/add',
+      '/ip/hotspot/profile/set',
+      '/ip/hotspot/profile/remove',
+      '/ip/hotspot/user/add',
+      '/ip/hotspot/user/set',
+      '/ip/hotspot/user/remove',
+      '/ip/hotspot/user/profile/add',
+      '/ip/hotspot/user/profile/set',
+      '/interface/set',
+      '/interface/remove',
+      '/ip/pool/set',
+      '/ip/pool/remove',
+      '/ip/dhcp-server/set',
+      '/ip/dhcp-server/remove',
+      '/ip/firewall/nat/set',
+      '/ip/firewall/nat/remove',
+      '/ip/firewall/filter/set',
+      '/ip/firewall/filter/remove',
+      '/ip/route/set',
+      '/ip/route/remove',
+      '/system/reset-configuration',
+      '/system/reboot',
+    ];
+
+    const expectNoForbiddenCommands = (commands: (string | Buffer)[][]) => {
+      const heads = commandHeads(commands);
+      for (const forbidden of FORBIDDEN_ROUTER_COMMANDS) {
+        expect(heads).not.toContain(forbidden);
+      }
+      expect(heads.filter((h) => /remove$|reset-configuration|reboot/.test(h))).toEqual([]);
+    };
+
+    const expectZeroWrites = (commands: (string | Buffer)[][]) => {
+      const heads = commandHeads(commands);
+      const writes = heads.filter((h) => WRITE_COMMANDS.includes(h));
+      expect(writes).toEqual([]);
+    };
+
+    const expectNoSensitiveWrites = (commands: (string | Buffer)[][]) => {
+      const sensitive =
+        /^=(interface|profile|address-pool|hotspot-address|dns-name|mac-cookie|use-radius|disabled|address|pool|loopback|in-interface|out-interface|dst-address|gateway)=/;
+      for (const cmd of commands) {
+        for (const word of cmd.slice(1)) {
+          expect(String(word)).not.toMatch(sensitive);
+        }
+      }
+    };
+
+    it('AC-20: an UNKNOWN-owned profile + html-directory change stops BEFORE any write', async () => {
+      const router = makeDirectRouter({
+        profile: { htmlDirectory: 'hotspot', override: '' },
+        profileComment: null,
+      });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service).catch((e) => e);
+      const res = err.getResponse?.();
+
+      expect(res.code).toBe('TARGET_SELECTION_REQUIRED');
+      expect(res.plan.action).toBe('REQUIRE_USER_SELECTION');
+      expect(res.plan.reason).toBe('UNKNOWN_OWNERSHIP_HTML_DIRECTORY_CHANGE');
+      expect(res.plan.updates).toEqual([]);
+      expect(res.plan.authorization).toBe('NONE');
+      expect(res.plan.requiresUserSelection).toBe(true);
+      expect(res.ownership).toBe('UNKNOWN');
+      expect(typeof res.ownershipReason).toBe('string');
+      expect(res.ownershipReason.length).toBeGreaterThan(10);
+      expect(res.profileName).toBe('hsprof1');
+      expect(res.candidates).toHaveLength(1);
+
+      // The refusal happens BEFORE the upload: only reads were issued.
+      expectZeroWrites(router.commands);
+      expectNoForbiddenCommands(router.commands);
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot');
+    });
+
+    it('AC-21: explicit approval BOUND to the exact context allows ONLY the html-directory write', async () => {
+      const router = makeDirectRouter({
+        profile: { htmlDirectory: 'hotspot', override: '' },
+        profileComment: null,
+        // A second UNKNOWN resource on the SAME router: an approval granted
+        // for hsprof1 must never reach it.
+        extraProfiles: [
+          { id: '*2', name: 'legacy-unmarked', htmlDirectory: 'hotspot', comment: null },
+        ],
+      });
+      const service = await buildDirectService(router.client);
+
+      // Step 1 — the approval flag ALONE (no context binding) is refused and
+      // the response carries the authoritative binding to echo back.
+      const refusal: any = await publishDirect(service, { htmlDirectoryConfirmed: true }).catch(
+        (e) => e,
+      );
+      const refusalRes = refusal.getResponse?.();
+      expect(refusalRes.code).toBe('TARGET_SELECTION_REQUIRED');
+      expect(refusalRes.plan.reason).toBe('APPROVAL_BINDING_MISSING');
+      expect(refusalRes.plan.approvalBindingMismatch).toBe('MISSING');
+      expect(refusalRes.plan.updates).toEqual([]);
+      expectZeroWrites(router.commands);
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot');
+
+      const binding = refusalRes.plan.approvalBinding;
+      expect(binding).toBeTruthy();
+      expect(Object.keys(binding).sort()).toEqual(
+        [
+          'currentHtmlDirectory',
+          'desiredHtmlDirectory',
+          'deviceId',
+          'profileId',
+          'profileName',
+          'routerIdentity',
+          'serverId',
+          'serverName',
+          'tenantId',
+        ].sort(),
+      );
+
+      // Step 2 — echo the binding unchanged: the write goes through and it is
+      // the html-directory switch on THAT target alone.
+      const res: any = await publishDirect(service, {
+        htmlDirectoryConfirmed: true,
+        htmlDirectoryApproval: binding,
+      });
+
+      expect(res.status).toBe('COMPLETED');
+      expect(res.profileUpdatedHtmlDirectory).toBe('hotspot-staging');
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot-staging');
+
+      // Exactly ONE settings write, and it is the html-directory switch alone
+      // on the APPROVED target — no other profile/resource is ever mentioned.
+      const sets = router.commands.filter((c) => String(c[0]) === '/ip/hotspot/profile/set');
+      expect(sets).toHaveLength(1);
+      expect(sets[0]).toEqual([
+        '/ip/hotspot/profile/set',
+        '=.id=*1',
+        '=html-directory=hotspot-staging',
+      ]);
+      expect(
+        router.commands.some((c) =>
+          c.slice(1).some((w) => String(w).includes('legacy-unmarked') || String(w).includes('=*2')),
+        ),
+      ).toBe(false);
+      expectNoSensitiveWrites(router.commands);
+      expectNoForbiddenCommands(router.commands);
+    });
+
+    it('AC-26..AC-33 (integration): ANY drifted field of the approval binding voids it — zero writes', async () => {
+      const drifts: Array<[string, Record<string, string>]> = [
+        ['desiredHtmlDirectory', { desiredHtmlDirectory: 'another-staging' }],
+        ['profileName', { profileName: 'another-profile' }],
+        ['profileId', { profileId: '*9' }],
+        ['serverId', { serverId: '*s9' }],
+        ['serverName', { serverName: 'another-server' }],
+        ['currentHtmlDirectory', { currentHtmlDirectory: 'legacy-dir' }],
+        ['routerIdentity', { routerIdentity: '10.99.88.77' }],
+        ['tenantId', { tenantId: 'another-tenant' }],
+        ['deviceId', { deviceId: 'another-device' }],
+      ];
+
+      for (const [field, patch] of drifts) {
+        const router = makeDirectRouter({
+          profile: { htmlDirectory: 'hotspot', override: '' },
+          profileComment: null,
+        });
+        const service = await buildDirectService(router.client);
+
+        // Capture the authoritative binding from the first refusal.
+        const first: any = await publishDirect(service, { htmlDirectoryConfirmed: true }).catch(
+          (e) => e,
+        );
+        const binding = first.getResponse?.().plan.approvalBinding;
+        expect(binding).toBeTruthy();
+
+        // Replay the approval with ONE field drifted (stale/reused consent).
+        const err: any = await publishDirect(service, {
+          htmlDirectoryConfirmed: true,
+          htmlDirectoryApproval: { ...binding, ...patch },
+        }).catch((e) => e);
+        const res = err.getResponse?.();
+
+        // The drift field is named so the operator knows what changed.
+        expect(res.code).toBe('TARGET_SELECTION_REQUIRED');
+        expect(res.plan.reason).toBe('APPROVAL_BINDING_MISMATCH');
+        expect(res.plan.approvalBindingMismatch).toBe(field);
+        expect(res.plan.updates).toEqual([]);
+        expectZeroWrites(router.commands);
+        expect(router.profiles[0].htmlDirectory).toBe('hotspot');
+        expectNoForbiddenCommands(router.commands);
+      }
+    });
+
+    it('AC-27 (integration): reusing an approval on ANOTHER target is refused — other UNKNOWN resources untouched', async () => {
+      const router = makeDirectRouter({
+        profile: { htmlDirectory: 'hotspot', override: '' },
+        profileComment: null,
+        // A second LEGACY (unmarked) profile — another UNKNOWN resource that
+        // must never be modified by an approval granted for the first one.
+        extraProfiles: [{ id: '*2', name: 'legacy-unmarked', htmlDirectory: 'hotspot', comment: null }],
+      });
+      const service = await buildDirectService(router.client);
+
+      // Approval granted for hsprof1 (the resolved target).
+      const first: any = await publishDirect(service, { htmlDirectoryConfirmed: true }).catch(
+        (e) => e,
+      );
+      const binding = first.getResponse?.().plan.approvalBinding;
+      expect(binding.profileName).toBe('hsprof1');
+
+      // Replay it as if it had been granted for the OTHER profile instead.
+      const err: any = await publishDirect(service, {
+        htmlDirectoryConfirmed: true,
+        htmlDirectoryApproval: { ...binding, profileName: 'legacy-unmarked', profileId: '*2' },
+      }).catch((e) => e);
+      const res = err.getResponse?.();
+
+      expect(res.code).toBe('TARGET_SELECTION_REQUIRED');
+      expect(res.plan.reason).toBe('APPROVAL_BINDING_MISMATCH');
+      expect(res.plan.approvalBindingMismatch).toBe('profileName');
+      // ZERO writes at all: nothing on the router changed — neither the
+      // approved target nor the other UNKNOWN resource.
+      expectZeroWrites(router.commands);
+      expect(
+        router.commands.some((c) =>
+          c.slice(1).some((w) => String(w).includes('legacy-unmarked') || String(w).includes('=*2')),
+        ),
+      ).toBe(false);
+      expect(router.profiles.find((p) => p.id === '*1')!.htmlDirectory).toBe('hotspot');
+    });
+
+    it('AC-19: a provably-owned profile (marker comment) is updated WITHOUT approval', async () => {
+      const router = makeDirectRouter({ profile: { htmlDirectory: 'hotspot', override: '' } });
+      const service = await buildDirectService(router.client);
+
+      const res: any = await publishDirect(service);
+
+      expect(res.status).toBe('COMPLETED');
+      const sets = router.commands.filter((c) => String(c[0]) === '/ip/hotspot/profile/set');
+      expect(sets).toHaveLength(1);
+      expect(sets[0]).toEqual([
+        '/ip/hotspot/profile/set',
+        '=.id=*1',
+        '=html-directory=hotspot-staging',
+      ]);
+      expectNoSensitiveWrites(router.commands);
+      expectNoForbiddenCommands(router.commands);
+    });
+
+    it('AC-18: when html-directory already matches, the publish changes NOTHING (idempotent re-assert only)', async () => {
+      const router = makeDirectRouter({
+        profile: { htmlDirectory: 'hotspot-staging', override: '' },
+        profileComment: null,
+      });
+      const service = await buildDirectService(router.client);
+
+      const res: any = await publishDirect(service);
+
+      expect(res.status).toBe('COMPLETED');
+      // The directory on the router is untouched: still the same value.
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot-staging');
+      // At most one idempotent re-assert of the SAME value — never a switch
+      // to a different directory, and no other Hotspot settings write.
+      for (const set of router.commands.filter((c) => String(c[0]) === '/ip/hotspot/profile/set')) {
+        expect(set).toEqual([
+          '/ip/hotspot/profile/set',
+          '=.id=*1',
+          '=html-directory=hotspot-staging',
+        ]);
+      }
+      expectNoSensitiveWrites(router.commands);
+      expectNoForbiddenCommands(router.commands);
+    });
+
+    it('AC-13: two enabled servers on different profiles are refused — never a first-record pick', async () => {
+      const router = makeDirectRouter({
+        extraProfiles: [{ name: 'hsp-legacy', htmlDirectory: 'hotspot' }],
+        extraServers: [{ name: 'hs-legacy', interface: 'ether2', profile: 'hsp-legacy' }],
+      });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service, { applyToProfile: '' }).catch((e) => e);
+
+      expect(err.getResponse?.().code).toBe('AMBIGUOUS_SERVER');
+      expect(err.getResponse?.().candidates).toHaveLength(2);
+      expectZeroWrites(router.commands);
+      expectNoForbiddenCommands(router.commands);
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot');
+    });
+
+    it('AC-15: an explicit applyToServer hint (the dialog answer) resolves the same ambiguity', async () => {
+      const router = makeDirectRouter({
+        extraProfiles: [{ name: 'hsp-legacy', htmlDirectory: 'hotspot' }],
+        extraServers: [{ name: 'hs-legacy', interface: 'ether2', profile: 'hsp-legacy' }],
+      });
+      const service = await buildDirectService(router.client);
+
+      const res: any = await publishDirect(service, {
+        applyToProfile: '',
+        applyToServer: 'hs-sudafi',
+      });
+
+      expect(res.status).toBe('COMPLETED');
+      expect(res.profileResolution).toBe('bound-server');
+      expect(router.profiles[0].htmlDirectory).toBe('hotspot-staging');
+      // The hinted server is the one bound to the profile we switched.
+      const sets = router.commands.filter((c) => String(c[0]) === '/ip/hotspot/profile/set');
+      expect(sets).toHaveLength(1);
+      expectNoForbiddenCommands(router.commands);
+    });
+
+    it('AC-08: a failed profile read is never bypassed — zero writes even with a bound approval', async () => {
+      const router = makeDirectRouter({ failProfileRead: true });
+      const service = await buildDirectService(router.client);
+
+      // A context-PERFECT looking binding: still worthless — Discovery runs
+      // first and a failed read blocks unconditionally.
+      const err: any = await publishDirect(service, {
+        htmlDirectoryConfirmed: true,
+        htmlDirectoryApproval: {
+          routerIdentity: '',
+          tenantId: mockTenantId,
+          deviceId: mockDeviceId,
+          serverId: '*s1',
+          serverName: 'hs-sudafi',
+          profileName: 'hsprof1',
+          profileId: '*1',
+          currentHtmlDirectory: 'hotspot',
+          desiredHtmlDirectory: 'hotspot-staging',
+        },
+      }).catch((e) => e);
+
+      expect(err.getResponse?.().code).toBe('ROUTER_READ_FAILED');
+      expectZeroWrites(router.commands);
+      expectNoForbiddenCommands(router.commands);
+    });
+
+    it('AC-09: no enabled Hotspot server is never bypassed — zero writes even with a bound approval', async () => {
+      const router = makeDirectRouter({ serverDisabled: true });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service, {
+        htmlDirectoryConfirmed: true,
+        htmlDirectoryApproval: {
+          routerIdentity: '',
+          tenantId: mockTenantId,
+          deviceId: mockDeviceId,
+          serverId: '*s1',
+          serverName: 'hs-sudafi',
+          profileName: 'hsprof1',
+          profileId: '*1',
+          currentHtmlDirectory: 'hotspot',
+          desiredHtmlDirectory: 'hotspot-staging',
+        },
+      }).catch((e) => e);
+
+      expect(err.getResponse?.().code).toBe('NO_HOTSPOT_SERVER');
+      expectZeroWrites(router.commands);
+      expectNoForbiddenCommands(router.commands);
+    });
+
+    it('gate order: an active html-directory-override still wins over the selection dialog', async () => {
+      const router = makeDirectRouter({
+        profile: { htmlDirectory: 'hotspot', override: 'custom-portal' },
+        profileComment: null,
+        existingFiles: { 'custom-portal/index.html': 10 },
+      });
+      const service = await buildDirectService(router.client);
+
+      const err: any = await publishDirect(service).catch((e) => e);
+
+      expect(err.getResponse?.().code).toBe('HTML_DIRECTORY_OVERRIDE_ACTIVE');
+      expect(err.getResponse?.().code).not.toBe('TARGET_SELECTION_REQUIRED');
+      expectZeroWrites(router.commands);
+      expectNoForbiddenCommands(router.commands);
+    });
+
+    it('AC-24: a successful publish never emits a destructive or sensitive RouterOS command', async () => {
+      const router = makeDirectRouter({ profile: { htmlDirectory: 'hotspot', override: '' } });
+      const service = await buildDirectService(router.client);
+
+      await publishDirect(service);
+
+      expectNoForbiddenCommands(router.commands);
+      expectNoSensitiveWrites(router.commands);
+      // The ONLY Hotspot settings write is the html-directory activation
+      // (reads such as /ip/hotspot/print and /ip/hotspot/profile/print are
+      // expected and harmless).
+      const hotspotWrites = commandHeads(router.commands).filter(
+        (h) => WRITE_COMMANDS.includes(h) && h.startsWith('/ip/hotspot/'),
+      );
+      expect(hotspotWrites).toEqual(['/ip/hotspot/profile/set']);
+      // Servers and interfaces were only ever READ, never modified.
+      expect(commandHeads(router.commands)).toContain('/ip/hotspot/print');
+      expect(commandHeads(router.commands)).not.toContain('/ip/hotspot/set');
+      expect(commandHeads(router.commands)).not.toContain('/interface/set');
+    });
 
     it('should publish when html-directory-override is empty and return the unified result fields', async () => {
       const router = makeDirectRouter({ profile: { override: '' } });

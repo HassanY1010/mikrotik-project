@@ -48,6 +48,12 @@ interface FakeRouterState {
   failProfileRead?: boolean;
   /** Make /ip/hotspot/print fail (read failure is never swallowed). */
   failServerRead?: boolean;
+  /**
+   * RouterOS `comment` on every profile row. `null` simulates a LEGACY
+   * resource created outside the app — ownership is then UNKNOWN and the
+   * publish must require explicit approval instead of touching it silently.
+   */
+  profileComment?: string | null;
 }
 
 /**
@@ -122,6 +128,13 @@ const makeWorker = (state: FakeRouterState) => {
         name: p.name,
         'html-directory': dirOverride(p) ?? p.htmlDirectory,
         'html-directory-override': p.htmlDirectoryOverride ?? '',
+        // The default mock router represents a device THIS app provisioned, so
+        // its profiles carry our ownership marker (see hotspot-ownership).
+        // `profileComment: null` simulates a legacy, unmarked resource whose
+        // ownership is UNKNOWN.
+        ...(state.profileComment === null
+          ? {}
+          : { comment: state.profileComment ?? 'SudaFi-Profile' }),
       },
     }));
 
@@ -228,6 +241,9 @@ const makeWorker = (state: FakeRouterState) => {
             name: p.name,
             'html-directory': p.htmlDirectory ?? 'hotspot',
             'html-directory-override': '',
+            ...(state.profileComment === null
+              ? {}
+              : { comment: state.profileComment ?? 'SudaFi-Profile' }),
           },
         })),
       ];
@@ -956,5 +972,313 @@ describe('RouterOsWorker.publishHotspotPortal (unified publish path)', () => {
 
     expect(commands.some((c) => c[0] === '/ip/hotspot/profile/set')).toBe(false);
     expect(state.profiles[0].htmlDirectory).toBe('hotspot');
+  });
+
+  // --- SMART LEGACY RECONCILIATION: publish-path safety gates (AC-01..AC-25) ---
+  // The Agent mirrors the API exactly: the plan runs AFTER the override gate
+  // and strictly BEFORE the first file write, and a resource whose ownership
+  // is UNKNOWN is never modified without an explicit operator approval.
+
+  const FORBIDDEN_ROUTER_COMMANDS = [
+    '/ip/hotspot/remove',
+    '/ip/hotspot/profile/remove',
+    '/ip/hotspot/user/remove',
+    '/ip/hotspot/user/profile/remove',
+    '/interface/remove',
+    '/ip/pool/remove',
+    '/ip/dhcp-server/remove',
+    '/ip/firewall/nat/remove',
+    '/ip/firewall/filter/remove',
+    '/ip/route/remove',
+    '/system/reset-configuration',
+    '/system/reboot',
+  ];
+
+  const expectNoForbiddenCommands = (commands: string[][]) => {
+    const heads = commands.map((c) => String(c[0]));
+    for (const forbidden of FORBIDDEN_ROUTER_COMMANDS) {
+      expect(heads).not.toContain(forbidden);
+    }
+    expect(heads.filter((h) => /remove$|reset-configuration|reboot/.test(h))).toEqual([]);
+    // No sensitive Hotspot field may ever be written in the publish path.
+    for (const cmd of commands) {
+      for (const word of cmd.slice(1)) {
+        expect(String(word)).not.toMatch(
+          /^=(interface|profile|address-pool|hotspot-address|dns-name|mac-cookie|use-radius|disabled)=/,
+        );
+      }
+    }
+  };
+
+  it('AC-20: an UNKNOWN-owned profile stops the Agent BEFORE the first file write', async () => {
+    const state = makeState({ profileComment: null });
+    const { worker, commands } = makeWorker(state);
+
+    const err: any = await worker
+      .publishHotspotPortal({
+        directoryName: 'hotspot',
+        files: [{ name: 'login.html', content: loginHtml }],
+        applyToProfile: 'hsprof1',
+      })
+      .catch((e) => e);
+
+    expect(String(err.message)).toContain('[hotspot-reconciliation:TARGET_SELECTION_REQUIRED]');
+    // The Arabic, renderable message the UI shows in the dialog.
+    expect(String(err.message)).toContain('استخدام المقترح');
+    // Candidates are carried so the caller can offer a real choice.
+    expect(String(err.message)).toContain('hsprof1');
+    expect(String(err.message)).toContain(':UNKNOWN');
+
+    expectNoWrites(commands);
+    expectNoForbiddenCommands(commands);
+    expect(state.profiles[0].htmlDirectory).toBe('hotspot');
+  });
+
+  it('AC-21: explicit approval BOUND to the exact context allows ONLY the html-directory write', async () => {
+    const state = makeState({ profileComment: null });
+    const { worker, commands } = makeWorker(state);
+
+    // Step 1 — the approval flag ALONE (no context binding) is refused, and
+    // the thrown plan carries the authoritative binding to echo back.
+    const refusal: any = await worker
+      .publishHotspotPortal({
+        directoryName: 'hotspot',
+        files: [{ name: 'login.html', content: loginHtml }],
+        applyToProfile: 'hsprof1',
+        htmlDirectoryConfirmed: true,
+      })
+      .catch((e) => e);
+
+    expect(String(refusal.message)).toContain(
+      '[hotspot-reconciliation:TARGET_SELECTION_REQUIRED]',
+    );
+    expect(refusal.reconciliationPlan.reason).toBe('APPROVAL_BINDING_MISSING');
+    expect(refusal.reconciliationPlan.approvalBindingMismatch).toBe('MISSING');
+    expect(refusal.reconciliationPlan.updates).toEqual([]);
+    expectNoWrites(commands);
+    expect(state.profiles[0].htmlDirectory).toBe('hotspot');
+
+    // The binding is built from THIS worker's session identity + the freshly
+    // resolved target — never from client-supplied values.
+    const binding = refusal.reconciliationPlan.approvalBinding;
+    expect(binding).toEqual({
+      routerIdentity: '192.168.88.1',
+      tenantId: 'agent-paired-device',
+      deviceId: 'agent-paired-device',
+      serverId: '*s1',
+      serverName: 'hs-sudafi',
+      profileName: 'hsprof1',
+      profileId: '*1',
+      currentHtmlDirectory: 'hotspot',
+      desiredHtmlDirectory: 'hotspot-staging',
+    });
+
+    // Step 2 — echo the binding unchanged: only the html-directory switches.
+    const result = await worker.publishHotspotPortal({
+      directoryName: 'hotspot',
+      files: [{ name: 'login.html', content: loginHtml }],
+      applyToProfile: 'hsprof1',
+      htmlDirectoryConfirmed: true,
+      htmlDirectoryApproval: binding,
+    });
+
+    expect(result.published).toBe(true);
+    expect(state.profiles[0].htmlDirectory).toBe('hotspot-staging');
+
+    const sets = commands.filter((c) => c[0] === '/ip/hotspot/profile/set');
+    expect(sets).toHaveLength(1);
+    expect(sets[0]).toEqual([
+      '/ip/hotspot/profile/set',
+      '=.id=*1',
+      '=html-directory=hotspot-staging',
+    ]);
+    expectNoForbiddenCommands(commands);
+  });
+
+  it('AC-26..AC-33 (integration): ANY drifted field of the approval binding voids it — zero writes', async () => {
+    const drifts: Array<[string, Record<string, string>]> = [
+      ['desiredHtmlDirectory', { desiredHtmlDirectory: 'another-staging' }],
+      ['profileName', { profileName: 'another-profile' }],
+      ['profileId', { profileId: '*9' }],
+      ['serverId', { serverId: '*s9' }],
+      ['serverName', { serverName: 'another-server' }],
+      ['currentHtmlDirectory', { currentHtmlDirectory: 'legacy-dir' }],
+      ['routerIdentity', { routerIdentity: '10.99.88.77' }],
+      ['tenantId', { tenantId: 'another-tenant' }],
+      ['deviceId', { deviceId: 'another-device' }],
+    ];
+
+    for (const [field, patch] of drifts) {
+      const state = makeState({ profileComment: null });
+      const { worker, commands } = makeWorker(state);
+
+      // Capture the authoritative binding from the first refusal.
+      const first: any = await worker
+        .publishHotspotPortal({
+          directoryName: 'hotspot',
+          files: [{ name: 'login.html', content: loginHtml }],
+          applyToProfile: 'hsprof1',
+          htmlDirectoryConfirmed: true,
+        })
+        .catch((e) => e);
+      const binding = first.reconciliationPlan?.approvalBinding;
+      expect(binding).toBeTruthy();
+
+      // Replay with ONE field drifted (a stale/reused consent).
+      const err: any = await worker
+        .publishHotspotPortal({
+          directoryName: 'hotspot',
+          files: [{ name: 'login.html', content: loginHtml }],
+          applyToProfile: 'hsprof1',
+          htmlDirectoryConfirmed: true,
+          htmlDirectoryApproval: { ...binding, ...patch },
+        })
+        .catch((e) => e);
+
+      expect(String(err.message)).toContain(
+        '[hotspot-reconciliation:TARGET_SELECTION_REQUIRED]',
+      );
+      expect(err.reconciliationPlan.reason).toBe('APPROVAL_BINDING_MISMATCH');
+      expect(err.reconciliationPlan.approvalBindingMismatch).toBe(field);
+      expect(err.reconciliationPlan.updates).toEqual([]);
+      expectNoWrites(commands);
+      expectNoForbiddenCommands(commands);
+      expect(state.profiles[0].htmlDirectory).toBe('hotspot');
+    }
+  });
+
+  it('AC-19: a provably-owned profile (marker comment) is updated WITHOUT approval', async () => {
+    const state = makeState();
+    const { worker, commands } = makeWorker(state);
+
+    const result = await worker.publishHotspotPortal({
+      directoryName: 'hotspot',
+      files: [{ name: 'login.html', content: loginHtml }],
+      applyToProfile: 'hsprof1',
+    });
+
+    expect(result.published).toBe(true);
+    expect(state.profiles[0].htmlDirectory).toBe('hotspot-staging');
+    const sets = commands.filter((c) => c[0] === '/ip/hotspot/profile/set');
+    expect(sets).toHaveLength(1);
+    expectNoForbiddenCommands(commands);
+  });
+
+  it('AC-13/AC-15: an ambiguous router is refused until an explicit applyToServer hint arrives', async () => {
+    const makeAmbiguous = () =>
+      makeState({
+        extraProfiles: [{ id: '*2', name: 'hsp-legacy', htmlDirectory: 'hotspot' }],
+        extraServers: [{ name: 'hs-legacy', interface: 'ether2', profile: 'hsp-legacy' }],
+      });
+
+    // 1) No hint -> refuse, never a first-record pick, zero writes.
+    const refused = makeAmbiguous();
+    const refusedRun = makeWorker(refused);
+    const err: any = await refusedRun.worker
+      .publishHotspotPortal({
+        directoryName: 'hotspot',
+        files: [{ name: 'login.html', content: loginHtml }],
+      })
+      .catch((e) => e);
+    expect(String(err.message)).toContain('AMBIGUOUS_SERVER');
+    expectNoWrites(refusedRun.commands);
+    expectNoForbiddenCommands(refusedRun.commands);
+    expect(refused.profiles[0].htmlDirectory).toBe('hotspot');
+
+    // 2) The dialog answer (applyToServer) narrows the choice -> publish runs.
+    const hinted = makeAmbiguous();
+    const hintedRun = makeWorker(hinted);
+    const result = await hintedRun.worker.publishHotspotPortal({
+      directoryName: 'hotspot',
+      files: [{ name: 'login.html', content: loginHtml }],
+      applyToServer: 'hs-sudafi',
+    });
+    expect(result.published).toBe(true);
+    expect(hinted.profiles[0].htmlDirectory).toBe('hotspot-staging');
+    // Only the hinted server's profile was switched — the legacy profile
+    // (*2 / hsp-legacy) was never targeted by any settings write.
+    const hintedSets = hintedRun.commands.filter((c) => c[0] === '/ip/hotspot/profile/set');
+    expect(hintedSets).toHaveLength(1);
+    expect(hintedSets[0]).toContain('=.id=*1');
+    expect(hintedSets.flat()).not.toContain('=.id=*2');
+    expectNoForbiddenCommands(hintedRun.commands);
+  });
+
+  it('AC-08/AC-09: a failed read or a missing server is never bypassed, even with approval', async () => {
+    const scenarios: Array<{
+      label: string;
+      overrides: Partial<FakeRouterState>;
+      expectedCode: string;
+    }> = [
+      {
+        label: 'profile list read failed',
+        overrides: { failProfileRead: true },
+        expectedCode: 'ROUTER_READ_FAILED',
+      },
+      {
+        label: 'no enabled Hotspot server',
+        overrides: { activeServerProfile: undefined },
+        expectedCode: 'NO_HOTSPOT_SERVER',
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const state = makeState(scenario.overrides);
+      const { worker, commands } = makeWorker(state);
+
+      const err: any = await worker
+        .publishHotspotPortal({
+          directoryName: 'hotspot',
+          files: [{ name: 'login.html', content: loginHtml }],
+          applyToProfile: 'hsprof1',
+          htmlDirectoryConfirmed: true,
+          // A context-PERFECT looking binding: still worthless — Discovery
+          // runs first and a failed read/missing server blocks unconditionally.
+          htmlDirectoryApproval: {
+            routerIdentity: '192.168.88.1',
+            tenantId: 'agent-paired-device',
+            deviceId: 'agent-paired-device',
+            serverId: '*s1',
+            serverName: 'hs-sudafi',
+            profileName: 'hsprof1',
+            profileId: '*1',
+            currentHtmlDirectory: 'hotspot',
+            desiredHtmlDirectory: 'hotspot-staging',
+          },
+        })
+        .catch((e) => e);
+      expect(String(err.message)).toContain(scenario.expectedCode);
+
+      expectNoWrites(commands);
+      expectNoForbiddenCommands(commands);
+      expect(state.profiles[0].htmlDirectory).toBe('hotspot');
+    }
+  });
+
+  it('AC-24: a successful publish only ever writes html-directory — never a destructive command', async () => {
+    const state = makeState();
+    const { worker, commands } = makeWorker(state);
+
+    await worker.publishHotspotPortal({
+      directoryName: 'hotspot',
+      files: [{ name: 'login.html', content: loginHtml }],
+      applyToProfile: 'hsprof1',
+    });
+
+    const heads = commands.map((c) => String(c[0]));
+    const settingsWrites = heads.filter(
+      (h) =>
+        h === '/ip/hotspot/profile/set' ||
+        h === '/ip/hotspot/set' ||
+        h === '/ip/hotspot/add' ||
+        h === '/ip/hotspot/enable' ||
+        h === '/ip/hotspot/disable' ||
+        h === '/ip/hotspot/profile/add' ||
+        h === '/interface/set' ||
+        h === '/ip/pool/set' ||
+        h === '/ip/dhcp-server/set',
+    );
+    expect(settingsWrites).toEqual(['/ip/hotspot/profile/set']);
+    expectNoForbiddenCommands(commands);
   });
 });

@@ -1142,6 +1142,9 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
               `=login-by=${loginBy}`,
               `=http-cookie-lifetime=${cookieLifetime}`,
               '=use-radius=no',
+              // Ownership marker: written ONLY on resources we create, never
+              // retro-fitted onto a legacy profile. No secret material.
+              '=comment=SudaFi-Profile',
             ],
             { createdResourceType: 'hotspot-profile' },
           ),
@@ -1268,6 +1271,9 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
               `=address-pool=${poolName}`,
               `=profile=${serverProfileName}`,
               '=disabled=no',
+              // Ownership marker: written ONLY on resources we create, never
+              // retro-fitted onto a legacy server. No secret material.
+              '=comment=SudaFi-Managed',
             ],
             { createdResourceType: 'hotspot-server' },
           ),

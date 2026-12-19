@@ -136,4 +136,97 @@ describe('Hotspot Portal Command Executor (Task 5.1)', () => {
     expect(res.status).toBe('FAILED');
     expect(res.errorMessage).toContain('exceeding the 4096-byte portal file budget');
   });
+
+  it('forwards htmlDirectoryApproval + publishContext so the approval binding reaches the worker', async () => {
+    const approval = {
+      routerIdentity: '192.168.88.1',
+      tenantId: 'tenant-1',
+      deviceId: 'device-1',
+      serverId: '*s1',
+      serverName: 'hs-sudafi',
+      profileName: 'hsprof1',
+      profileId: '*1',
+      currentHtmlDirectory: 'hotspot',
+      desiredHtmlDirectory: 'hotspot-staging',
+    };
+    const publishContext = {
+      routerIdentity: '192.168.88.1',
+      tenantId: 'tenant-1',
+      deviceId: 'device-1',
+    };
+    const spy = jest.spyOn(worker, 'publishHotspotPortal');
+
+    const res = await executor.execute({
+      id: 'cmd-binding-1',
+      operationId: 'op-binding-1',
+      type: AgentCommandType.HOTSPOT_PORTAL_PUBLISH,
+      payload: {
+        directoryName: 'hotspot',
+        files: [{ name: 'login.html', content: '<html><body><input name="username"></body></html>' }],
+        applyToProfile: 'hsprof1',
+        htmlDirectoryConfirmed: true,
+        htmlDirectoryApproval: approval,
+        publishContext,
+      },
+      expiresAt: new Date(Date.now() + 60000).toISOString(),
+      attempts: 0,
+    });
+
+    expect(res.status).toBe('COMPLETED');
+    expect(spy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        htmlDirectoryConfirmed: true,
+        htmlDirectoryApproval: approval,
+        publishContext,
+      }),
+    );
+    spy.mockRestore();
+  });
+
+  it('attaches the structured reconciliation plan to the FAILED result (authoritative binding for re-approval)', async () => {
+    const plan = {
+      action: 'REQUIRE_USER_SELECTION',
+      reason: 'APPROVAL_BINDING_MISMATCH',
+      approvalBindingMismatch: 'serverId',
+      approvalBinding: {
+        routerIdentity: '192.168.88.1',
+        tenantId: 'tenant-1',
+        deviceId: 'device-1',
+        serverId: '*s1',
+        serverName: 'hs-sudafi',
+        profileName: 'hsprof1',
+        profileId: '*1',
+        currentHtmlDirectory: 'hotspot',
+        desiredHtmlDirectory: 'hotspot-staging',
+      },
+      candidates: [],
+      updates: [],
+    };
+    const stopError: any = new Error(
+      '[hotspot-reconciliation:TARGET_SELECTION_REQUIRED] approval binding drifted',
+    );
+    stopError.reconciliationPlan = plan;
+    const spy = jest.spyOn(worker, 'publishHotspotPortal').mockRejectedValue(stopError);
+
+    const res = await executor.execute({
+      id: 'cmd-binding-2',
+      operationId: 'op-binding-2',
+      type: AgentCommandType.HOTSPOT_PORTAL_PUBLISH,
+      payload: {
+        directoryName: 'hotspot',
+        files: [{ name: 'login.html', content: '<html><body><input name="username"></body></html>' }],
+        applyToProfile: 'hsprof1',
+        htmlDirectoryConfirmed: true,
+      },
+      expiresAt: new Date(Date.now() + 60000).toISOString(),
+      attempts: 0,
+    });
+
+    expect(res.status).toBe('FAILED');
+    expect(res.errorMessage).toContain('TARGET_SELECTION_REQUIRED');
+    // The structured plan rides on the FAILED result so the admin UI can
+    // re-request approval against the CURRENT binding, not message text.
+    expect(res.result).toEqual({ reconciliationPlan: plan });
+    spy.mockRestore();
+  });
 });

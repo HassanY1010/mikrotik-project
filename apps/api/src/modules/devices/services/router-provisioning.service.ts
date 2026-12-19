@@ -4740,7 +4740,7 @@ export class RouterProvisioningService {
       desiredSummary: `addr=${cleanIp}, dns=${dnsName}`,
       addCommand: {
         stage: 'HOTSPOT_PROFILE',
-        command: `/ip/hotspot/profile/add =name=${hsProfileName} =hotspot-address=${cleanIp} =dns-name=${dnsName} =html-directory=${htmlDir} =login-by=${loginBy} =use-radius=no`,
+        command: `/ip/hotspot/profile/add =name=${hsProfileName} =hotspot-address=${cleanIp} =dns-name=${dnsName} =html-directory=${htmlDir} =login-by=${loginBy} =use-radius=no =comment=SudaFi-Profile`,
         description: `إنشاء ملف تعريف خادم الهوتسبوت بالدومين (${dnsName})`,
       },
       setCommand: (p) => {
@@ -4916,7 +4916,7 @@ export class RouterProvisioningService {
         desiredSummary: `iface=${bridgeName}, pool=${poolName}, prof=${hsProfileName}`,
         addCommand: {
           stage: 'HOTSPOT_SERVER',
-          command: `/ip/hotspot/add =name=${hsServerName} =interface=${bridgeName} =address-pool=${poolName} =profile=${hsProfileName} =disabled=no`,
+          command: `/ip/hotspot/add =name=${hsServerName} =interface=${bridgeName} =address-pool=${poolName} =profile=${hsProfileName} =disabled=no =comment=SudaFi-Managed`,
           description: `إنشاء خادم الهوتسبوت الرئيسي وتفعيله على (${bridgeName})`,
         },
         setCommand: (s) => {
