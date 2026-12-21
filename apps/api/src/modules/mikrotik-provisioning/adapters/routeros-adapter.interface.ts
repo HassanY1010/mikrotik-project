@@ -19,6 +19,13 @@ export interface AdapterStageCommandInput {
    * reasons so an unresolved resource can never be executed.
    */
   resolutionIssues?: ResourceResolutionIssue[];
+  /**
+   * Non-blocking decision notices: a resource that was REUSED because its
+   * live properties match the plan (possibly under a different name).
+   * Surfaced to the operator as INFO warnings — never as a block, and never
+   * as a silent no-op.
+   */
+  resourceNotices?: string[];
 }
 
 export interface IRouterOsAdapter {

@@ -271,6 +271,18 @@ export class RouterOsWorker implements IRouterWorker {
     throw new Error('RouterOS authentication failed: Invalid username or password');
   }
 
+  /**
+   * Router liveness probe ONLY: executes `/system/identity/print` to see if
+   * the RouterOS API answers. The boolean feeds the diagnostic `routerOnline`
+   * status flag (CLI `test-router`, daemon startup warning) and nothing else.
+   *
+   * It is NOT a gateway or internet reachability check, it never gates
+   * command execution, and it never feeds `internetReachable`,
+   * `VERIFIED_READY` or any provisioning success decision — those are made
+   * exclusively by the API's shared verification gate (tri-state
+   * GATEWAY_REACHABLE / INTERNET_REACHABLE / WAN_CONFIGURED), which lives
+   * outside this agent. No default probe destination exists here.
+   */
   async ping(): Promise<boolean> {
     try {
       if (!this.isConnected()) {

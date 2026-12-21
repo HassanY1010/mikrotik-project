@@ -244,6 +244,7 @@ export interface ProvisioningCheck {
 }
 
 export interface ProvisioningVerificationResult {
+  /** True ONLY when the explicit external internet probe succeeded. */
   internetReachable: boolean;
   wanConfigured: boolean;
   defaultRouteActive: boolean;
@@ -256,9 +257,20 @@ export interface ProvisioningVerificationResult {
   diagnosticsMessage: string;
   /** Per-setting live checks derived from the signed plan (when reported). */
   checks?: ProvisioningCheck[];
-  /** Real ping outcome: VERIFIED | FAILED | UNKNOWN — never assumed. */
+  /**
+   * INTERNET probe outcome (explicit external target only):
+   * VERIFIED | FAILED | UNKNOWN — never assumed. `internetReachable` is true
+   * only when this is VERIFIED; a gateway ping never raises it.
+   */
   pingStatus?: 'VERIFIED' | 'FAILED' | 'UNKNOWN';
   pingDetail?: string;
+  /**
+   * GATEWAY probe outcome (first-hop reachability). Diagnostic only — it is
+   * reported separately and is never merged into `internetReachable`.
+   */
+  gatewayReachable?: boolean;
+  gatewayPingStatus?: 'VERIFIED' | 'FAILED' | 'UNKNOWN';
+  gatewayPingDetail?: string;
   /** false when any required check FAILED or could not be verified. */
   allRequiredVerified?: boolean;
 }

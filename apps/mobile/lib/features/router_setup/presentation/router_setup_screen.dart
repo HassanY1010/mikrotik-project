@@ -89,6 +89,10 @@ class _RouterSetupScreenState extends ConsumerState<RouterSetupScreen> {
   // Security & Anti-Sharing Policies
   SecurityPoliciesConfigModel _securityPolicies = const SecurityPoliciesConfigModel();
 
+  // EXPLICIT internet test destination (optional, never defaulted): the only
+  // evidence used to prove internet availability after provisioning.
+  final _internetProbeController = TextEditingController();
+
   // Step 5: Preview & Conflict State
   bool _isPreviewing = false;
   String? _previewError;
@@ -164,6 +168,7 @@ class _RouterSetupScreenState extends ConsumerState<RouterSetupScreen> {
     _dnsNameController.dispose();
     _serverNameController.dispose();
     _profileNameController.dispose();
+    _internetProbeController.dispose();
     super.dispose();
   }
 
@@ -923,6 +928,11 @@ class _RouterSetupScreenState extends ConsumerState<RouterSetupScreen> {
         'allowOverwrite': _allowOverwrite,
         'skipBackupOnError': false,
         'updateRouterHostIfChanged': _updateRouterHostIfChanged,
+        // Explicit internet test destination — sent only when the operator
+        // actually typed one. Never defaulted: empty means the backend keeps
+        // the internet verdict at UNKNOWN.
+        if (_internetProbeController.text.trim().isNotEmpty)
+          'internetProbeTarget': _internetProbeController.text.trim(),
       },
     };
   }
@@ -1157,6 +1167,9 @@ class _RouterSetupScreenState extends ConsumerState<RouterSetupScreen> {
           commands: _preview!.generatedCommands,
           rosVersion: _rosVersion,
           useSsl: _useSsl,
+          internetProbeTarget: _internetProbeController.text.trim().isEmpty
+              ? null
+              : _internetProbeController.text.trim(),
         );
 
         // Synchronize execution result and update state in backend
@@ -3564,6 +3577,51 @@ class _RouterSetupScreenState extends ConsumerState<RouterSetupScreen> {
             );
           }),
 
+          // EXPLICIT internet test destination (optional, never defaulted) —
+          // the only evidence used to prove internet availability.
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: context.bgCard,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: context.borderColor),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.public, color: AppTheme.primary, size: 20),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'وجهة اختبار الإنترنت (اختياري):',
+                        style: TextStyle(color: AppTheme.primary, fontWeight: FontWeight.bold, fontSize: 13),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'إثبات وصول الإنترنت بعد البرمجة يتطلب وجهة اختبار خارجية صريحة (IPv4 عام) تُفحص من الراوتر. بلا قيمة افتراضية: بدونها يبقى إثبات الإنترنت UNKNOWN ولا يُعلن النجاح الكامل لخطط الاتصال.',
+                  style: TextStyle(color: context.textSecondary, fontSize: 11),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _internetProbeController,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'عنوان IPv4 عام لفحص الإنترنت',
+                    hintText: 'اتركه فارغاً إذا كنت لا تملك وجهة اختبار',
+                    helperMaxLines: 3,
+                    helperText: 'العناوين الخاصة/الحلقة المحلية مرفوضة كدليل على الوصول للإنترنت.',
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+
           // Security Policies Report Card
           if (_preview!.securityPoliciesReport.isNotEmpty)
             _buildSecurityPoliciesReportCard(_preview!.securityPoliciesReport),
@@ -3824,6 +3882,27 @@ class _RouterSetupScreenState extends ConsumerState<RouterSetupScreen> {
     );
   }
 
+  /// A failure raised by the verification stage (commands were executed but
+  /// the live-state proof failed / was incomplete) is NOT a RouterOS command
+  /// failure — the result banner must say so instead of a generic
+  /// "provisioning failed" message.
+  static bool _isVerificationStageFailure(String? stage) =>
+      stage == 'VERIFICATION' || stage == 'ROUTER_VERIFICATION';
+
+  /// Failure text for the result banner: the specific `failureReason` never
+  /// hides the richer `diagnosticsMessage` — when both exist and differ, the
+  /// diagnostics (which name the exact blocking checks) are appended instead
+  /// of being dropped.
+  static String _provisionFailureMessage(ProvisionApplyResult res) {
+    final reason = res.failureReason?.trim() ?? '';
+    final diag = res.verification.diagnosticsMessage.trim();
+    if (reason.isEmpty) {
+      return diag.isEmpty ? 'تعذر التحقق من إعدادات الراوتر بعد البرمجة.' : diag;
+    }
+    if (diag.isEmpty || reason == diag || reason.contains(diag)) return reason;
+    return '$reason\n$diag';
+  }
+
   Widget _buildProvisionResultDetails(ProvisionApplyResult res) {
     final verif = res.verification;
     final isSuccess = res.success;
@@ -3878,10 +3957,15 @@ class _RouterSetupScreenState extends ConsumerState<RouterSetupScreen> {
               ? 'تمت برمجة الراوتر والتحقق الفعلي من حالتها!'
               : (isPartial
                   ? 'اكتمل تنفيذ الأوامر لكن التحقق من الحالة الفعلية غير مكتمل'
-                  : 'فشل تنفيذ البرمجة أو التحقق منها'),
+                  : _isVerificationStageFailure(res.failedStage) &&
+                          verif.overallStatus != 'VERIFICATION_FAILED'
+                      ? 'اكتمل تنفيذ الأوامر دون إثبات التحقق النهائي'
+                      : _isVerificationStageFailure(res.failedStage)
+                          ? 'فشل التحقق الفعلي من حالة الراوتر بعد التنفيذ'
+                          : 'فشل تنفيذ البرمجة أو التحقق منها'),
           message: isSuccess
               ? 'تمت قراءة الحالة الفعلية للراوتر ومطابقتها للخطة الموقّعة — ${verif.diagnosticsMessage}'
-              : (res.failureReason ?? verif.diagnosticsMessage),
+              : _provisionFailureMessage(res),
         ),
         const SizedBox(height: 14),
 

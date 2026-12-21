@@ -64,6 +64,8 @@ void main() {
     test('4. ProvisionApplyResult serialization with full verification block', () {
       final result = ProvisionApplyResult(
         success: true,
+        // Execution AND verification both proven (full success).
+        executionCompleted: true,
         deviceId: '192.168.88.1',
         deviceName: 'L009UiGS-RM',
         backupFilename: 'pre-sudafi-test.backup',
@@ -98,6 +100,76 @@ void main() {
       expect(reconstituted.success, true);
       expect(reconstituted.verification.overallStatus, 'VERIFIED_READY');
       expect(reconstituted.executedStages.length, 1);
+      // Execution and verification both proven — the split stays consistent.
+      expect(reconstituted.executionCompleted, isTrue);
+      expect(reconstituted.isExecutionFailure, isFalse);
+    });
+
+    test('4b. Execution outcome stays separate from the verification outcome (executionCompleted round-trip)', () {
+      // Verification-only gap: commands completed, internet proof UNKNOWN.
+      const gap = ProvisionApplyResult(
+        success: false,
+        executionCompleted: true,
+        deviceId: '192.168.88.1',
+        deviceName: 'L009UiGS-RM',
+        executedStages: [],
+        failedStage: 'VERIFICATION',
+        failureReason: 'تعذر إثبات الاتصال الخارجي (Ping): لم يُحدد هدف فحص خارجي صريح.',
+        verification: ProvisionVerificationResultModel(
+          internetReachable: false,
+          wanConfigured: true,
+          defaultRouteActive: true,
+          hotspotOperational: true,
+          securityPoliciesVerified: false,
+          pingPacketsReceived: 0,
+          overallStatus: 'PARTIALLY_VERIFIED',
+          diagnosticsMessage: 'إثبات الإنترنت يبقى UNKNOWN.',
+          pingStatus: 'UNKNOWN',
+        ),
+      );
+
+      final json = gap.toJson();
+      expect(json['success'], isFalse, reason: 'the verification verdict stays partial');
+      expect(json['executionCompleted'], isTrue, reason: 'the execution record is carried to the sync');
+
+      final back = ProvisionApplyResult.fromJson(json);
+      expect(back.executionCompleted, isTrue);
+      expect(
+        back.isExecutionFailure,
+        isFalse,
+        reason: 'a verification-only gap must never read as an execution failure',
+      );
+
+      // A legacy payload without the field keeps the OLD behaviour: treated
+      // as an execution failure (fail-closed, no silent success).
+      final legacyJson = Map<String, dynamic>.from(json)
+        ..remove('executionCompleted');
+      final legacy = ProvisionApplyResult.fromJson(legacyJson);
+      expect(legacy.executionCompleted, isFalse);
+      expect(legacy.isExecutionFailure, isTrue);
+
+      // A real execution failure never claims completion.
+      const realFailure = ProvisionApplyResult(
+        success: false,
+        deviceId: '192.168.88.1',
+        deviceName: 'L009UiGS-RM',
+        executedStages: [],
+        failedStage: 'IP_POOL',
+        failureReason: 'failure: input does not match any value (4)',
+        verification: ProvisionVerificationResultModel(
+          internetReachable: false,
+          wanConfigured: false,
+          defaultRouteActive: false,
+          hotspotOperational: false,
+          securityPoliciesVerified: false,
+          pingPacketsReceived: 0,
+          overallStatus: 'VERIFICATION_FAILED',
+          diagnosticsMessage: 'توقفت العملية.',
+        ),
+      );
+      expect(realFailure.executionCompleted, isFalse);
+      expect(realFailure.isExecutionFailure, isTrue);
+      expect(realFailure.toJson()['executionCompleted'], isFalse);
     });
 
     group('5. RouterOS REST Operation Mapping Tests', () {

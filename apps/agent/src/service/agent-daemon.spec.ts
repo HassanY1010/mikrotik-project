@@ -98,6 +98,80 @@ describe('AgentDaemon Integration Tests', () => {
     expect(apiClient.sendHeartbeat).toHaveBeenCalledWith('token-64-hex', expect.any(Object), '0.1.0');
   });
 
+  // ---------------------------------------------------------------------------
+  // Tri-state policy proof (Agent scope): the router `ping()` is a DIAGNOSTIC
+  // liveness flag only. It must never gate command execution, never influence
+  // any provisioning success / VERIFIED_READY / internetReachable decision
+  // (those live in the API's shared gate, which the agent does not import),
+  // and it must never be conflated with gateway or internet reachability.
+  // ---------------------------------------------------------------------------
+  it('router ping() failure is diagnostic-only: daemon still starts ONLINE, still executes commands, and exposes no internet/verification state', async () => {
+    jest.spyOn(routerWorker, 'ping').mockResolvedValue(false);
+
+    const pendingCmd: CommandItem = {
+      id: 'cmd-ping-false',
+      operationId: 'op-ping-false',
+      type: AgentCommandType.HOTSPOT_BATCH_ADD,
+      payload: {
+        users: [{ name: 'ping_false_user', password: '123' }],
+      },
+      expiresAt: new Date(Date.now() + 60000).toISOString(),
+      attempts: 0,
+    };
+    apiClient.sendHeartbeat.mockResolvedValueOnce({
+      serverTime: new Date().toISOString(),
+      status: 'ACK',
+      pendingCommands: [pendingCmd],
+    });
+
+    await daemon.start();
+
+    // 1) An unreachable router is NOT a fatal condition: the daemon comes up
+    //    and reports ONLINE (backend connectivity), regardless of ping().
+    expect(daemon.getState()).toBe('ONLINE');
+
+    // 2) ping() only sets the diagnostic liveness flag — never "verified".
+    expect(daemon.isRouterOnline()).toBe(false);
+
+    // 3) Command execution is NEVER gated on the ping result: the queued
+    //    command ran on the router and its result was submitted.
+    expect(routerWorker.hasUser('ping_false_user')).toBe(true);
+    expect(apiClient.submitCommandResult).toHaveBeenCalledWith(
+      'token-64-hex',
+      'cmd-ping-false',
+      expect.objectContaining({
+        operationId: 'op-ping-false',
+        status: 'COMPLETED',
+      }),
+    );
+
+    // 4) The status payload carries ONLY liveness/reporting fields — no
+    //    internet, gateway or verification decision can ever come from here.
+    const status = daemon.getStatus() as Record<string, unknown>;
+    expect(status).toEqual(
+      expect.objectContaining({ state: 'ONLINE', routerOnline: false }),
+    );
+    for (const key of [
+      'internetReachable',
+      'gatewayReachable',
+      'VERIFIED_READY',
+      'overallStatus',
+      'pingStatus',
+      'wanConfigured',
+    ]) {
+      expect(Object.keys(status)).not.toContain(key);
+    }
+  });
+
+  it('agent command whitelist contains no provisioning/internet command — readiness decisions can never be ordered through the agent', () => {
+    const types = Object.values(AgentCommandType).map(String);
+    // Provisioning verification (tri-state gate: GATEWAY_REACHABLE /
+    // INTERNET_REACHABLE / WAN_CONFIGURED → VERIFIED_READY) is decided by the
+    // API only. The agent executes operational commands (hotspot/pppoe/health)
+    // and must never receive a provisioning or internet-related command type.
+    expect(types.filter((t) => /provision|internet|verified/i.test(t))).toEqual([]);
+  });
+
   it('should receive pending command from heartbeat, execute it, and submit result', async () => {
     const pendingCmd: CommandItem = {
       id: 'cmd-batch-1',

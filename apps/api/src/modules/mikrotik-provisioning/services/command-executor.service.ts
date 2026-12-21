@@ -20,6 +20,7 @@ import {
   buildOutcome,
   extractPlanExpectations,
   plansConnectivity,
+  resolveInternetProbeTarget,
   type PlanCheck,
   type PingOutcome,
 } from '../../devices/services/provisioning-verification';
@@ -27,6 +28,7 @@ import type { StartAutoProvisioningDto } from '../dto/auto-provisioning.dto';
 import type { AutoProvisioningPlan, PlannedCommandSpec } from '../interfaces/auto-provisioning.interface';
 import { maskExecutionWords } from '../utils/secret-redactor.util';
 import { resolveActiveDefaultRoutesEgress } from '../utils/topology-helpers.util';
+import { SMART_RESOURCE_DEFAULTS } from '../constants/resource-identity';
 import { ProvisioningBackupService } from './provisioning-backup.service';
 import { ProvisioningLoggerService } from './provisioning-logger.service';
 import { ProvisioningValidatorService } from './provisioning-validator.service';
@@ -825,12 +827,23 @@ export class CommandExecutorService implements OnModuleInit {
   private evaluateLocalVerification(
     clientRes: Record<string, any>,
     plan: AutoProvisioningPlan,
-  ): { fullSuccess: boolean; reason: string; verification: Record<string, any> } {
+  ): {
+    fullSuccess: boolean;
+    /**
+     * The attached report is present and structurally valid (the fail-closed
+     * gate accepted it). `false` means the report is missing/invalid — such a
+     * report can never back an execution-completed claim either.
+     */
+    reportValid: boolean;
+    reason: string;
+    verification: Record<string, any>;
+  } {
     const raw = clientRes.verification;
     const failureNote = clientRes.failureReason ? String(clientRes.failureReason) : undefined;
 
     const failClosed = (reason: string) => ({
       fullSuccess: false,
+      reportValid: false,
       reason,
       verification: {
         internetReachable: false,
@@ -873,7 +886,10 @@ export class CommandExecutorService implements OnModuleInit {
     }
 
     // 3) Re-confirm with the shared gate — the client's own declaration is
-    //    never trusted by itself.
+    //    never trusted by itself. `pingStatus` is the INTERNET probe (explicit
+    //    external target only); `gatewayPingStatus` is the separate first-hop
+    //    diagnostic and is passed through without ever promoting internet
+    //    reachability.
     const ping: PingOutcome = {
       state: pingState as PingOutcome['state'],
       packetsReceived:
@@ -881,11 +897,25 @@ export class CommandExecutorService implements OnModuleInit {
       packetsSent: typeof declared.pingPacketsSent === 'number' ? declared.pingPacketsSent : 0,
       detail: typeof declared.pingDetail === 'string' ? declared.pingDetail : '',
     };
+    const gatewayPingState =
+      typeof declared.gatewayPingStatus === 'string' &&
+      LOCAL_CHECK_STATES.has(declared.gatewayPingStatus)
+        ? (declared.gatewayPingStatus as PingOutcome['state'])
+        : 'UNKNOWN';
+    const gatewayPing: PingOutcome = {
+      state: gatewayPingState,
+      packetsReceived: 0,
+      packetsSent: 0,
+      detail:
+        typeof declared.gatewayPingDetail === 'string' && declared.gatewayPingDetail.length > 0
+          ? declared.gatewayPingDetail
+          : 'فحص البوابة غير مبلغ عنه من التنفيذ المحلي — GATEWAY_REACHABLE غير مثبت.',
+    };
     const planCommands = plan.stages.flatMap((stage) =>
       stage.commands.map((cmd) => ({ command: cmd.executionWords.join(' ') })),
     );
     const pingRequired = plansConnectivity(extractPlanExpectations(planCommands));
-    const outcome = buildOutcome(checks, ping, pingRequired);
+    const outcome = buildOutcome(checks, ping, pingRequired, gatewayPing);
 
     const fullSuccess =
       clientRes.success === true &&
@@ -907,6 +937,7 @@ export class CommandExecutorService implements OnModuleInit {
 
     return {
       fullSuccess,
+      reportValid: true,
       reason,
       verification: {
         ...declared,
@@ -954,10 +985,29 @@ export class CommandExecutorService implements OnModuleInit {
     const verdict = this.evaluateLocalVerification(clientRes, plan);
     const verification = verdict.verification;
 
+    // --- EXECUTION state vs VERIFICATION state (kept strictly separate) ------
+    // `executionCompleted` is the client's explicit claim that the CONFIG
+    // COMMANDS ran to completion while the final readiness proof is missing
+    // (e.g. no explicit internet test destination → ping UNKNOWN →
+    // PARTIALLY_VERIFIED). A verification-only gap must never be stored as an
+    // execution failure. The claim is accepted only when ALL of these hold:
+    //   1. the client declared it (`executionCompleted: true`);
+    //   2. the attached verification report is structurally valid;
+    //   3. the client's own stage record contains NO FAILED stage — a real
+    //      command failure always keeps the operation FAILED.
+    const declaredExecutionCompleted = clientRes.executionCompleted === true;
+    const hasFailedStage = executedStages.some(
+      (s: any) => s && (s as Record<string, unknown>).status === 'FAILED',
+    );
+    const executionCompleted =
+      declaredExecutionCompleted && verdict.reportValid && !hasFailedStage;
+
     try {
-      if (isSuccess) {
-        // Record the client-reported execution only. Steps and command logs
-        // mirror the CLOUD path: they describe execution, never readiness.
+      // Record the client-reported execution only. Steps and command logs
+      // mirror the CLOUD path: they describe execution, never readiness.
+      // Both an accepted full report and an accepted execution-completed
+      // claim (verification-only gap) carry a real execution record.
+      if (isSuccess || executionCompleted) {
         for (const [stageName, stepId] of stepIdByStage.entries()) {
           const executed = executedStages.find((s: any) => s.stage === stageName);
           await this.prisma.provisioningStep
@@ -1054,6 +1104,51 @@ export class CommandExecutorService implements OnModuleInit {
         this.logger.warn(
           `LOCAL verification gate blocked success for operation ${operationId}: ${verdict.reason}`,
         );
+      } else if (executionCompleted) {
+        // EXECUTION completed, VERIFICATION incomplete — a verification-only
+        // gap (e.g. PARTIALLY_VERIFIED with ping UNKNOWN because no explicit
+        // internet test destination was supplied). Mirrors the CLOUD path,
+        // which stores COMPLETED for PARTIALLY_VERIFIED: the operation records
+        // the EXECUTION state, while verificationResult carries the honest
+        // partial verdict (clamped by the gate — never VERIFIED_READY). The
+        // device is NOT promoted and the state cache is NOT cleared: the
+        // router's readiness was not fully proven.
+        await this.prisma.provisioningOperation.update({
+          where: { id: operationId },
+          data: {
+            status: 'COMPLETED',
+            progressPercent: 100,
+            verificationResult: verification as any,
+            succeededCommands: plan.totalPlannedCommands,
+            failedCommands: 0,
+            skippedCommands: 0,
+            failureReason: null,
+            completedAt: new Date(),
+            durationMs: Math.max(Date.now() - startMs, 1),
+          },
+        });
+
+        this.logger.warn(
+          `LOCAL execution completed without full verification for operation ${operationId}: ${verdict.reason}`,
+        );
+
+        await this.auditLogsService
+          .log({
+            tenantId,
+            userId: userId ?? null,
+            action: 'AUTO_PROVISIONING_COMPLETED',
+            entity: 'provisioning_operation',
+            entityId: operationId,
+            newValues: {
+              deviceId,
+              template: plan.template || dto.template,
+              executionMode: 'LOCAL',
+              overallVerificationStatus: verification.overallStatus,
+              executionCompleted: true,
+              succeededCommands: plan.totalPlannedCommands,
+            },
+          })
+          .catch(() => {});
       } else {
         const failedStageName = clientRes.failedStage || 'EXECUTION';
         const stepId = stepIdByStage.get(failedStageName);
@@ -1070,11 +1165,22 @@ export class CommandExecutorService implements OnModuleInit {
             .catch(() => {});
         }
 
+        // When the client explicitly CLAIMED the commands completed but the
+        // claim was rejected (its own record holds a FAILED stage, or the
+        // attached report is missing/invalid), the stored reason must explain
+        // the rejection instead of presenting the claim as a plain execution
+        // failure. Real failures without a claim keep the client's reason.
+        const rejectedClaimReason =
+          declaredExecutionCompleted && !hasFailedStage && !verdict.reportValid
+            ? `${verdict.reason} — زُعم اكتمال تنفيذ الأوامر من العميل لكن تقرير التحقق الوارد غير صالح؛ الحالة FAILED.`
+            : undefined;
+
         await this.prisma.provisioningOperation.update({
           where: { id: operationId },
           data: {
             status: 'FAILED',
-            failureReason: failureReason || 'فشل تطبيق البرمجة على الراوتر محلياً.',
+            failureReason:
+              rejectedClaimReason || failureReason || 'فشل تطبيق البرمجة على الراوتر محلياً.',
             verificationResult: verification as any,
             failedCommands: 1,
             completedAt: new Date(),
@@ -1596,6 +1702,12 @@ export class CommandExecutorService implements OnModuleInit {
     let internetReachable = false;
     let hotspotOperational = false;
     let pingPacketsReceived = 0;
+    // GATEWAY_REACHABLE vs INTERNET_REACHABLE — two strictly separate verdicts.
+    let gatewayPingStatus: 'VERIFIED' | 'FAILED' | 'UNKNOWN' = 'UNKNOWN';
+    let gatewayPingDetail = 'لم يُنفَّذ فحص البوابة (لا مسار افتراضي نشط أو العميل لا يوفر Ping).';
+    let gatewayPingPacketsReceived = 0;
+    let internetPingStatus: 'VERIFIED' | 'FAILED' | 'UNKNOWN' = 'UNKNOWN';
+    let internetPingDetail = 'إثبات الإنترنت الخارجي لم يُنفَّذ (UNKNOWN).';
 
     const wanIface = (dto.wan.renameInterfaceTo || dto.wan.interface).trim();
     const origWan = dto.wan.interface.trim();
@@ -1628,10 +1740,16 @@ export class CommandExecutorService implements OnModuleInit {
     } catch {}
 
     let conflictingRouteEgress = false;
+    // Live default-route gateway (first hop of 0.0.0.0/0) read from the
+    // router itself — the ONLY ping target this verification may use.
+    let liveDefaultGateway: string | undefined;
     try {
       const routes = client.listRoutes ? await client.listRoutes() : [];
       const routeSummary = resolveActiveDefaultRoutesEgress(routes, ifaces, ips);
       defaultRouteActive = routeSummary.activeDefaultRoutes.length > 0;
+      liveDefaultGateway = routeSummary.activeDefaultRoutes
+        .map((r) => (r.gateway || '').split(',')[0].split('%')[0].trim())
+        .find((gw) => gw.length > 0);
 
       const allowedWanIfaces = new Set<string>([
         wanIface,
@@ -1752,22 +1870,67 @@ export class CommandExecutorService implements OnModuleInit {
 
     const securityPoliciesVerified = Boolean(natVerified && mangleVerified && filterVerified);
 
+    // --- GATEWAY probe (diagnostic first hop — NEVER internet proof) -------
+    // The target comes ONLY from live router state (the active default route's
+    // gateway read from `/ip/route`). A reachable gateway proves GATEWAY_
+    // REACHABLE and nothing more: it never raises `internetReachable`.
     try {
-      if (client.pingHost) {
-        const pingRes = await client.pingHost('8.8.8.8', 3);
-        pingPacketsReceived = pingRes.packetsReceived;
-        internetReachable = pingRes.isReachable;
-        if (!internetReachable) {
-          const cfRes = await client.pingHost('1.1.1.1', 2);
-          pingPacketsReceived += cfRes.packetsReceived;
-          internetReachable = cfRes.isReachable;
-        }
+      if (!client.pingHost) {
+        gatewayPingDetail = 'العميل لا يوفر فحص Ping — GATEWAY_REACHABLE غير مثبت.';
+      } else if (!liveDefaultGateway) {
+        gatewayPingDetail =
+          'لا يوجد مسار افتراضي نشط لاشتقاق بوابة القياس — GATEWAY_REACHABLE غير مثبت.';
+      } else {
+        const gwRes = await client.pingHost(liveDefaultGateway, 3);
+        gatewayPingPacketsReceived = gwRes.packetsReceived;
+        gatewayPingStatus =
+          gwRes.isReachable || gwRes.packetsReceived > 0 ? 'VERIFIED' : 'FAILED';
+        gatewayPingDetail =
+          gatewayPingStatus === 'VERIFIED'
+            ? `بوابة المسار الافتراضي ${liveDefaultGateway} تستجيب (${gwRes.packetsReceived} حزمة) — إثبات الوصول للبوابة فقط.`
+            : `بوابة المسار الافتراضي ${liveDefaultGateway} لا تستجيب للـ Ping — هذه نتيجة فحص البوابة وليست دليلاً على انقطاع الإنترنت.`;
       }
-    } catch {}
+    } catch (e) {
+      gatewayPingStatus = 'UNKNOWN';
+      gatewayPingDetail = `تعذر تنفيذ فحص البوابة: ${e instanceof Error ? e.message : String(e)}`;
+    }
+
+    // --- INTERNET probe (the ONLY internet evidence) ------------------------
+    // Target: the EXPLICIT operator-supplied public IPv4 "internet test
+    // destination". A default such as 8.8.8.8 is never substituted, and a
+    // private/LAN address is rejected as proof. Without a valid external
+    // target the internet verdict stays UNKNOWN — never a success, never a
+    // proven network failure.
+    const probe = resolveInternetProbeTarget(dto.internetProbeTarget);
+    if (!probe.target) {
+      internetPingStatus = 'UNKNOWN';
+      internetPingDetail = probe.reason as string;
+    } else if (!client.pingHost) {
+      internetPingStatus = 'UNKNOWN';
+      internetPingDetail = 'العميل لا يوفر فحص Ping — إثبات الإنترنت الخارجي متعذّر (UNKNOWN).';
+    } else {
+      try {
+        const extRes = await client.pingHost(probe.target, 3);
+        pingPacketsReceived = extRes.packetsReceived;
+        internetPingStatus =
+          extRes.isReachable || extRes.packetsReceived > 0 ? 'VERIFIED' : 'FAILED';
+        internetPingDetail =
+          internetPingStatus === 'VERIFIED'
+            ? `استجاب الفحص الخارجي إلى ${probe.target} (${extRes.packetsReceived} حزمة) — إثبات الوصول للإنترنت.`
+            : `لم يستجب الفحص الخارجي إلى ${probe.target} — إما انقطاع الوصول أو حظر ICMP من الوجهة/الشبكة؛ الوصول للإنترنت غير مثبت (وليس انقطاعاً مؤكداً).`;
+      } catch (e) {
+        internetPingStatus = 'UNKNOWN';
+        internetPingDetail = `تعذر تنفيذ الفحص الخارجي إلى ${probe.target}: ${
+          e instanceof Error ? e.message : String(e)
+        }`;
+      }
+    }
+    // `internetReachable` is raised ONLY by the external probe above.
+    internetReachable = internetPingStatus === 'VERIFIED';
 
     try {
       const servers = client.listHotspotServers ? await client.listHotspotServers() : [];
-      const targetName = dto.hotspot?.serverName?.trim() || 'hs-sudafi';
+      const targetName = dto.hotspot?.serverName?.trim() || SMART_RESOURCE_DEFAULTS.HOTSPOT_SERVER_NAME;
       const bridgeName = dto.lan.bridgeName?.trim() || 'bridge-hotspot';
       const match = servers.find((s) => s.name === targetName || s.interface === bridgeName);
       if (match && !match.disabled && !match.invalid) {
@@ -1779,27 +1942,47 @@ export class CommandExecutorService implements OnModuleInit {
       'VERIFICATION_FAILED';
     if (!hotspotOperational || !wanConfigured || conflictingRouteEgress || (dto.wan.enableNat !== false && !masqueradeVerified)) {
       overallStatus = 'VERIFICATION_FAILED';
-    } else if (internetReachable && defaultRouteEgressValid && securityPoliciesVerified) {
+    } else if (
+      internetPingStatus === 'VERIFIED' &&
+      defaultRouteEgressValid &&
+      securityPoliciesVerified
+    ) {
+      // Full readiness requires the EXPLICIT external probe to prove internet
+      // access — a reachable gateway alone is never enough.
       overallStatus = 'VERIFIED_READY';
-    } else if (!internetReachable || !defaultRouteEgressValid) {
+    } else if (internetPingStatus === 'FAILED' || !defaultRouteEgressValid) {
+      // FAILED = the external probe actually ran and got no reply (the
+      // destination or the network may be filtering ICMP, so this is reported
+      // as "not proven", never as a conclusive outage). An invalid route egress
+      // is a proven problem of its own.
       overallStatus = 'DEGRADED';
     } else {
+      // Internet UNKNOWN (no explicit external target / probe not runnable)
+      // or security policies unproven: neither a success nor a proven failure.
       overallStatus = 'PARTIALLY_VERIFIED';
     }
 
     const diagnosticsMessage =
       overallStatus === 'VERIFIED_READY'
-        ? 'تم التحقق الفعلي من جاهزية الراوتر وعمل خادم الهوتسبوت واتصال WAN وسياسات الجدار الناري.'
+        ? `تم التحقق الفعلي من جاهزية الراوتر وعمل خادم الهوتسبوت واتصال WAN وسياسات الجدار الناري${internetPingDetail}`
         : overallStatus === 'DEGRADED'
-          ? 'خادم الهوتسبوت وواجهة WAN مفعّلان لكن الوصول الخارجي للإنترنت أو المسار الافتراضي متدهور أو غير مكتمل.'
+          ? internetPingStatus === 'FAILED'
+            ? `خادم الهوتسبوت وواجهة WAN مفعّلان لكن الفحص الخارجي للإنترنت لم يستجب — إما انقطاع الوصول أو حظر ICMP من الوجهة/الشبكة (وليس انقطاعاً مؤكداً)${gatewayPingStatus === 'FAILED' ? '، كما أن البوابة لا تستجيب' : ''}.`
+            : 'خادم الهوتسبوت وواجهة WAN مفعّلان لكن الوصول الخارجي للإنترنت أو المسار الافتراضي متدهور أو غير مكتمل.'
           : overallStatus === 'PARTIALLY_VERIFIED'
-            ? 'الخدمات الأساسية تعمل لكن بعض قواعد الحماية أو الجدار الناري لم يتم إثباتها بالكامل.'
+            ? internetPingStatus === 'UNKNOWN'
+              ? `الخدمات الأساسية تعمل لكن إثبات الإنترنت الخارجي غير مثبت (UNKNOWN): ${internetPingDetail}`
+              : 'الخدمات الأساسية تعمل لكن بعض قواعد الحماية أو الجدار الناري لم يتم إثباتها بالكامل.'
             : conflictingRouteEgress
               ? 'فشل التحقق: المسار الافتراضي النشط يخرج عبر واجهة مختلفة عن منفذ WAN المحدد.'
               : 'فشل التحقق المستقل بعد التنفيذ: خادم الهوتسبوت أو إعداد WAN أو NAT غير عامل.';
 
     return {
+      // INTERNET evidence only — raised exclusively by the external probe.
       internetReachable,
+      // GATEWAY evidence (first hop) — reported separately, never merged
+      // into `internetReachable`.
+      gatewayReachable: gatewayPingStatus === 'VERIFIED',
       wanConfigured,
       defaultRouteActive,
       defaultRouteEgressValid,
@@ -1811,6 +1994,16 @@ export class CommandExecutorService implements OnModuleInit {
         filterVerified,
       },
       pingPacketsReceived,
+      // INTERNET probe outcome (explicit external target only).
+      internetPingStatus,
+      internetPingDetail,
+      // GATEWAY probe outcome (diagnostic first hop).
+      gatewayPingStatus,
+      gatewayPingDetail,
+      gatewayPingPacketsReceived,
+      // Parity keys with ProvisioningVerificationResult (internet probe).
+      pingStatus: internetPingStatus,
+      pingDetail: internetPingDetail,
       overallStatus,
       diagnosticsMessage,
     };
@@ -1824,7 +2017,7 @@ export class CommandExecutorService implements OnModuleInit {
     dto: StartAutoProvisioningDto,
     isVerifiedOnline = false,
   ): Promise<void> {
-    const profileName = dto.hotspot?.userProfileName?.trim() || 'hsp-sudafi';
+    const profileName = dto.hotspot?.userProfileName?.trim() || SMART_RESOURCE_DEFAULTS.USER_PROFILE_NAME;
     await this.prisma.hotspotProfile.upsert({
       where: {
         tenantId_deviceId_name: { tenantId, deviceId, name: profileName },

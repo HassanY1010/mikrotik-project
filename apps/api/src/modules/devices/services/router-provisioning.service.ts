@@ -67,6 +67,8 @@ import {
   extractPlanExpectations,
   expectationForCommand,
   isReconcileVerified,
+  liveDefaultRouteGateway,
+  resolveInternetProbeTarget,
   restRowToStrings,
   reconcileExistingObject,
   type PingOutcome,
@@ -74,6 +76,7 @@ import {
   type PlanExpectation,
   type ReconcileOutcome,
 } from './provisioning-verification';
+import { ADVANCED_RESOURCE_DEFAULTS } from '../../mikrotik-provisioning/constants/resource-identity';
 
 @Injectable()
 export class RouterProvisioningService {
@@ -791,7 +794,7 @@ export class RouterProvisioningService {
 
       // 4. Hotspot Server Duplicate Check
       try {
-        const proposedHsName = dto.hotspot?.serverName || 'hs-sudafi';
+        const proposedHsName = dto.hotspot?.serverName || ADVANCED_RESOURCE_DEFAULTS.HOTSPOT_SERVER_NAME;
         const existingHs = discovery.hotspotServers.find(
           (h) => h?.name === proposedHsName || h?.interface === (dto.lan?.bridgeName || 'bridge-hotspot'),
         );
@@ -1372,17 +1375,56 @@ export class RouterProvisioningService {
         diagnosticsMessage: clientRes.failureReason || 'لم يتم استلام تقرير تحقق صالح من الراوتر.',
       };
 
+      // =========================================================================
+      // Unified LOCAL success gate — the relationship between `success` and
+      // `overallStatus` is now fixed and consistent with the shared engine:
+      //   * VERIFIED_READY + success:true  → full success (all evidence proven)
+      //   * anything else                  → not a full success
+      //   * the API may NEVER return success:false while still declaring
+      //     VERIFIED_READY: when the extra evidence gates (Ping / WAN) are not
+      //     proven, the status is downgraded to PARTIALLY_VERIFIED AND a
+      //     specific failure reason names the missing evidence.
+      // UNKNOWN (not proven) is never a success and never a proven failure.
+      // =========================================================================
+      const declaredStatus = verification.overallStatus;
+      const gateGaps: string[] = [];
+      if (clientRes.success === true && declaredStatus === 'VERIFIED_READY') {
+        if (verification.internetReachable !== true) {
+          gateGaps.push('فحص الاتصال الخارجي (Ping) غير مؤكد (UNKNOWN)');
+        }
+        if (verification.wanConfigured !== true) {
+          gateGaps.push('إعداد WAN غير مؤكد (غير مثبت بقراءة فعلية)');
+        }
+      }
       const isFullyVerified =
-        clientRes.success === true &&
-        verification.overallStatus === 'VERIFIED_READY' &&
-        verification.internetReachable === true &&
-        verification.wanConfigured === true;
+        clientRes.success === true && declaredStatus === 'VERIFIED_READY' && gateGaps.length === 0;
+
+      // Never ship success:false with a VERIFIED_READY declaration: either the
+      // gates hold (success) or the declared status is corrected downward with
+      // a traceable reason.
+      let effectiveStatus = declaredStatus;
+      if (!isFullyVerified && effectiveStatus === 'VERIFIED_READY') {
+        effectiveStatus = 'PARTIALLY_VERIFIED';
+      }
+      const responseVerification: ProvisioningVerificationResult = isFullyVerified
+        ? verification
+        : { ...verification, overallStatus: effectiveStatus };
+
+      // A specific reason always wins over any generic fallback; the generic
+      // sentence can only appear when the client sent no reason at all AND no
+      // gate gap / diagnostics message exists.
+      const specificFailureReason =
+        clientRes.failureReason ||
+        (gateGaps.length > 0
+          ? `اكتمل تنفيذ الأوامر لكن التحقق النهائي لم يثبت: ${gateGaps.join('؛ ')} — ${verification.diagnosticsMessage || 'راجع شارات التحقق أدناه.'}`
+          : verification.diagnosticsMessage) ||
+        undefined;
 
       if (clientRes.success === true) {
         this.appliedLocalSessions.add(sessionKey);
 
         try {
-          const profileName = dto.hotspot?.profileName || 'hsp-sudafi';
+          const profileName = dto.hotspot?.profileName || ADVANCED_RESOURCE_DEFAULTS.HOTSPOT_PROFILE_NAME;
           const validityStr = dto.hotspot?.defaultSessionTimeout || '1d';
 
           await this.prisma.hotspotProfile.upsert({
@@ -1418,7 +1460,8 @@ export class RouterProvisioningService {
               lastSyncAt: now,
               lastError: isFullyVerified
                 ? null
-                : (clientRes.failureReason || 'فشل التحقق الفعلي من جاهزية الراوتر بعد البرمجة.'),
+                : (specificFailureReason ||
+                  'اكتمل تنفيذ الأوامر دون إثبات التحقق النهائي من جاهزية الراوتر.'),
               ...(isFullyVerified && clientResource
                 ? {
                     ...(typeof clientResource.cpuLoad === 'number'
@@ -1472,9 +1515,9 @@ export class RouterProvisioningService {
         backupFilename,
         executedStages,
         failedStage: isFullyVerified ? undefined : (clientRes.failedStage || 'ROUTER_VERIFICATION'),
-        failureReason: isFullyVerified ? undefined : (clientRes.failureReason || 'فشل التحقق الفعلي من إمكانية الوصول إلى الإنترنت أو الهوتسبوت بعد البرمجة.'),
+        failureReason: isFullyVerified ? undefined : specificFailureReason,
         recoveryInstructions: clientRes.recoveryInstructions,
-        verification,
+        verification: responseVerification,
       };
     }
 
@@ -2059,7 +2102,7 @@ export class RouterProvisioningService {
         if (duplicateClassification.isDuplicate) {
           // Special verification for DHCP_POOL (e.g. pool with such name exists)
           if (item.stage === 'DHCP_POOL' && item.command.includes('/ip/pool/add')) {
-            const poolName = 'hs-pool-sudafi';
+            const poolName = ADVANCED_RESOURCE_DEFAULTS.POOL_NAME;
             const desiredRange = dto.lan?.poolRange || this.generateDefaultPoolRange((dto.lan?.gatewayIp || '10.5.50.1/24').trim());
             let matchedPool: any;
             if (typeof client.runRawCommand === 'function') {
@@ -2243,7 +2286,7 @@ export class RouterProvisioningService {
               });
             }
           } else if (item.stage === 'HOTSPOT_PROFILE' && item.command.includes('/ip/hotspot/user/profile/add')) {
-            const hsProfileName = dto.hotspot?.profileName || 'hsp-sudafi';
+            const hsProfileName = dto.hotspot?.profileName || ADVANCED_RESOURCE_DEFAULTS.HOTSPOT_PROFILE_NAME;
             const desiredRateLimit = dto.hotspot?.defaultRateLimit || '2M/5M';
             let matchedProfile: HotspotProfileItem | undefined;
             if (client.listHotspotProfiles) {
@@ -2516,7 +2559,7 @@ export class RouterProvisioningService {
     // STAGE 4: Platform & DB Synchronization
     // =========================================================================
     try {
-      const profileName = dto.hotspot?.profileName || 'hsp-sudafi';
+      const profileName = dto.hotspot?.profileName || ADVANCED_RESOURCE_DEFAULTS.HOTSPOT_PROFILE_NAME;
       const validityStr = dto.hotspot?.defaultSessionTimeout || '1d';
 
       // Upsert default profile in SudaFi so cards can be generated immediately
@@ -2699,7 +2742,7 @@ export class RouterProvisioningService {
    */
   private async verifyProvisioning(
     client: IMikrotikClient,
-    dto: ProvisionPreviewDto,
+    dto: ProvisionPreviewDto & { internetProbeTarget?: string },
     commands: GeneratedCommandItem[] = [],
   ): Promise<ProvisioningVerificationResult> {
     let profileSpeedVerified = true;
@@ -2716,7 +2759,7 @@ export class RouterProvisioningService {
       } else {
         try {
           const profiles = await client.listHotspotProfiles();
-          const hsProfileName = dto.hotspot?.profileName || 'hsp-sudafi';
+          const hsProfileName = dto.hotspot?.profileName || ADVANCED_RESOURCE_DEFAULTS.HOTSPOT_PROFILE_NAME;
           const targetProf = profiles.find((p) => p.name === hsProfileName);
           profileSpeedVerified =
             !!targetProf &&
@@ -2817,43 +2860,87 @@ export class RouterProvisioningService {
       }
     }
 
-    // Real ping: never assumed, never faked.
-    let ping: PingOutcome;
-    if (typeof client.pingHost !== 'function') {
-      ping = {
-        state: 'UNKNOWN',
-        packetsReceived: 0,
-        packetsSent: 0,
-        detail: 'العميل لا يوفر فحص Ping — لم يتم التحقق من الاتصال الخارجي.',
-      };
-    } else {
-      const pingTarget = derivePingTarget(expectations) ?? '8.8.8.8';
+    // =========================================================================
+    // TWO DISTINCT PROBES — never conflated:
+    //   * GATEWAY_REACHABLE: ping to the plan / LIVE default-route gateway.
+    //     Diagnostic only: a reachable gateway proves the FIRST HOP and NEVER
+    //     raises `internetReachable`.
+    //   * INTERNET_REACHABLE: ping to the EXPLICIT operator-supplied public
+    //     IPv4 "internet test destination". A default (8.8.8.8 …) is never
+    //     substituted, and a private/LAN address is rejected as proof. Without
+    //     a valid external target the internet verdict stays UNKNOWN — neither
+    //     a success nor a proven network failure.
+    // =========================================================================
+    const gatewayTarget =
+      derivePingTarget(expectations) ?? liveDefaultRouteGateway(liveRows['/ip/route']);
+    const pingHost = client.pingHost?.bind(client);
+
+    const runPing = async (target: string): Promise<PingOutcome> => {
       try {
-        const res = await client.pingHost(pingTarget, 3);
-        ping =
-          res.packetsReceived > 0
-            ? {
-                state: 'VERIFIED',
-                packetsReceived: res.packetsReceived,
-                packetsSent: Math.max(res.packetsReceived, 3),
-                detail: `استجاب ${res.packetsReceived} حزمة من الهدف ${pingTarget}`,
-              }
-            : {
-                state: 'FAILED',
-                packetsReceived: 0,
-                packetsSent: 3,
-                detail: `لم تصل أي استجابة من الهدف ${pingTarget}`,
-              };
+        const res = await pingHost!(target, 3);
+        return res.packetsReceived > 0
+          ? {
+              state: 'VERIFIED',
+              packetsReceived: res.packetsReceived,
+              packetsSent: Math.max(res.packetsReceived, 3),
+              target,
+              detail: `استجاب ${res.packetsReceived} حزمة من الهدف ${target}`,
+            }
+          : {
+              state: 'FAILED',
+              packetsReceived: 0,
+              packetsSent: 3,
+              target,
+              detail: `لم تصل أي استجابة من الهدف ${target}`,
+            };
       } catch (e) {
-        ping = {
+        return {
           state: 'UNKNOWN',
           packetsReceived: 0,
           packetsSent: 0,
-          detail: `تعذر تنفيذ فحص Ping إلى ${pingTarget}: ${
+          target,
+          detail: `تعذر تنفيذ فحص Ping إلى ${target}: ${
             e instanceof Error ? e.message : String(e)
           }`,
         };
       }
+    };
+
+    let gatewayPing: PingOutcome;
+    let ping: PingOutcome;
+    if (typeof pingHost !== 'function') {
+      gatewayPing = {
+        state: 'UNKNOWN',
+        packetsReceived: 0,
+        packetsSent: 0,
+        detail: 'العميل لا يوفر فحص Ping — GATEWAY_REACHABLE غير مثبت.',
+      };
+      ping = {
+        state: 'UNKNOWN',
+        packetsReceived: 0,
+        packetsSent: 0,
+        detail: 'العميل لا يوفر فحص Ping — إثبات الإنترنت الخارجي متعذّر (UNKNOWN).',
+      };
+    } else {
+      gatewayPing = gatewayTarget
+        ? await runPing(gatewayTarget)
+        : {
+            state: 'UNKNOWN',
+            packetsReceived: 0,
+            packetsSent: 0,
+            detail:
+              'لا يحتوي الخطة على هدف IPv4 للبوابة ولا يوجد مسار افتراضي نشط في القراءة الفعلية لجدول المسارات — GATEWAY_REACHABLE غير مثبت.',
+          };
+
+      const probe = resolveInternetProbeTarget(dto.internetProbeTarget);
+      ping = probe.target
+        ? await runPing(probe.target)
+        : {
+            state: 'UNKNOWN',
+            packetsReceived: 0,
+            packetsSent: 0,
+            detail: probe.reason as string,
+          };
     }
 
     const extraChecks: PlanCheck[] = [];
@@ -2899,6 +2986,7 @@ export class RouterProvisioningService {
       liveRows,
       readErrors,
       ping,
+      gatewayPing,
     });
 
     const allChecks: PlanCheck[] =
@@ -2915,7 +3003,10 @@ export class RouterProvisioningService {
           ]
         : [...planOutcome.checks, ...extraChecks];
 
-    const outcome = buildOutcome(allChecks, ping, planOutcome.pingRequired);
+    // `gatewayPing` MUST reach the final aggregation too: rebuilding the
+    // outcome from `allChecks` without it would silently discard the executed
+    // gateway probe and report GATEWAY_REACHABLE as "never executed".
+    const outcome = buildOutcome(allChecks, ping, planOutcome.pingRequired, gatewayPing);
 
     const groupState = (arr: PlanCheck[]): 'VERIFIED' | 'FAILED' | 'UNKNOWN' =>
       arr.length === 0
@@ -2944,7 +3035,12 @@ export class RouterProvisioningService {
     );
 
     return {
+      // INTERNET evidence only: true exclusively when the EXPLICIT external
+      // probe succeeded. A reachable gateway never sets this flag.
       internetReachable: outcome.ping.state === 'VERIFIED',
+      // GATEWAY evidence (first hop) — reported separately, never merged
+      // into `internetReachable`.
+      gatewayReachable: outcome.gatewayPing.state === 'VERIFIED',
       wanConfigured: wanState === 'VERIFIED',
       defaultRouteActive: routeState === 'VERIFIED',
       hotspotOperational: hsState === 'VERIFIED',
@@ -2957,6 +3053,8 @@ export class RouterProvisioningService {
       checks: outcome.checks,
       pingStatus: outcome.ping.state,
       pingDetail: outcome.ping.detail,
+      gatewayPingStatus: outcome.gatewayPing.state,
+      gatewayPingDetail: outcome.gatewayPing.detail,
       allRequiredVerified: outcome.canDeclareFullSuccess,
     };
   }
@@ -4068,10 +4166,10 @@ export class RouterProvisioningService {
   ): GeneratedCommandItem[] {
     const commands: GeneratedCommandItem[] = [];
     const bridgeName = dto.lan?.bridgeName || 'bridge-hotspot';
-    const poolName = 'hs-pool-sudafi';
-    const dhcpServerName = 'dhcp-sudafi';
-    const hsProfileName = dto.hotspot?.profileName || 'hsp-sudafi';
-    const hsServerName = dto.hotspot?.serverName || 'hs-sudafi';
+    const poolName = ADVANCED_RESOURCE_DEFAULTS.POOL_NAME;
+    const dhcpServerName = ADVANCED_RESOURCE_DEFAULTS.DHCP_SERVER_NAME;
+    const hsProfileName = dto.hotspot?.profileName || ADVANCED_RESOURCE_DEFAULTS.HOTSPOT_PROFILE_NAME;
+    const hsServerName = dto.hotspot?.serverName || ADVANCED_RESOURCE_DEFAULTS.HOTSPOT_SERVER_NAME;
     const dnsName = dto.hotspot?.dnsName || 'login.sudafi.net';
     const gatewayIp = (dto.lan?.gatewayIp || '10.5.50.1/24').trim();
     const cleanIp = gatewayIp.includes('/') ? gatewayIp.split('/')[0] : gatewayIp;
@@ -5252,7 +5350,7 @@ export class RouterProvisioningService {
       id: 'step-4',
       stage: 'HOTSPOT',
       title: 'برمجة وتشغيل خادم الهوتسبوت',
-      description: `إنشاء خادم الهوتسبوت (${dto.hotspot?.serverName || 'hs-sudafi'}) مع دومين الدخول (${dto.hotspot?.dnsName || 'login.sudafi.net'}).`,
+      description: `إنشاء خادم الهوتسبوت (${dto.hotspot?.serverName || ADVANCED_RESOURCE_DEFAULTS.HOTSPOT_SERVER_NAME}) مع دومين الدخول (${dto.hotspot?.dnsName || 'login.sudafi.net'}).`,
     });
 
     steps.push({

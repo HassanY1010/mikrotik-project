@@ -138,6 +138,19 @@ export class FakeRouterOs {
     // Every RouterOS install ships the built-in `default` hotspot user profile
     // at the well-known id `*0` (plans address it as `=.id=*0`).
     this.appendRow('/ip/hotspot/user/profile', { name: 'default', 'shared-users': '1' }, '*0');
+    // A provisioned router carries an ACTIVE default route. The verification
+    // gate proves WAN reachability from the LIVE `/ip/route` table (and derives
+    // the ping target from it), so the fake must behave like a healthy router —
+    // unless the test seeds its own route rows (e.g. a disabled default route).
+    if (!options.seed?.['/ip/route']) {
+      this.appendRow('/ip/route', {
+        'dst-address': '0.0.0.0/0',
+        gateway: '192.168.1.1',
+        'gateway-status': '192.168.1.1 reachable',
+        active: 'yes',
+        disabled: 'no',
+      });
+    }
     for (const [collection, rows] of Object.entries(options.seed ?? {})) {
       for (const row of rows) this.appendRow(collection, { ...row });
     }

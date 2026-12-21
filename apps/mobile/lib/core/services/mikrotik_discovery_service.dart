@@ -2034,6 +2034,11 @@ class MikrotikDiscoveryService {
     bool useSsl = false,
     String? customBackupName,
     String? customBackupPassword,
+    /// EXPLICIT external IPv4 "internet test destination" — the ONLY evidence
+    /// of internet availability. Never defaulted: when null/empty/invalid the
+    /// internet verdict stays UNKNOWN and no VERIFIED_READY can be declared
+    /// for a plan that requires internet proof.
+    String? internetProbeTarget,
     void Function(String stage, int current, int total)? onProgress,
   }) async {
     final executedStages = <ExecutedStageLogModel>[];
@@ -2430,19 +2435,26 @@ class MikrotikDiscoveryService {
           }
         }
 
-        final ping = await _performLocalPing(activeClient, expectations);
+        // Two distinct probes: GATEWAY (first hop, diagnostic) and INTERNET
+        // (explicit external target only). They are never conflated.
+        final gatewayPing =
+            await _performGatewayPing(activeClient, expectations, liveRows);
+        final internetPing = await _performInternetPing(activeClient, internetProbeTarget);
 
         final outcome = evaluatePlanVerification(
           commands: commands,
           liveRows: liveRows,
           readErrors: readErrors,
-          ping: ping,
+          ping: internetPing,
+          gatewayPing: gatewayPing,
         );
         final verification = outcome.toVerificationModel();
 
         if (outcome.canDeclareFullSuccess) {
           return ProvisionApplyResult(
             success: true,
+            // Execution and verification both proven — recorded independently.
+            executionCompleted: true,
             deviceId: host,
             deviceName: host,
             backupFilename: backupFilename,
@@ -2453,6 +2465,11 @@ class MikrotikDiscoveryService {
 
         return ProvisionApplyResult(
           success: false,
+          // Commands proven on a live read, only the internet proof is
+          // missing → NOT an execution failure (the sync keeps the tri-state
+          // result and the backend stores COMPLETED + PARTIALLY_VERIFIED).
+          // A FAILED/UNKNOWN required check leaves this false → stays FAILED.
+          executionCompleted: outcome.isVerificationOnlyGap,
           deviceId: host,
           deviceName: host,
           backupFilename: backupFilename,
@@ -2894,44 +2911,58 @@ class MikrotikDiscoveryService {
       }
     }
 
-    // The REST API exposes no /ping endpoint, so reachability is UNKNOWN
-    // unless a real ping can actually be executed.
-    late final ProvisionPingOutcome ping;
-    final pingTarget = derivePingTarget(expectations);
-    if (pingTarget == null) {
-      ping = ProvisionPingOutcome.unknown(
-        'لا يحتوي الخطة على هدف IPv4 صالح (بوابة مسار افتراضي أو عنوان WAN) لفحص الاتصال.',
+    // GATEWAY probe over REST (diagnostic first hop only): the REST transport
+    // exposes no targeted /ping, so this attempt can at most prove the first
+    // hop and NEVER the internet.
+    late final ProvisionPingOutcome gatewayPing;
+    final gatewayTarget =
+        derivePingTarget(expectations) ?? liveDefaultRouteGateway(liveRows['/ip/route']);
+    if (gatewayTarget == null) {
+      gatewayPing = ProvisionPingOutcome.unknown(
+        'لا يحتوي الخطة على هدف IPv4 للبوابة ولا يوجد مسار افتراضي نشط في القراءة الفعلية '
+        'لجدول المسارات — GATEWAY_REACHABLE غير مثبت.',
       );
     } else {
       try {
         final res = await sendRest('GET', '/ping');
         final code = res['statusCode'];
         if (code is! int || code < 200 || code >= 300) {
-          ping = ProvisionPingOutcome.unknown(
-            'الراوتر لا يتيح فحص Ping عبر REST (HTTP $code) — لم يتم التحقق من الاتصال الخارجي.',
+          gatewayPing = ProvisionPingOutcome.unknown(
+            'الراوتر لا يتيح فحص Ping عبر REST (HTTP $code) — GATEWAY_REACHABLE غير مثبت.',
           );
         } else {
-          ping = interpretPingRows(
+          gatewayPing = interpretPingRows(
               normalizeList(res['body']).map(restRowToStrings).toList());
         }
       } catch (e) {
-        ping = ProvisionPingOutcome.unknown(
-          'تعذر تنفيذ فحص Ping إلى $pingTarget عبر REST: ${e.toString().replaceFirst('Exception: ', '')}',
+        gatewayPing = ProvisionPingOutcome.unknown(
+          'تعذر تنفيذ فحص البوابة عبر REST: ${e.toString().replaceFirst('Exception: ', '')}',
         );
       }
     }
+
+    // INTERNET probe: the REST transport cannot execute a targeted external
+    // /ping, so without a reliable external test the internet verdict stays
+    // UNKNOWN — never a success, never a proven network failure.
+    final internetPing = ProvisionPingOutcome.unknown(
+      InternetProbeTarget.resolve(internetProbeTarget).error ??
+          'المسار عبر REST لا يتيح تنفيذ فحص خارجي موثوق إلى وجهة اختبار الإنترنت — إثبات الإنترنت يبقى UNKNOWN.',
+    );
 
     final outcome = evaluatePlanVerification(
       commands: commands,
       liveRows: liveRows,
       readErrors: readErrors,
-      ping: ping,
+      ping: internetPing,
+      gatewayPing: gatewayPing,
     );
     final verification = outcome.toVerificationModel();
 
     if (outcome.canDeclareFullSuccess) {
       return ProvisionApplyResult(
         success: true,
+        // Execution and verification both proven — recorded independently.
+        executionCompleted: true,
         deviceId: host,
         deviceName: host,
         backupFilename: backupFilename,
@@ -2942,6 +2973,9 @@ class MikrotikDiscoveryService {
 
     return ProvisionApplyResult(
       success: false,
+      // Commands proven on a live read, only the internet proof is missing →
+      // NOT an execution failure (never aborts the sync as a command failure).
+      executionCompleted: outcome.isVerificationOnlyGap,
       deviceId: host,
       deviceName: host,
       backupFilename: backupFilename,
@@ -2954,18 +2988,28 @@ class MikrotikDiscoveryService {
     );
   }
 
-  /// Real `/ping` executed on the router itself. Returns UNKNOWN (never a
-  /// success) when no IPv4 target can be derived from the plan or when the
-  /// ping command could not be executed.
-  Future<ProvisionPingOutcome> _performLocalPing(
+  /// GATEWAY_REACHABLE probe: real `/ping` to the first hop, executed on the
+  /// router itself. Diagnostic only — a reachable gateway proves the first hop
+  /// and NEVER raises `internetReachable`.
+  ///
+  /// Target resolution order:
+  ///   1. the plan's own default-route gateway / WAN address;
+  ///   2. the LIVE default-route gateway read from `/ip/route` (DHCP / PPPoE
+  ///      plans never plan an explicit `/ip/route/add`);
+  ///   3. otherwise UNKNOWN with an explicit reason — a public IP such as
+  ///      8.8.8.8 is never substituted to mask a missing WAN / route.
+  Future<ProvisionPingOutcome> _performGatewayPing(
     _LocalMikrotikBinaryApiClient client,
     List<PlanExpectation> expectations,
+    Map<String, List<Map<String, String>>> liveRows,
   ) async {
-    final target = derivePingTarget(expectations);
+    final target = derivePingTarget(expectations) ??
+        liveDefaultRouteGateway(liveRows['/ip/route']);
 
     if (target == null) {
       return ProvisionPingOutcome.unknown(
-        'لا يحتوي الخطة على هدف IPv4 صالح (بوابة مسار افتراضي أو عنوان WAN) لفحص الاتصال.',
+        'لا يحتوي الخطة على هدف IPv4 للبوابة (gateway) '
+        'ولا يوجد مسار افتراضي نشط في القراءة الفعلية لجدول المسارات — GATEWAY_REACHABLE غير مثبت.',
       );
     }
 
@@ -2977,7 +3021,34 @@ class MikrotikDiscoveryService {
       return interpretPingRows(rows);
     } catch (e) {
       return ProvisionPingOutcome.unknown(
-        'تعذر تنفيذ فحص Ping إلى $target: ${e.toString().replaceFirst('Exception: ', '')}',
+        'تعذر تنفيذ فحص البوابة إلى $target: ${e.toString().replaceFirst('Exception: ', '')}',
+      );
+    }
+  }
+
+  /// INTERNET_REACHABLE probe: real `/ping` to the EXPLICIT public-IPv4
+  /// "internet test destination" supplied by the operator. Never defaulted:
+  /// without a valid external target this returns UNKNOWN (never a success,
+  /// never a proven network failure), and a private/LAN address is rejected
+  /// as proof so it can never masquerade as internet evidence.
+  Future<ProvisionPingOutcome> _performInternetPing(
+    _LocalMikrotikBinaryApiClient client,
+    String? internetProbeTarget,
+  ) async {
+    final probe = InternetProbeTarget.resolve(internetProbeTarget);
+    if (probe.target == null) {
+      return ProvisionPingOutcome.unknown(probe.error!);
+    }
+
+    try {
+      final rows = await client.sendCommand(
+        ['/ping', '=address=${probe.target}', '=count=3', '=timeout=2s'],
+        timeout: const Duration(seconds: 25),
+      );
+      return interpretPingRows(rows);
+    } catch (e) {
+      return ProvisionPingOutcome.unknown(
+        'تعذر تنفيذ الفحص الخارجي إلى ${probe.target}: ${e.toString().replaceFirst('Exception: ', '')}',
       );
     }
   }

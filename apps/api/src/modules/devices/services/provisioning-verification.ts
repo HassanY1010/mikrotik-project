@@ -419,7 +419,82 @@ export function extractPlanExpectations(
 }
 
 export function collectionsForExpectations(expectations: PlanExpectation[]): string[] {
-  return [...new Set(expectations.map((e) => e.collection))];
+  const out = new Set(expectations.map((e) => e.collection));
+  // A connectivity plan must be able to PROVE its default route from the LIVE
+  // route table even when it never planned an explicit `/ip/route/add`
+  // (DHCP/PPPoE plans receive the default route from the peer), so the route
+  // table is always read for such plans.
+  if (plansConnectivity(expectations)) out.add('/ip/route');
+  return [...out];
+}
+
+/** First usable default-route gateway found in a live `/ip/route` read. */
+export function liveDefaultRouteGateway(
+  rows?: Array<Record<string, string>>,
+): string | null {
+  if (!rows) return null;
+  for (const row of rows) {
+    const dst = (row['dst-address'] ?? '').trim();
+    if (dst !== '0.0.0.0/0' && dst !== '0.0.0.0') continue;
+    const disabled = (row['disabled'] ?? '').trim().toLowerCase();
+    if (disabled === 'yes' || disabled === 'true') continue;
+    const activeFlag = (row['active'] ?? '').trim().toLowerCase();
+    if (activeFlag === 'no' || activeFlag === 'false') continue;
+    const status = (row['status'] ?? '').trim().toLowerCase();
+    if (status && status !== 'active') continue;
+    const gw = (row['gateway'] ?? '').split(',')[0].split('%')[0].trim();
+    if (looksLikeIpv4(gw)) return gw;
+  }
+  return null;
+}
+
+/**
+ * Default-route proof for connectivity plans that never planned an explicit
+ * `/ip/route/add` (DHCP / PPPoE). The verdict comes ONLY from the live route
+ * table — `add-default-route=yes` in the plan is never treated as proof that
+ * a default route actually exists.
+ */
+export function liveDefaultRouteCheck(
+  rows?: Array<Record<string, string>>,
+  readError?: string,
+): PlanCheck {
+  const label = 'المسار الافتراضي (0.0.0.0/0)';
+  if (readError) {
+    return {
+      key: 'DEFAULT_ROUTE',
+      label,
+      state: 'UNKNOWN',
+      detail: `تعذر قراءة جدول المسارات (/ip/route) من الراوتر: ${readError}`,
+      required: true,
+    };
+  }
+  if (!rows) {
+    return {
+      key: 'DEFAULT_ROUTE',
+      label,
+      state: 'UNKNOWN',
+      detail: 'لم تُقرأ حالة جدول المسارات (/ip/route) من الراوتر — تعذر إثبات المسار الافتراضي.',
+      required: true,
+    };
+  }
+  const gw = liveDefaultRouteGateway(rows);
+  if (gw) {
+    return {
+      key: 'DEFAULT_ROUTE',
+      label,
+      state: 'VERIFIED',
+      detail: `يوجد مسار افتراضي نشط فعلياً على الراوتر (البوابة ${gw}) — أُثبت بالقراءة المباشرة لجدول المسارات.`,
+      required: true,
+    };
+  }
+  return {
+    key: 'DEFAULT_ROUTE',
+    label,
+    state: 'FAILED',
+    detail:
+      'الخطة تطلب اتصالاً (WAN) لكن لا يوجد مسار افتراضي 0.0.0.0/0 نشط في القراءة الفعلية لجدول المسارات.',
+    required: true,
+  };
 }
 
 function rowMatchesIdentity(row: Record<string, string>, identity: Record<string, string>): boolean {
@@ -468,6 +543,8 @@ export interface PingOutcome {
   packetsReceived: number;
   packetsSent: number;
   detail: string;
+  /** The address actually probed (absent when no probe could be executed). */
+  target?: string;
 }
 
 export const UNKNOWN_PING = (detail: string): PingOutcome => ({
@@ -628,11 +705,30 @@ export function plansConnectivity(expectations: PlanExpectation[]): boolean {
 
 export interface PlanVerificationOutcome {
   checks: PlanCheck[];
+  /**
+   * INTERNET evidence: ping to the EXPLICIT public-IPv4 "internet test
+   * destination" only. A gateway / LAN address is never accepted as internet
+   * proof. Without a valid external target this stays UNKNOWN.
+   */
   ping: PingOutcome;
   pingRequired: boolean;
+  /**
+   * GATEWAY_REACHABLE evidence: ping to the plan / live default-route
+   * gateway. Diagnostic only — it proves the FIRST HOP, never the internet,
+   * and never raises `internetReachable` on its own.
+   */
+  gatewayPing: PingOutcome;
   hasFailedRequired: boolean;
   hasUnknownRequired: boolean;
   pingBlockingFailure: boolean;
+  /**
+   * pingRequired && ping UNKNOWN — the internet probe could not be executed
+   * (no explicit external target, unsupported transport, command error).
+   * UNKNOWN is neither a proven success nor a proven network failure: it
+   * blocks VERIFIED_READY and downgrades the verdict to PARTIALLY_VERIFIED
+   * with an explicit reason.
+   */
+  pingBlockingUnknown: boolean;
   canDeclareFullSuccess: boolean;
   verifiedCount: number;
   overallStatus: 'VERIFIED_READY' | 'PARTIALLY_VERIFIED' | 'VERIFICATION_FAILED';
@@ -640,16 +736,34 @@ export interface PlanVerificationOutcome {
   diagnosticsMessage: string;
 }
 
-/** Aggregated, honest verdict of the post-execution verification pass. */
+/** Default when the caller did not run a gateway probe at all. */
+const UNKNOWN_GATEWAY_PING = UNKNOWN_PING(
+  'لم يُنفَّذ فحص بوابة المسار الافتراضي — GATEWAY_REACHABLE غير مثبت.',
+);
+
+/**
+ * Aggregated, honest verdict of the post-execution verification pass.
+ *
+ * `ping` is the INTERNET probe (external target only); `gatewayPing` is the
+ * GATEWAY probe (first hop). They are deliberately separate: a reachable
+ * gateway proves GATEWAY_REACHABLE and nothing more, and a failed gateway
+ * probe is never reported as an internet/connection failure.
+ */
 export function buildOutcome(
   checks: PlanCheck[],
   ping: PingOutcome,
   pingRequired: boolean,
+  gatewayPing: PingOutcome = UNKNOWN_GATEWAY_PING,
 ): PlanVerificationOutcome {
   const hasFailedRequired = checks.some((c) => c.required && c.state === 'FAILED');
   const hasUnknownRequired = checks.some((c) => c.required && c.state === 'UNKNOWN');
   const pingBlockingFailure = pingRequired && ping.state === 'FAILED';
-  const canDeclareFullSuccess = !hasFailedRequired && !hasUnknownRequired && !pingBlockingFailure;
+  const pingBlockingUnknown = pingRequired && ping.state === 'UNKNOWN';
+  // A required internet proof must be PROVEN (VERIFIED) — neither FAILED nor
+  // UNKNOWN may ever be declared as a full, proven success. The gateway probe
+  // is diagnostic and never blocks (and never promotes) full success.
+  const canDeclareFullSuccess =
+    !hasFailedRequired && !hasUnknownRequired && !pingBlockingFailure && !pingBlockingUnknown;
   const verifiedCount = checks.filter((c) => c.state === 'VERIFIED').length;
 
   const overallStatus: PlanVerificationOutcome['overallStatus'] = canDeclareFullSuccess
@@ -665,12 +779,24 @@ export function buildOutcome(
     }
   }
   if (pingBlockingFailure) blockingLabels.push('فحص الاتصال الخارجي (Ping) فشل');
+  if (pingBlockingUnknown) {
+    blockingLabels.push(`تعذر إثبات الاتصال الخارجي (Ping): ${ping.detail}`);
+  }
+
+  // Non-blocking gateway note: a failed/unknown GATEWAY probe is recorded as
+  // a gateway-only result — never as an internet or connection failure.
+  const gatewayNote =
+    gatewayPing.state === 'FAILED'
+      ? ` — ملاحظة GATEWAY_REACHABLE: بوابة المسار الافتراضي لا تستجيب للـ Ping (${gatewayPing.detail})، وهذه نتيجة فحص البوابة فقط وليست دليلاً على انقطاع الإنترنت.`
+      : gatewayPing.state === 'UNKNOWN'
+        ? ` — GATEWAY_REACHABLE غير مثبت: ${gatewayPing.detail}`
+        : '';
 
   let diagnosticsMessage: string;
   if (canDeclareFullSuccess) {
     const pingNote =
       ping.state === 'VERIFIED'
-        ? ` وفحص Ping (${ping.detail})`
+        ? ` وإثبات الإنترنت بالفحص الخارجي (${ping.detail})`
         : ping.state === 'UNKNOWN'
           ? ` — لم يتم التحقق من الاتصال الخارجي (Ping): ${ping.detail}`
           : '';
@@ -685,14 +811,16 @@ export function buildOutcome(
     checks,
     ping,
     pingRequired,
+    gatewayPing,
     hasFailedRequired,
     hasUnknownRequired,
     pingBlockingFailure,
+    pingBlockingUnknown,
     canDeclareFullSuccess,
     verifiedCount,
     overallStatus,
     blockingLabels,
-    diagnosticsMessage,
+    diagnosticsMessage: diagnosticsMessage + gatewayNote,
   };
 }
 
@@ -701,12 +829,29 @@ export function evaluatePlanVerification(input: {
   expectations: PlanExpectation[];
   liveRows: Record<string, Array<Record<string, string>>>;
   readErrors: Record<string, string>;
+  /** INTERNET evidence — explicit external target only. */
   ping: PingOutcome;
+  /** GATEWAY evidence — first-hop diagnostic, optional. */
+  gatewayPing?: PingOutcome;
 }): PlanVerificationOutcome {
   const checks = input.expectations.map((e) =>
     evaluateExpectation(e, input.liveRows, input.readErrors),
   );
-  return buildOutcome(checks, input.ping, plansConnectivity(input.expectations));
+  // Connectivity plans without an explicit `/ip/route/add` (DHCP / PPPoE)
+  // still must prove their default route from the live route table instead of
+  // reporting a permanent UNKNOWN badge.
+  const hasDefaultRouteExpectation = input.expectations.some((e) => e.key === 'DEFAULT_ROUTE');
+  if (!hasDefaultRouteExpectation && plansConnectivity(input.expectations)) {
+    checks.push(
+      liveDefaultRouteCheck(input.liveRows['/ip/route'], input.readErrors['/ip/route']),
+    );
+  }
+  return buildOutcome(
+    checks,
+    input.ping,
+    plansConnectivity(input.expectations),
+    input.gatewayPing ?? UNKNOWN_GATEWAY_PING,
+  );
 }
 
 export interface ReconcileOutcome {
@@ -919,7 +1064,80 @@ export function looksLikeIpv4(value: string): boolean {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(value.trim());
 }
 
-/** Ping target derived from the plan (default-route gateway, then WAN address). */
+/**
+ * True only for a PUBLIC IPv4 address. The external internet-evidence target
+ * must be routable on the internet — private (RFC1918), loopback, link-local,
+ * CGNAT (100.64/10), TEST-NET, benchmarking, multicast and reserved ranges
+ * are all rejected so a gateway or LAN address can never masquerade as proof
+ * of internet access.
+ */
+export function isPublicIpv4(value: string): boolean {
+  const parts = value.trim().split('.');
+  if (parts.length !== 4) return false;
+  const octets: number[] = [];
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return false;
+    const n = Number(p);
+    if (n > 255) return false;
+    octets.push(n);
+  }
+  const [a, b, c] = octets;
+  if (a === 0 || a === 10 || a === 127) return false; // 0/8, 10/8, loopback
+  if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT 100.64/10
+  if (a === 169 && b === 254) return false; // link-local
+  if (a === 172 && b >= 16 && b <= 31) return false; // RFC1918
+  if (a === 192 && b === 168) return false; // RFC1918
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return false; // IANA + TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return false; // benchmarking
+  if (a === 198 && b === 51) return false; // TEST-NET-2
+  if (a === 203 && b === 0) return false; // TEST-NET-3
+  if (a >= 224) return false; // multicast (224/4) + reserved (240/4) + broadcast
+  return true;
+}
+
+export interface InternetProbeTarget {
+  /** The validated external target, or null when no reliable test is possible. */
+  target: string | null;
+  /** Explicit reason why no external probe can run (null when target is valid). */
+  reason: string | null;
+}
+
+/**
+ * Validates the EXPLICIT "internet test destination". It is never defaulted:
+ * without a supplied public IPv4 there is no internet evidence and the verdict
+ * stays UNKNOWN (never a success, never a proven failure). Private/loopback/
+ * link-local/CGNAT addresses are rejected with an explicit reason, and domains
+ * are rejected too — resolving one would mix DNS health into the internet
+ * verdict (a DNS outage must not be reported as an internet outage).
+ */
+export function resolveInternetProbeTarget(raw?: string | null): InternetProbeTarget {
+  const value = (raw ?? '').trim();
+  if (!value) {
+    return {
+      target: null,
+      reason:
+        'لم يُحدد هدف فحص خارجي صريح (وجهة اختبار الإنترنت) — إثبات الإنترنت يبقى UNKNOWN دون فحص خارجي موثوق.',
+    };
+  }
+  if (!looksLikeIpv4(value)) {
+    return {
+      target: null,
+      reason: `وجهة اختبار الإنترنت «${value}» ليست عنوان IPv4 صالحاً — يُقبل IPv4 عام فقط (بدون DNS حتى لا يُخلط بين عطل DNS وانقطاع الإنترنت).`,
+    };
+  }
+  if (!isPublicIpv4(value)) {
+    return {
+      target: null,
+      reason: `وجهة اختبار الإنترنت «${value}» ليست عنواناً عاماً — العناوين الخاصة/الحلقة المحلية/المرحلية لا تصلح دليلاً على الوصول للإنترنت.`,
+    };
+  }
+  return { target: value, reason: null };
+}
+
+/**
+ * GATEWAY ping target derived from the plan (default-route gateway, then WAN
+ * address). Diagnostic first-hop probe only — never internet evidence.
+ */
 export function derivePingTarget(expectations: PlanExpectation[]): string | null {
   for (const e of expectations) {
     if (e.key === 'DEFAULT_ROUTE') {

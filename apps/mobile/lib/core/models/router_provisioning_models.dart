@@ -733,10 +733,18 @@ class ProvisionVerificationResultModel {
   /// Per-setting verification results (empty when the producer did not report them).
   final List<ProvisionCheckModel> checks;
 
-  /// Real ping outcome: 'VERIFIED' | 'FAILED' | 'UNKNOWN' — never assumed.
+  /// INTERNET probe outcome (explicit external target only):
+  /// 'VERIFIED' | 'FAILED' | 'UNKNOWN' — never assumed. `internetReachable`
+  /// is true only when this is VERIFIED; a gateway ping never raises it.
   final String pingStatus;
   final String pingDetail;
   final int pingPacketsSent;
+
+  /// GATEWAY probe outcome (first-hop reachability). Diagnostic only — it is
+  /// reported separately and is never merged into `internetReachable`.
+  final bool gatewayReachable;
+  final String gatewayPingStatus;
+  final String gatewayPingDetail;
 
   const ProvisionVerificationResultModel({
     required this.internetReachable,
@@ -751,6 +759,9 @@ class ProvisionVerificationResultModel {
     this.pingStatus = 'UNKNOWN',
     this.pingDetail = '',
     this.pingPacketsSent = 0,
+    this.gatewayReachable = false,
+    this.gatewayPingStatus = 'UNKNOWN',
+    this.gatewayPingDetail = '',
   });
 
   factory ProvisionVerificationResultModel.fromJson(Map<String, dynamic> json) {
@@ -771,6 +782,9 @@ class ProvisionVerificationResultModel {
       pingStatus: json['pingStatus'] as String? ?? 'UNKNOWN',
       pingDetail: json['pingDetail'] as String? ?? '',
       pingPacketsSent: json['pingPacketsSent'] as int? ?? 0,
+      gatewayReachable: json['gatewayReachable'] as bool? ?? false,
+      gatewayPingStatus: json['gatewayPingStatus'] as String? ?? 'UNKNOWN',
+      gatewayPingDetail: json['gatewayPingDetail'] as String? ?? '',
     );
   }
 
@@ -787,6 +801,9 @@ class ProvisionVerificationResultModel {
     'pingStatus': pingStatus,
     'pingDetail': pingDetail,
     'pingPacketsSent': pingPacketsSent,
+    'gatewayReachable': gatewayReachable,
+    'gatewayPingStatus': gatewayPingStatus,
+    'gatewayPingDetail': gatewayPingDetail,
   };
 
   /// First check whose key starts with [keyPrefix] (exact match when [exact]).
@@ -809,6 +826,16 @@ class ProvisionApplyResult {
   final String? recoveryInstructions;
   final ProvisionVerificationResultModel verification;
 
+  /// EXECUTION outcome, kept strictly separate from the VERIFICATION outcome
+  /// ([success] / [verification]). True only when the configuration commands
+  /// themselves ran to completion — even if the final readiness proof is
+  /// missing (e.g. no explicit internet test destination → ping UNKNOWN →
+  /// PARTIALLY_VERIFIED). A verification-only gap is NEVER an execution
+  /// failure; real command failures (PRE_BACKUP / stage errors) leave this
+  /// false. The API stores COMPLETED for [executionCompleted] reports whose
+  /// verification is PARTIALLY_VERIFIED, and FAILED otherwise.
+  final bool executionCompleted;
+
   const ProvisionApplyResult({
     required this.success,
     required this.deviceId,
@@ -819,7 +846,14 @@ class ProvisionApplyResult {
     this.failureReason,
     this.recoveryInstructions,
     required this.verification,
+    this.executionCompleted = false,
   });
+
+  /// True ONLY when the configuration commands themselves did not complete.
+  /// `success == false` with `executionCompleted == true` is a
+  /// verification-only gap and must never abort the flow as an execution
+  /// failure (the tri-state result screen and the backend sync stay intact).
+  bool get isExecutionFailure => !success && !executionCompleted;
 
   factory ProvisionApplyResult.fromJson(Map<String, dynamic> json) {
     final stagesRaw = json['executedStages'] as List<dynamic>? ?? [];
@@ -835,11 +869,15 @@ class ProvisionApplyResult {
       failureReason: json['failureReason'] as String?,
       recoveryInstructions: json['recoveryInstructions'] as String?,
       verification: ProvisionVerificationResultModel.fromJson(verifRaw),
+      // Absent in legacy payloads → treated as a real execution failure,
+      // which preserves the pre-split behaviour for old reports.
+      executionCompleted: json['executionCompleted'] as bool? ?? false,
     );
   }
 
   Map<String, dynamic> toJson() => {
     'success': success,
+    'executionCompleted': executionCompleted,
     'deviceId': deviceId,
     'deviceName': deviceName,
     if (backupFilename != null) 'backupFilename': backupFilename,

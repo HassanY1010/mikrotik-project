@@ -136,6 +136,14 @@ class _FakeRouterOS {
   /// When true, `/ping` answers with zero `!re` rows (0 replies received).
   bool pingReturnsNoRows = false;
 
+  /// Addresses that never reply to `/ping` (models a filtered / blocked
+  /// external test destination). Checked before [pingReachableTargets].
+  final Set<String> pingUnreachableTargets = <String>{};
+
+  /// When non-empty, ONLY these `/ping` addresses reply — every other target
+  /// (e.g. the default-route gateway) times out.
+  final Set<String> pingReachableTargets = <String>{};
+
   /// Simulated live router tables, keyed by collection path
   /// (`/interface/bridge`, `/ip/pool`, …).
   final Map<String, List<Map<String, String>>> state =
@@ -227,7 +235,12 @@ class _FakeRouterOS {
     }
 
     if (cmd == '/ping') {
-      if (pingReturnsNoRows) {
+      final address = attrs['address'] ?? '';
+      final replies = !pingReturnsNoRows &&
+          !pingUnreachableTargets.contains(address) &&
+          (pingReachableTargets.isEmpty ||
+              pingReachableTargets.contains(address));
+      if (!replies) {
         _reply(socket, <List<String>>[_done]);
       } else {
         _reply(socket, <List<String>>[
@@ -335,8 +348,9 @@ class _FakeRouterOS {
 
 Future<ProvisionApplyResult> _execute(
   _FakeRouterOS server,
-  List<GeneratedCommandModel> commands,
-) {
+  List<GeneratedCommandModel> commands, {
+  String? internetProbeTarget,
+}) {
   final service = MikrotikDiscoveryService();
   return service.executePlanLocally(
     host: '127.0.0.1',
@@ -347,6 +361,7 @@ Future<ProvisionApplyResult> _execute(
     commands: commands,
     rosVersion: 'V7',
     useSsl: false,
+    internetProbeTarget: internetProbeTarget,
   );
 }
 
@@ -734,7 +749,13 @@ void main() {
         server.pingReturnsNoRows = true;
 
         // The default route provisions connectivity → ping is required.
-        final result = await _execute(server, [_defaultRouteAdd]);
+        // وجهة اختبار يزوّدها المشغّل صراحةً — الفحص الخارجي ينفَّذ فيها
+        // ويعود بصفر حزم (FAILED) بدل أن يبقى UNKNOWN لغياب الوجهة.
+        final result = await _execute(
+          server,
+          [_defaultRouteAdd],
+          internetProbeTarget: '9.9.9.9',
+        );
 
         expect(
           result.success,
@@ -806,7 +827,12 @@ void main() {
         final server = await _FakeRouterOS.start();
         addTearDown(server.close);
 
-        final result = await _execute(server, [_bridgeAdd, _defaultRouteAdd]);
+        final result = await _execute(
+          server,
+          [_bridgeAdd, _defaultRouteAdd],
+          // وجهة اختبار الإنترنت يزوّدها المشغّل صراحةً (ليست قيمة افتراضية).
+          internetProbeTarget: '9.9.9.9',
+        );
 
         expect(result.success, isTrue);
         expect(result.failedStage, isNull);
@@ -833,6 +859,180 @@ void main() {
           expect(s.status, isNot(ProvisionStatus.unknown));
           expect(s.status, isNot(ProvisionStatus.commandSent));
         }
+      },
+      timeout: const Timeout(Duration(minutes: 3)),
+    );
+
+    test(
+      'case 14 (req 6): reachable gateway + FAILED external probe ⇒ no false success',
+      () async {
+        final server = await _FakeRouterOS.start();
+        addTearDown(server.close);
+        // الوجهة الخارجية المحددة وحدها لا تستجيب — البوابة (192.168.1.1) سليمة.
+        server.pingUnreachableTargets.add('9.9.9.9');
+
+        final result = await _execute(
+          server,
+          [_bridgeAdd, _defaultRouteAdd],
+          internetProbeTarget: '9.9.9.9',
+        );
+
+        expect(result.success, isFalse);
+        expect(result.failedStage, 'VERIFICATION');
+        expect(result.verification.pingStatus, 'FAILED');
+        expect(result.verification.internetReachable, isFalse);
+        // البوابة تصلح (GATEWAY_REACHABLE) ولا تُعلَّم كنجاح إنترنت.
+        expect(result.verification.gatewayPingStatus, 'VERIFIED');
+        expect(result.verification.gatewayReachable, isTrue);
+        expect(result.verification.overallStatus, isNot('VERIFIED_READY'));
+        final diag = result.verification.diagnosticsMessage;
+        expect(diag, contains('تعذر إعلان نجاح كامل'));
+        expect(diag, contains('فحص الاتصال الخارجي (Ping) فشل'));
+        expect(diag, isNot(contains('تمت قراءة الحالة الفعلية')));
+      },
+      timeout: const Timeout(Duration(minutes: 3)),
+    );
+
+    test(
+      'case 15 (req 7): proven internet + FAILED gateway probe ⇒ full success with a gateway-only note',
+      () async {
+        final server = await _FakeRouterOS.start();
+        addTearDown(server.close);
+        // الوجهة الخارجية وحدها تستجيب — البوابة (192.168.1.1) لا تستجيب.
+        server.pingReachableTargets.add('9.9.9.9');
+
+        final result = await _execute(
+          server,
+          [_bridgeAdd, _defaultRouteAdd],
+          internetProbeTarget: '9.9.9.9',
+        );
+
+        expect(result.success, isTrue);
+        expect(result.failedStage, isNull);
+        expect(result.verification.overallStatus, 'VERIFIED_READY');
+        expect(result.verification.pingStatus, 'VERIFIED');
+        expect(result.verification.internetReachable, isTrue);
+        // فشل البوابة مسجَّل كفحص بوابة فقط — لا يمنع النجاح ولا يُبلَّغ كفشل اتصال.
+        expect(result.verification.gatewayPingStatus, 'FAILED');
+        expect(result.verification.gatewayReachable, isFalse);
+        final diag = result.verification.diagnosticsMessage;
+        expect(diag, contains('GATEWAY_REACHABLE'));
+        expect(diag, contains('وليست دليلاً على انقطاع الإنترنت'));
+        expect(diag, isNot(contains('تعذر إعلان نجاح كامل')));
+        expect(diag, isNot(contains('فحص الاتصال الخارجي (Ping) فشل')));
+      },
+      timeout: const Timeout(Duration(minutes: 3)),
+    );
+
+    test(
+      'case 16: no explicit internet test destination ⇒ ping UNKNOWN, never VERIFIED_READY',
+      () async {
+        final server = await _FakeRouterOS.start();
+        addTearDown(server.close);
+
+        final result = await _execute(server, [_bridgeAdd, _defaultRouteAdd]);
+
+        expect(result.verification.pingStatus, 'UNKNOWN');
+        expect(result.verification.internetReachable, isFalse);
+        expect(result.success, isFalse);
+        expect(result.failedStage, 'VERIFICATION');
+        expect(result.verification.overallStatus, isNot('VERIFIED_READY'));
+        expect(
+          result.verification.diagnosticsMessage,
+          contains('تعذر إثبات الاتصال الخارجي (Ping)'),
+        );
+        expect(
+          result.verification.diagnosticsMessage,
+          isNot(contains('تمت قراءة الحالة الفعلية')),
+        );
+      },
+      timeout: const Timeout(Duration(minutes: 3)),
+    );
+
+    test(
+      'case 17 (execution vs verification split): commands proven + no internet target ⇒ executionCompleted=true, NOT an execution failure',
+      () async {
+        final server = await _FakeRouterOS.start();
+        addTearDown(server.close);
+
+        // No explicit internet test destination → the internet proof stays
+        // UNKNOWN, but every planned setting is proven on a live read.
+        final result = await _execute(server, [_bridgeAdd, _defaultRouteAdd]);
+
+        // VERIFICATION state: partial — never VERIFIED_READY, never success.
+        expect(result.verification.pingStatus, 'UNKNOWN');
+        expect(result.verification.internetReachable, isFalse);
+        expect(result.verification.overallStatus, 'PARTIALLY_VERIFIED');
+        expect(result.success, isFalse);
+        expect(result.failedStage, 'VERIFICATION');
+
+        // EXECUTION state: the commands completed — a missing internet proof
+        // must never be recorded (or displayed) as an execution failure.
+        expect(
+          result.executionCompleted,
+          isTrue,
+          reason: 'a verification-only gap must not become an execution failure',
+        );
+        expect(
+          result.isExecutionFailure,
+          isFalse,
+          reason: 'the flow must not abort as a command failure',
+        );
+        // The sync payload carries the split explicitly to the backend.
+        expect(result.toJson()['executionCompleted'], isTrue);
+        expect(result.toJson()['success'], isFalse);
+      },
+      timeout: const Timeout(Duration(minutes: 3)),
+    );
+
+    test(
+      'case 18: proven internet + successful execution ⇒ both states agree (success + executionCompleted)',
+      () async {
+        final server = await _FakeRouterOS.start();
+        addTearDown(server.close);
+
+        final result = await _execute(
+          server,
+          [_bridgeAdd, _defaultRouteAdd],
+          // وجهة اختبار الإنترنت يزوّدها المشغّل صراحةً (ليست قيمة افتراضية).
+          internetProbeTarget: '9.9.9.9',
+        );
+
+        expect(result.success, isTrue);
+        expect(result.executionCompleted, isTrue);
+        expect(result.isExecutionFailure, isFalse);
+        expect(result.verification.overallStatus, 'VERIFIED_READY');
+        expect(result.verification.pingStatus, 'VERIFIED');
+        expect(result.verification.internetReachable, isTrue);
+      },
+      timeout: const Timeout(Duration(minutes: 3)),
+    );
+
+    test(
+      'case 19 (req: real failure stays FAILED): a command-level failure keeps executionCompleted=false',
+      () async {
+        final server = await _FakeRouterOS.start();
+        addTearDown(server.close);
+        server.trapOnCommand = '/ip/pool/add';
+        server.trapMessage = 'failure: input does not match any value (4)';
+
+        final result = await _execute(
+          server,
+          [_poolAdd, _defaultRouteAdd],
+          internetProbeTarget: '9.9.9.9',
+        );
+
+        expect(result.success, isFalse);
+        expect(result.failedStage, 'IP_POOL');
+        // The execution claim is NEVER made when a command failed.
+        expect(
+          result.executionCompleted,
+          isFalse,
+          reason: 'a real command failure must never be claimed as completed',
+        );
+        expect(result.isExecutionFailure, isTrue);
+        expect(result.toJson()['executionCompleted'], isFalse);
+        expect(result.verification.overallStatus, isNot('VERIFIED_READY'));
       },
       timeout: const Timeout(Duration(minutes: 3)),
     );

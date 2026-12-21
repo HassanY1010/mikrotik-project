@@ -76,6 +76,7 @@ class _FakeDiscoveryService extends MikrotikDiscoveryService {
     bool useSsl = false,
     String? customBackupName,
     String? customBackupPassword,
+    String? internetProbeTarget,
     void Function(String stage, int current, int total)? onProgress,
   }) async {
     executePlanCalls++;

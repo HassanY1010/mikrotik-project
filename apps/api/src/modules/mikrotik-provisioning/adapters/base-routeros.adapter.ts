@@ -89,6 +89,57 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     input.resolutionIssues?.push(issue);
   }
 
+  /**
+   * Records a non-blocking decision notice (a resource safely REUSED, usually
+   * under a different name). Surfaced to the operator as an INFO warning so a
+   * cross-flow reuse is never a silent no-op — and never a block either.
+   */
+  protected pushResourceNotice(input: AdapterStageCommandInput, message: string): void {
+    input.resourceNotices?.push(message);
+  }
+
+  /**
+   * PROPERTY-based IP Pool resolution shared by the DHCP and Hotspot stages.
+   *
+   * The desired RANGE decides which existing pool is usable — a pool NAME
+   * never proves ownership (the advanced flow creates `hs-pool-sudafi`, the
+   * smart flow looks for `HOTSPOT`; both are legitimate owners of the same
+   * range). Exactly one exact-range pool → reuse it under its REAL name so
+   * DHCP and Hotspot reference the same pool that actually exists; several →
+   * the caller must surface an explicit CONFLICT (never a silent pick);
+   * none → the caller keeps its name-based / overlap / create logic.
+   */
+  protected resolvePoolTarget(input: AdapterStageCommandInput): {
+    desiredName: string;
+    desiredRange: string;
+    effectiveName: string;
+    exactMatches: Array<{ name: string; ranges: string }>;
+    readState: 'OK' | 'FAILED' | 'NOT_READ';
+  } {
+    const { config, discovery } = input;
+    const gatewayCidr = (config.lan.gatewayIp || CANONICAL_DEFAULTS.GATEWAY_IP).trim();
+    const desiredName = (config.lan.poolName || CANONICAL_DEFAULTS.POOL_NAME).trim();
+    const desiredRange =
+      config.lan.poolRange?.trim() ||
+      (gatewayCidr === CANONICAL_DEFAULTS.GATEWAY_IP
+        ? CANONICAL_DEFAULTS.POOL_RANGE
+        : this.generateDefaultPoolRange(gatewayCidr));
+    const readState = this.collectionRead(discovery, 'pools');
+    const exactMatches =
+      readState === 'OK'
+        ? discovery.pools
+            .filter((p) => routerOsRangesEqual(String(p.ranges || '').trim(), desiredRange))
+            .map((p) => ({ name: p.name, ranges: String(p.ranges || '').trim() }))
+        : [];
+    return {
+      desiredName,
+      desiredRange,
+      effectiveName: exactMatches.length === 1 ? exactMatches[0].name : desiredName,
+      exactMatches,
+      readState,
+    };
+  }
+
   /** Authoritative read state of a discovery collection for this report. */
   protected collectionRead(
     discovery: FullRouterDiscoveryReport,
@@ -540,12 +591,6 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     const gatewayCidr = (config.lan.gatewayIp || CANONICAL_DEFAULTS.GATEWAY_IP).trim();
     const cleanGatewayIp = gatewayCidr.split('/')[0];
     const networkCidr = this.extractNetworkCidr(gatewayCidr);
-    const poolName = (config.lan.poolName || CANONICAL_DEFAULTS.POOL_NAME).trim();
-    const poolRange =
-      config.lan.poolRange?.trim() ||
-      (gatewayCidr === CANONICAL_DEFAULTS.GATEWAY_IP
-        ? CANONICAL_DEFAULTS.POOL_RANGE
-        : this.generateDefaultPoolRange(gatewayCidr));
     const leaseTime = config.lan.dhcpLeaseTime?.trim() || CANONICAL_DEFAULTS.DHCP_LEASE_TIME;
     const dhcpServerName = (config.lan.dhcpServerName || CANONICAL_DEFAULTS.DHCP_SERVER_NAME).trim();
     const dnsList =
@@ -555,7 +600,15 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
 
     const isClean = (config.template || 'CLEAN_SETUP') === 'CLEAN_SETUP';
 
-    const poolsRead = this.collectionRead(discovery, 'pools');
+    // Property-based pool resolution: `poolName` is the pool this plan will
+    // REFERENCE — the existing exact-range pool under its real name, or the
+    // desired name when the pool must be created. `poolRange` is the desired
+    // range (never applied to an existing pool).
+    const poolTarget = this.resolvePoolTarget(input);
+    const poolName = poolTarget.effectiveName;
+    const poolRange = poolTarget.desiredRange;
+
+    const poolsRead = poolTarget.readState;
     const dhcpServersRead = this.collectionRead(discovery, 'dhcpServers');
     const dhcpNetworksRead = this.collectionRead(discovery, 'dhcpNetworks');
 
@@ -580,68 +633,110 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
       });
     }
 
-    // ---- IP Pool: verified resolution. CLEAN_SETUP NEVER bypasses this. ----
-    // poolAllowed = proven absent (CREATE planned) or proven present & matching (REUSE).
+    // ---- IP Pool: verified PROPERTY-based resolution. CLEAN_SETUP NEVER
+    // bypasses this. The range decides reuse; the name never does. ----
+    // poolAllowed = exactly one exact-range pool (REUSE) or proven absent
+    // with no overlap (CREATE).
     let poolAllowed = false;
-    const existingPool = discovery.pools.find((p) => p.name === poolName);
     if (poolsRead !== 'OK') {
       this.pushResolutionIssue(input, {
         kind: 'DISCOVERY_UNKNOWN',
         collection: 'pools',
         resourceType: 'IP Pool',
-        identifier: poolName,
-        message: `تعذر قراءة قائمة IP Pools من الراوتر (الحالة: ${poolsRead}) — لا يمكن إثبات غياب النطاق (${poolName}) أو مطابقته، ولم تُخطط أي إضافة أو تعديل للـPool.`,
+        identifier: poolTarget.desiredName,
+        message: `تعذر قراءة قائمة IP Pools من الراوتر (الحالة: ${poolsRead}) — لا يمكن إثبات غياب النطاق (${poolTarget.desiredName}) أو مطابقته، ولم تُخطط أي إضافة أو تعديل للـPool.`,
       });
-    } else if (existingPool) {
-      const existingRanges = String(existingPool.ranges || '').trim();
-      if (routerOsRangesEqual(existingRanges, poolRange)) {
-        // Exact match: reuse silently — no /ip/pool/add, no /ip/pool/set.
-        poolAllowed = true;
-      } else {
-        const deps = this.collectPoolDependencies(discovery, poolName);
-        this.pushResolutionIssue(input, {
-          kind: 'CONFLICT',
-          collection: 'pools',
-          resourceType: 'IP Pool',
-          identifier: poolName,
-          message: `النطاق (${poolName}) موجود مسبقاً بنطاق مختلف (${existingRanges || 'غير محدد'}) والمطلوب (${poolRange})${deps.length ? ` — الارتباطات: [${deps.join('، ')}]` : ''}. لن يتم حذفه أو تعديل نطاقه تلقائياً.`,
-        });
+    } else if (poolTarget.exactMatches.length > 1) {
+      // More than one existing pool already carries the desired range: never
+      // pick one silently — the operator must resolve the duplication.
+      this.pushResolutionIssue(input, {
+        kind: 'CONFLICT',
+        collection: 'pools',
+        resourceType: 'IP Pool',
+        identifier: poolTarget.desiredName,
+        message: `توجد أكثر من IP Pool بنفس النطاق المطلوب (${poolRange}): [${poolTarget.exactMatches
+          .map((m) => `${m.name}: ${m.ranges}`)
+          .join('، ')}] — لا يمكن اختيار مورد واحد تلقائياً؛ احذف أو ادمج المتداخل يدوياً ثم أعد التزويد.`,
+      });
+    } else if (poolTarget.exactMatches.length === 1) {
+      // Exactly one pool carries the desired range → REUSE it under its real
+      // name (whatever created it). It is never created, renamed, resized or
+      // deleted by this plan.
+      poolAllowed = true;
+      if (poolName !== poolTarget.desiredName) {
+        this.pushResourceNotice(
+          input,
+          `إعادة استخدام IP Pool الموجود (${poolName}) لأنه يطابق النطاق المطلوب (${poolRange}) تماماً — ستستخدمه أوامر DHCP والهوتسبوت بنفس هذا الاسم، ولن يُنشأ أو يُعدّل أو يُحذف أي Pool.`,
+        );
       }
     } else {
       // Proven absent — still must not overlap any other existing pool.
-      const target = parseRouterOsRangeList(poolRange);
-      if (target.invalid.length > 0) {
+      const sameNamePool = discovery.pools.find((p) => p.name === poolTarget.desiredName);
+      if (sameNamePool) {
+        // The desired NAME exists but with a different (non-equal) range:
+        // never silently resize it and never create a duplicate name.
+        const existingRanges = String(sameNamePool.ranges || '').trim();
+        const deps = this.collectPoolDependencies(discovery, poolTarget.desiredName);
         this.pushResolutionIssue(input, {
           kind: 'CONFLICT',
           collection: 'pools',
           resourceType: 'IP Pool',
-          identifier: poolName,
-          message: `نطاق الـPool المطلوب (${poolRange}) غير صالح كنطاق IPv4 — تم إيقاف إنشاء النطاق (${poolName}).`,
+          identifier: poolTarget.desiredName,
+          message: `النطاق (${poolTarget.desiredName}) موجود مسبقاً بنطاق مختلف (${existingRanges || 'غير محدد'}) والمطلوب (${poolRange})${deps.length ? ` — الارتباطات: [${deps.join('، ')}]` : ''}. لن يتم حذفه أو تعديل نطاقه تلقائياً.`,
         });
       } else {
-        const overlap = findOverlappingPool(discovery.pools, target.intervals, poolName);
-        if (overlap) {
+        const target = parseRouterOsRangeList(poolRange);
+        if (target.invalid.length > 0) {
           this.pushResolutionIssue(input, {
             kind: 'CONFLICT',
             collection: 'pools',
             resourceType: 'IP Pool',
-            identifier: poolName,
-            message: `لا يمكن إنشاء النطاق (${poolName}: ${poolRange})${overlap.unparseable ? ' (تعذّر تحليل نطاق قائم)' : ''} لأنه يتداخل مع الـPool القائم (${overlap.name}: ${overlap.token}).`,
+            identifier: poolTarget.desiredName,
+            message: `نطاق الـPool المطلوب (${poolRange}) غير صالح كنطاق IPv4 — تم إيقاف إنشاء النطاق (${poolTarget.desiredName}).`,
           });
         } else {
-          cmds.push(
-            this.makeCmd(
-              order++,
-              'DHCP',
-              `إنشاء نطاق عناوين IP Pool (${poolName}: ${poolRange})`,
-              ['/ip/pool/add', `=name=${poolName}`, `=ranges=${poolRange}`, '=comment=SudaFi Hotspot Pool'],
-              { createdResourceType: 'ip-pool' },
-            ),
-          );
-          poolAllowed = true;
+          const overlap = findOverlappingPool(discovery.pools, target.intervals, poolTarget.desiredName);
+          if (overlap) {
+            this.pushResolutionIssue(input, {
+              kind: 'CONFLICT',
+              collection: 'pools',
+              resourceType: 'IP Pool',
+              identifier: poolTarget.desiredName,
+              message: `لا يمكن إنشاء النطاق (${poolTarget.desiredName}: ${poolRange})${overlap.unparseable ? ' (تعذّر تحليل نطاق قائم)' : ''} لأنه يتداخل مع الـPool القائم (${overlap.name}: ${overlap.token}).`,
+            });
+          } else {
+            cmds.push(
+              this.makeCmd(
+                order++,
+                'DHCP',
+                `إنشاء نطاق عناوين IP Pool (${poolTarget.desiredName}: ${poolRange})`,
+                ['/ip/pool/add', `=name=${poolTarget.desiredName}`, `=ranges=${poolRange}`, '=comment=SudaFi Hotspot Pool'],
+                { createdResourceType: 'ip-pool' },
+              ),
+            );
+            poolAllowed = true;
+          }
         }
       }
     }
+
+    // Functional DHCP candidates: bound to the TARGET bridge AND to the
+    // resolved pool (live properties — never the name), proven only when
+    // BOTH collections were read successfully.
+    const functionalDhcpServers =
+      poolsRead === 'OK' && dhcpServersRead === 'OK'
+        ? discovery.dhcpServers.filter(
+            (s) =>
+              s.interface === bridgeName &&
+              s.addressPool === poolName &&
+              s.disabled !== true,
+          )
+        : [];
+    const reusableDhcpServerIds = new Set(
+      functionalDhcpServers
+        .map((s) => s.id)
+        .filter((id): id is string => Boolean(id) && isValidRouterOsId(id as string)),
+    );
 
     if (isClean && dhcpServersRead === 'OK') {
       // Scoped cleanup: remove previous conflicting DHCP servers on target bridge/ports
@@ -649,6 +744,8 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
         if (
           (ds.interface === bridgeName || (config.lan.memberInterfaces || []).includes(ds.interface)) &&
           ds.name !== dhcpServerName &&
+          // A functionally matching server this plan REUSES is never removed.
+          !reusableDhcpServerIds.has(ds.id ?? '') &&
           ds.id &&
           isValidRouterOsId(ds.id)
         ) {
@@ -665,9 +762,29 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
       }
     }
 
-    // ---- DHCP Server: reuse on exact functional match, conflict otherwise. ----
+    // ---- DHCP Server: functional reuse on the target bridge, conflict
+    // otherwise. Ownership is proven by interface + address-pool, not name. ----
     const existingDhcpServer = discovery.dhcpServers.find((s) => s.name === dhcpServerName);
-    if (existingDhcpServer) {
+    if (functionalDhcpServers.length > 1) {
+      this.pushResolutionIssue(input, {
+        kind: 'CONFLICT',
+        collection: 'dhcpServers',
+        resourceType: 'DHCP Server',
+        identifier: dhcpServerName,
+        message: `توجد أكثر من خادم DHCP مرتبط بالجسر (${bridgeName}) وبمصدر العناوين (${poolName}): [${functionalDhcpServers
+          .map((s) => s.name)
+          .join('، ')}] — لا يمكن اختيار واحد تلقائياً؛ عالجها يدوياً ثم أعد التزويد.`,
+      });
+    } else if (functionalDhcpServers.length === 1) {
+      const reusedServer = functionalDhcpServers[0];
+      if (reusedServer.name !== dhcpServerName) {
+        this.pushResourceNotice(
+          input,
+          `إعادة استخدام خادم DHCP الموجود (${reusedServer.name}) لأنه مرتبط فعلياً بالجسر (${bridgeName}) ومصدر العناوين (${poolName}) — لن يُنشأ خادم جديد ولن يُنقل أو يُعدّل الموجود.`,
+        );
+      }
+      // else: exact functional + name match → silent reuse (no command).
+    } else if (existingDhcpServer) {
       const mismatches: string[] = [];
       if (existingDhcpServer.interface && existingDhcpServer.interface !== bridgeName) {
         mismatches.push(`الواجهة (${existingDhcpServer.interface} ≠ ${bridgeName})`);
@@ -996,7 +1113,11 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     const cleanGatewayIp = (config.lan.gatewayIp || CANONICAL_DEFAULTS.GATEWAY_IP).trim().split('/')[0];
     const serverProfileName = config.hotspot?.serverProfileName?.trim() || CANONICAL_DEFAULTS.HOTSPOT_PROFILE_NAME;
     const hsServerName = config.hotspot?.serverName?.trim() || CANONICAL_DEFAULTS.HOTSPOT_SERVER_NAME;
-    const poolName = (config.lan.poolName || CANONICAL_DEFAULTS.POOL_NAME).trim();
+    // The pool this plan REFERENCES: the existing exact-range pool under its
+    // real name (property-based resolution shared with the DHCP stage), so
+    // the Hotspot server always points at the pool that actually exists.
+    const poolTarget = this.resolvePoolTarget(input);
+    const poolName = poolTarget.effectiveName;
     const dnsName = config.hotspot?.dnsName?.trim() || 'login.sudafi.net';
     const htmlDir = config.hotspot?.htmlDirectory?.trim() || 'hotspot';
     const loginBy = config.hotspot?.loginBy?.trim() || 'mac,cookie,http-chap,http-pap,mac-cookie';
@@ -1004,6 +1125,94 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     const isClean = (config.template || 'CLEAN_SETUP') === 'CLEAN_SETUP';
     const hsProfilesRead = this.collectionRead(discovery, 'hotspotServerProfiles');
     const hsServersRead = this.collectionRead(discovery, 'hotspotServers');
+
+    // ---- Property-based profile resolution (BEFORE the CLEAN_SETUP cleanup:
+    // a profile this plan will REFUSE to duplicate and instead reuse must
+    // never be scheduled for removal) ----
+    const profileMismatchesOf = (
+      p: (typeof discovery.hotspotServerProfiles)[number],
+    ): string[] => {
+      const mismatches: string[] = [];
+      if (String(p.hotspotAddress || '').trim() !== cleanGatewayIp) {
+        mismatches.push(`العنوان (${p.hotspotAddress || 'غير محدد'} ≠ ${cleanGatewayIp})`);
+      }
+      if (String(p.dnsName || '').trim() !== dnsName) {
+        mismatches.push(`الدومين (${p.dnsName || 'غير محدد'} ≠ ${dnsName})`);
+      }
+      if (p.htmlDirectory && String(p.htmlDirectory).trim() !== htmlDir) {
+        mismatches.push(`مجلد القوالب (${p.htmlDirectory} ≠ ${htmlDir})`);
+      }
+      return mismatches;
+    };
+
+    let effectiveProfileName = serverProfileName;
+    let profileDecision: 'NAME_MATCH' | 'REUSE' | 'CREATE' | 'AMBIGUOUS' | 'NAME_MISMATCH' | 'UNKNOWN_READ' =
+      'UNKNOWN_READ';
+    let profileAmbiguousNames: string[] = [];
+    if (hsProfilesRead === 'OK') {
+      const nameMatched = discovery.hotspotServerProfiles.find(
+        (p) => p.name === serverProfileName,
+      );
+      // A profile is functionally compatible when its LIVE properties match
+      // the desired hotspot-address / dns-name / html-directory — whatever
+      // its name is (the advanced flow creates `hsp-sudafi`, the smart flow
+      // looks for `Mikrotik`).
+      const functionalMatches = discovery.hotspotServerProfiles.filter(
+        (p) => profileMismatchesOf(p).length === 0,
+      );
+      if (nameMatched) {
+        if (profileMismatchesOf(nameMatched).length === 0) {
+          profileDecision = 'NAME_MATCH'; // ours, properties match → reuse
+        } else if (functionalMatches.length === 1) {
+          // Our canonical name exists with DIFFERENT properties while exactly
+          // one other profile is fully compatible: reuse the compatible one
+          // instead of blocking — and never rewrite either profile.
+          profileDecision = 'REUSE';
+          effectiveProfileName = functionalMatches[0].name;
+        } else if (functionalMatches.length > 1) {
+          profileDecision = 'AMBIGUOUS';
+          profileAmbiguousNames = functionalMatches.map((p) => p.name);
+        } else {
+          profileDecision = 'NAME_MISMATCH'; // → explicit conflict below
+        }
+      } else {
+        if (functionalMatches.length === 1) {
+          profileDecision = 'REUSE';
+          effectiveProfileName = functionalMatches[0].name;
+        } else if (functionalMatches.length > 1) {
+          profileDecision = 'AMBIGUOUS';
+          profileAmbiguousNames = functionalMatches.map((p) => p.name);
+        } else {
+          profileDecision = 'CREATE';
+        }
+      }
+      if (profileDecision === 'REUSE') {
+        this.pushResourceNotice(
+          input,
+          `إعادة استخدام بروفايل الهوتسبوت الموجود (${effectiveProfileName}) لأنه مطابق وظيفياً للإعدادات المطلوبة (العنوان ${cleanGatewayIp} / الدومين ${dnsName} / مجلد القوالب ${htmlDir}) — لن يُنشأ بروفايل جديد ولن تُعدَّل خصائصه.`,
+        );
+      }
+    }
+
+    // Functional Hotspot servers: bound to the TARGET interface AND to the
+    // resolved profile/pool (live properties — never the name), proven only
+    // when BOTH the server list and the pool list were read successfully.
+    const functionalServers =
+      hsServersRead === 'OK' && poolTarget.readState === 'OK'
+        ? discovery.hotspotServers.filter(
+            (s) =>
+              s.interface === bridgeName &&
+              s.profile === effectiveProfileName &&
+              s.addressPool === poolName &&
+              s.disabled !== true &&
+              s.invalid !== true,
+          )
+        : [];
+    const functionalServerIds = new Set(
+      functionalServers
+        .map((s) => s.id)
+        .filter((id): id is string => Boolean(id) && isValidRouterOsId(id as string)),
+    );
 
     // ---- CLEAN_SETUP removal safety: two hard gates ----
     // 1. SCOPE: only a foreign server on the INTENDED interface (bridgeName)
@@ -1013,6 +1222,7 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     //    ZERO active Hotspot sessions — an unread/failed read or any active
     //    session withholds the removal (never delete config that may be in
     //    use right now; the survivor then surfaces as an explicit conflict).
+    //    A functionally matching server this plan REUSES is NEVER removed.
     const activeSessionsState = this.activeSessionsState(discovery);
     const activeSessionsClear = this.areActiveSessionsProvenClear(discovery);
     const mayRemoveForeign = isClean && activeSessionsClear;
@@ -1021,6 +1231,7 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
     ): boolean =>
       hs.name !== hsServerName &&
       hs.interface === bridgeName &&
+      !functionalServerIds.has(hs.id ?? '') &&
       Boolean(hs.id) &&
       isValidRouterOsId(hs.id as string);
 
@@ -1077,6 +1288,9 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
         (prof) =>
           prof.name !== 'default' &&
           prof.name !== serverProfileName &&
+          // A profile this plan REUSES (possibly under a different name) is
+          // never a removal candidate.
+          prof.name !== effectiveProfileName &&
           Boolean(prof.id) &&
           isValidRouterOsId(prof.id),
       );
@@ -1114,7 +1328,9 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
       }
     }
 
-    // ---- Server profile: existence check independent of the template. ----
+    // ---- Server profile: act on the property-based resolution decided above
+    // (reuse our own compatible profile, reuse a compatible profile under its
+    // real name, create ours, or fail closed on ambiguity/mismatch). ----
     if (hsProfilesRead !== 'OK') {
       this.pushResolutionIssue(input, {
         kind: 'DISCOVERY_UNKNOWN',
@@ -1123,80 +1339,83 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
         identifier: serverProfileName,
         message: `تعذر قراءة ملفات تعريف الهوتسبوت من الراوتر (الحالة: ${hsProfilesRead}) — لا يمكن إثبات غياب الملف (${serverProfileName})، ولم تُخطط أي إضافة له.`,
       });
-    } else {
-      const existingProfile = discovery.hotspotServerProfiles.find(
+    } else if (profileDecision === 'AMBIGUOUS') {
+      // More than one fully compatible profile: never pick one silently.
+      this.pushResolutionIssue(input, {
+        kind: 'CONFLICT',
+        collection: 'hotspotServerProfiles',
+        resourceType: 'Hotspot Server Profile',
+        identifier: serverProfileName,
+        message: `توجد أكثر من بروفايل هوتسبوت مطابق وظيفياً للإعدادات المطلوبة: [${profileAmbiguousNames.join(
+          '، ',
+        )}] — لا يمكن اختيار واحد تلقائياً؛ حدد البروفايل المطلوب يدوياً في الإعدادات ثم أعد التزويد.`,
+      });
+    } else if (profileDecision === 'CREATE') {
+      cmds.push(
+        this.makeCmd(
+          order++,
+          'HOTSPOT',
+          `إنشاء ملف تعريف خادم الهوتسبوت (${serverProfileName}) مع تفعيل Cookie (${cookieLifetime})`,
+          [
+            '/ip/hotspot/profile/add',
+            `=name=${serverProfileName}`,
+            `=hotspot-address=${cleanGatewayIp}`,
+            `=dns-name=${dnsName}`,
+            `=html-directory=${htmlDir}`,
+            `=login-by=${loginBy}`,
+            `=http-cookie-lifetime=${cookieLifetime}`,
+            '=use-radius=no',
+            // Ownership marker: written ONLY on resources we create, never
+            // retro-fitted onto a legacy profile. No secret material.
+            '=comment=SudaFi-Profile',
+          ],
+          { createdResourceType: 'hotspot-profile' },
+        ),
+      );
+    } else if (profileDecision === 'NAME_MISMATCH') {
+      // §7/§10 — attribute-aware reuse, mirroring the advanced path's
+      // reconcile of the same profile (hotspot-address / dns-name /
+      // html-directory): the old existence-only check silently reused a
+      // profile carrying a DIFFERENT hotspot address or login domain. The
+      // smart path never plans `/ip/hotspot/profile/set`, so a mismatch
+      // cannot be silently fixed — it must surface as an explicit conflict
+      // (unless a DIFFERENT profile is fully compatible, in which case the
+      // resolution above already switched to reusing that one).
+      // Unrelated profile settings (login-by, cookie, radius, ...) are
+      // preserved untouched — never rewritten.
+      const mismatchedProfile = discovery.hotspotServerProfiles.find(
         (p) => p.name === serverProfileName,
       );
-      if (!existingProfile) {
-        cmds.push(
-          this.makeCmd(
-            order++,
-            'HOTSPOT',
-            `إنشاء ملف تعريف خادم الهوتسبوت (${serverProfileName}) مع تفعيل Cookie (${cookieLifetime})`,
-            [
-              '/ip/hotspot/profile/add',
-              `=name=${serverProfileName}`,
-              `=hotspot-address=${cleanGatewayIp}`,
-              `=dns-name=${dnsName}`,
-              `=html-directory=${htmlDir}`,
-              `=login-by=${loginBy}`,
-              `=http-cookie-lifetime=${cookieLifetime}`,
-              '=use-radius=no',
-              // Ownership marker: written ONLY on resources we create, never
-              // retro-fitted onto a legacy profile. No secret material.
-              '=comment=SudaFi-Profile',
-            ],
-            { createdResourceType: 'hotspot-profile' },
-          ),
-        );
-      } else {
-        // §7/§10 — attribute-aware reuse, mirroring the advanced path's
-        // reconcile of the same profile (hotspot-address / dns-name /
-        // html-directory): the old existence-only check silently reused a
-        // profile carrying a DIFFERENT hotspot address or login domain. The
-        // smart path never plans `/ip/hotspot/profile/set`, so a mismatch
-        // cannot be silently fixed — it must surface as an explicit conflict.
-        // Unrelated profile settings (login-by, cookie, radius, ...) are
-        // preserved untouched — never rewritten.
-        const profMismatches: string[] = [];
-        if (String(existingProfile.hotspotAddress || '').trim() !== cleanGatewayIp) {
-          profMismatches.push(`العنوان (${existingProfile.hotspotAddress || 'غير محدد'} ≠ ${cleanGatewayIp})`);
-        }
-        if (String(existingProfile.dnsName || '').trim() !== dnsName) {
-          profMismatches.push(`الدومين (${existingProfile.dnsName || 'غير محدد'} ≠ ${dnsName})`);
-        }
-        if (
-          existingProfile.htmlDirectory &&
-          String(existingProfile.htmlDirectory).trim() !== htmlDir
-        ) {
-          profMismatches.push(`مجلد القوالب (${existingProfile.htmlDirectory} ≠ ${htmlDir})`);
-        }
-        if (profMismatches.length > 0) {
-          this.pushResolutionIssue(input, {
-            kind: 'CONFLICT',
-            collection: 'hotspotServerProfiles',
-            resourceType: 'Hotspot Server Profile',
-            identifier: serverProfileName,
-            message: `ملف تعريف خادم الهوتسبوت (${serverProfileName}) موجود بإعدادات مختلفة: ${profMismatches.join('، ')} — لن يتم تعديله أو حذفه تلقائياً.`,
-          });
-        }
-        // else: functional match → REUSE (no command).
-      }
+      const profMismatches = mismatchedProfile ? profileMismatchesOf(mismatchedProfile) : [];
+      this.pushResolutionIssue(input, {
+        kind: 'CONFLICT',
+        collection: 'hotspotServerProfiles',
+        resourceType: 'Hotspot Server Profile',
+        identifier: serverProfileName,
+        message: `ملف تعريف خادم الهوتسبوت (${serverProfileName}) موجود بإعدادات مختلفة${
+          profMismatches.length > 0 ? `: ${profMismatches.join('، ')}` : ''
+        } — لن يتم تعديله أو حذفه تلقائياً، ولا يوجد بروفايل بديل مطابق وظيفياً يمكن إعادته استخدامه.`,
+      });
     }
+    // NAME_MATCH (ours, compatible) / REUSE (a compatible profile under its
+    // real name): no command, no conflict — the reuse notice was recorded
+    // during the resolution step above.
 
-    // ---- Hotspot server: existence check independent of the template. ----
-    // Identity is the NAME + interface/profile attributes (mirrors the
-    // advanced path's gate): the old `name === ours || interface === bridge`
-    // OR-match silently REUSED a foreign server sitting on the intended
-    // interface — the requested server was never created and no conflict was
-    // reported (§7 forbids both silent no-ops and silent repurposing). Now:
+    // ---- Hotspot server: PROPERTY-based resolution independent of the
+    // template. Identity is interface + profile + pool (live properties),
+    // never the name — the advanced flow creates `hs-sudafi`, the smart flow
+    // looks for `Mikrotik`, yet either may legitimately own this segment:
+    //   * a functionally matching server (interface+profile+pool) → REUSE
+    //     under its REAL name (no second server on the same interface, no
+    //     auto-delete, no auto-rebind; >1 match → explicit CONFLICT requiring
+    //     a selection, never a silent pick)
     //   * a foreign server surviving this plan on our interface → explicit
     //     CONFLICT (CLEAN_SETUP removed foreign servers with a valid id ONLY
     //     when scoped to this interface and the router was proven idle —
     //     otherwise the survivor conflicts; nothing is rebound or deleted)
-    //   * a server carrying our name → reuse when interface/profile match,
-    //     explicit CONFLICT on mismatch (the smart path never plans `set`,
-    //     so a mismatch cannot be silently fixed — it must be surfaced)
+    //   * a server carrying our name → reuse when interface/profile/pool
+    //     match, explicit CONFLICT on mismatch (the smart path never plans
+    //     `set`, so a mismatch cannot be silently fixed — it must be surfaced)
     //   * proven absence → add
     if (hsServersRead !== 'OK') {
       this.pushResolutionIssue(input, {
@@ -1206,6 +1425,30 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
         identifier: hsServerName,
         message: `تعذر قراءة خوادم الهوتسبوت من الراوتر (الحالة: ${hsServersRead}) — لا يمكن إثبات غياب الخادم (${hsServerName}) على (${bridgeName})، ولم تُخطط أي إضافة له.`,
       });
+    } else if (functionalServers.length > 1) {
+      // Several servers already carry the full functional identity on this
+      // interface: never pick one silently — the operator must choose.
+      this.pushResolutionIssue(input, {
+        kind: 'CONFLICT',
+        collection: 'hotspotServers',
+        resourceType: 'Hotspot Server',
+        identifier: hsServerName,
+        message: `توجد أكثر من خادم هوتسبوت مطابق وظيفياً على الواجهة (${bridgeName}) بالملف (${effectiveProfileName}) ومصدر العناوين (${poolName}): [${functionalServers
+          .map((s) => s.name || 'بدون اسم')
+          .join('، ')}] — لا يمكن اختيار واحد تلقائياً؛ حدد الخادم المطلوب يدوياً ثم أعد التزويد.`,
+      });
+    } else if (functionalServers.length === 1) {
+      // Fully compatible server under a DIFFERENT name → REUSE it: a second
+      // server on the same interface is never planned, and the existing one
+      // is never deleted, rebound or modified.
+      const reusedServer = functionalServers[0];
+      if (reusedServer.name !== hsServerName) {
+        this.pushResourceNotice(
+          input,
+          `إعادة استخدام خادم الهوتسبوت الموجود (${reusedServer.name || 'بدون اسم'}) لأنه مطابق وظيفياً للإعدادات المطلوبة (الواجهة ${bridgeName} / الملف ${effectiveProfileName} / مصدر العناوين ${poolName}) — لن يُنشأ خادم ثاني على نفس الواجهة ولن يُحذف أو يُعدّل الموجود.`,
+        );
+      }
+      // else: exact functional + name match → silent reuse (no command).
     } else {
       const foreignSurvivorOnIface = discovery.hotspotServers.find(
         (s) =>
@@ -1245,8 +1488,11 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
         if (sameNameServer.interface && sameNameServer.interface !== bridgeName) {
           mismatches.push(`الواجهة (${sameNameServer.interface} ≠ ${bridgeName})`);
         }
-        if (sameNameServer.profile && sameNameServer.profile !== serverProfileName) {
-          mismatches.push(`الملف التعريفي (${sameNameServer.profile} ≠ ${serverProfileName})`);
+        if (sameNameServer.profile && sameNameServer.profile !== effectiveProfileName) {
+          mismatches.push(`الملف التعريفي (${sameNameServer.profile} ≠ ${effectiveProfileName})`);
+        }
+        if (sameNameServer.addressPool && sameNameServer.addressPool !== poolName) {
+          mismatches.push(`مصدر العناوين (${sameNameServer.addressPool} ≠ ${poolName})`);
         }
         if (mismatches.length > 0) {
           this.pushResolutionIssue(input, {
@@ -1269,7 +1515,10 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
               `=name=${hsServerName}`,
               `=interface=${bridgeName}`,
               `=address-pool=${poolName}`,
-              `=profile=${serverProfileName}`,
+              // The plan REFERENCES the resolved profile (ours or the one
+              // reused under its real name) — never a name that does not
+              // exist on the router.
+              `=profile=${effectiveProfileName}`,
               '=disabled=no',
               // Ownership marker: written ONLY on resources we create, never
               // retro-fitted onto a legacy server. No secret material.

@@ -455,6 +455,9 @@ function makeApplyDto(planToken?: any): StartAutoProvisioningDto {
     confirmWanChange: true,
     createPreBackup: true,
     executionMode: 'CLOUD',
+    // وجهة اختبار الإنترنت يزوّدها المشغّل صراحةً (ليست قيمة افتراضية) —
+    // بدونها يبقى إثبات الإنترنت UNKNOWN في مسار السحابة.
+    internetProbeTarget: '9.9.9.9',
     ...(planToken ? { planToken } : {}),
   } as StartAutoProvisioningDto;
 }
@@ -1054,6 +1057,43 @@ describe('LOCAL execution false-success gate (fail-closed verification)', () => 
   }
 
   /**
+   * The exact report the Flutter client sends when the CONFIG COMMANDS
+   * completed but NO explicit internet test destination is configured: every
+   * plan check proven on a live read, the internet probe UNKNOWN →
+   * PARTIALLY_VERIFIED (never VERIFIED_READY). The client marks this
+   * verification-only gap with `success: false` + `executionCompleted: true`
+   * so the backend can store the EXECUTION state (COMPLETED) separately from
+   * the VERIFICATION state (PARTIALLY_VERIFIED).
+   */
+  function partialVerificationFor(plan: AutoProvisioningPlan) {
+    const commands = plan.stages.flatMap((s) =>
+      s.commands.map((c) => ({ command: c.executionWords.join(' ') })),
+    );
+    const checks: LocalCheck[] = extractPlanExpectations(commands).map((e) => ({
+      key: e.key,
+      label: e.label,
+      state: 'VERIFIED',
+      detail: 'القيم الحالية مطابقة للخطة',
+      required: true,
+    }));
+    return {
+      internetReachable: false,
+      wanConfigured: true,
+      defaultRouteActive: true,
+      hotspotOperational: true,
+      securityPoliciesVerified: false,
+      pingPacketsReceived: 0,
+      overallStatus: 'PARTIALLY_VERIFIED',
+      diagnosticsMessage:
+        'تعذر إعلان نجاح كامل: تعذر إثبات الاتصال الخارجي (Ping): لم يُحدد هدف فحص خارجي صريح (وجهة اختبار الإنترنت) — إثبات الإنترنت يبقى UNKNOWN دون فحص خارجي موثوق.',
+      checks,
+      pingStatus: 'UNKNOWN',
+      pingDetail: 'لم يُحدد هدف فحص خارجي صريح (وجهة اختبار الإنترنت).',
+      pingPacketsSent: 0,
+    };
+  }
+
+  /**
    * Drives the REAL LOCAL path: executePlan → startPlanExecution →
    * handleLocalExecutionResult, with a plan built from a live discovery of the
    * mocked router (same wiring as the CLOUD tests above).
@@ -1233,5 +1273,109 @@ describe('LOCAL execution false-success gate (fail-closed verification)', () => 
     expect(String(result.operation.failureReason)).toContain('انقطع الاتصال');
     // The server clamps the reported status: never VERIFIED_READY.
     expect((result.operation.verificationResult as any).overallStatus).not.toBe('VERIFIED_READY');
+  });
+
+  it('case 9 (execution vs verification split): execution completed + internet UNKNOWN ⇒ COMPLETED + PARTIALLY_VERIFIED — never FAILED, never VERIFIED_READY', async () => {
+    const result = await runLocalPlan((plan) => ({
+      success: false,
+      executionCompleted: true,
+      failedStage: 'VERIFICATION',
+      failureReason:
+        'تعذر إعلان نجاح كامل: تعذر إثبات الاتصال الخارجي (Ping): لم يُحدد هدف فحص خارجي صريح — إثبات الإنترنت يبقى UNKNOWN.',
+      executedStages: [
+        { stage: 'PRE_BACKUP', status: 'SUCCESS', timestamp: new Date().toISOString() },
+        { stage: 'WAN', status: 'VERIFIED', timestamp: new Date().toISOString() },
+      ],
+      verification: partialVerificationFor(plan),
+    }));
+
+    const { operation, prisma, deviceWritesBeforeExecute } = result;
+
+    // EXECUTION record: a missing internet proof is NOT an execution failure.
+    expect(operation.status).toBe('COMPLETED');
+    expect(operation.failureReason ?? null).toBeNull();
+    expect(operation.progressPercent).toBe(100);
+
+    // VERIFICATION record: the honest partial verdict, clamped by the gate —
+    // a `success:false` report can never be persisted as VERIFIED_READY.
+    const v = operation.verificationResult as any;
+    expect(v.overallStatus).toBe('PARTIALLY_VERIFIED');
+    expect(v.pingStatus).toBe('UNKNOWN');
+    expect(v.internetReachable).toBe(false);
+
+    // The device is never promoted: readiness was not fully proven.
+    const deviceWrites = prisma.mikroTikDevice.update.mock.calls.slice(deviceWritesBeforeExecute);
+    expect(deviceWrites).toHaveLength(0);
+
+    // The execution record (steps) was still written from the stage log.
+    const stepStatuses = prisma.provisioningStep.update.mock.calls.map(
+      (c: any) => c[0].data.status,
+    );
+    expect(stepStatuses.length).toBeGreaterThan(0);
+    expect(stepStatuses).not.toContain('FAILED');
+  });
+
+  it('case 10: execution completed + proven internet (full report) ⇒ COMPLETED VERIFIED_READY with the device promoted', async () => {
+    const result = await runLocalPlan((plan) => ({
+      success: true,
+      executionCompleted: true,
+      executedStages: [
+        { stage: 'PRE_BACKUP', status: 'SUCCESS', timestamp: new Date().toISOString() },
+        { stage: 'WAN', status: 'VERIFIED', timestamp: new Date().toISOString() },
+      ],
+      verification: fullVerificationFor(plan),
+    }));
+
+    const { operation, prisma, deviceWritesBeforeExecute } = result;
+    expect(operation.status).toBe('COMPLETED');
+    expect(operation.failureReason ?? null).toBeNull();
+    const v = operation.verificationResult as any;
+    expect(v.overallStatus).toBe('VERIFIED_READY');
+    expect(v.pingStatus).toBe('VERIFIED');
+
+    // Both states agree → the device IS promoted to ONLINE.
+    const deviceWrites = prisma.mikroTikDevice.update.mock.calls.slice(deviceWritesBeforeExecute);
+    expect(deviceWrites.length).toBeGreaterThan(0);
+    expect(deviceWrites[deviceWrites.length - 1][0].data.isOnline).toBe(true);
+  });
+
+  it('case 11 (req: real failure stays FAILED): a FAILED stage in the client record beats an executionCompleted claim', async () => {
+    const result = await runLocalPlan((plan) => ({
+      success: false,
+      executionCompleted: true, // inconsistent claim — the stage record shows a failure
+      failedStage: 'EXECUTION',
+      failureReason: 'انقطع الاتصال بالراوتر أثناء التنفيذ.',
+      executedStages: [
+        { stage: 'PRE_BACKUP', status: 'SUCCESS', timestamp: new Date().toISOString() },
+        {
+          stage: 'EXECUTION',
+          status: 'FAILED',
+          error: 'failure: input does not match any value (4)',
+          timestamp: new Date().toISOString(),
+        },
+      ],
+      verification: partialVerificationFor(plan),
+    }));
+
+    // A real command failure keeps every fail-closed guarantee.
+    expectBlocked(result);
+    expect(String(result.operation.failureReason)).toContain('انقطع الاتصال');
+  });
+
+  it('case 12: executionCompleted claimed WITHOUT any verification report ⇒ claim rejected, FAILED with an explicit rejection reason', async () => {
+    const result = await runLocalPlan(() => ({
+      success: false,
+      executionCompleted: true,
+      executedStages: [
+        { stage: 'PRE_BACKUP', status: 'SUCCESS', timestamp: new Date().toISOString() },
+      ],
+      // verification intentionally omitted: an invalid report can never back
+      // an execution-completed claim either (fail-closed).
+    }));
+
+    expectBlocked(result);
+    const reason = String(result.operation.failureReason);
+    expect(reason).toContain('زُعم اكتمال تنفيذ الأوامر');
+    expect(reason).toContain('غير صالح');
   });
 });

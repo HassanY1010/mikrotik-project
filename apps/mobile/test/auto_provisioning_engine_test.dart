@@ -3,12 +3,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile/core/constants/api_endpoints.dart';
 import 'package:mobile/core/models/models.dart';
+import 'package:mobile/core/models/router_provisioning_models.dart';
 import 'package:mobile/core/network/api_client.dart';
 import 'package:mobile/core/providers.dart';
+import 'package:mobile/core/services/mikrotik_discovery_service.dart';
 import 'package:mobile/core/storage/local_storage.dart';
 import 'package:mobile/features/auto_provisioning/models/auto_provisioning_models.dart';
 import 'package:mobile/features/auto_provisioning/presentation/auto_provisioning_screen.dart';
 import 'package:mobile/features/auto_provisioning/services/auto_provisioning_service.dart';
+import 'package:mobile/features/auto_provisioning/widgets/provisioning_common_widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _MockRoutersNotifier extends RoutersNotifier {
@@ -17,6 +20,10 @@ class _MockRoutersNotifier extends RoutersNotifier {
 
   @override
   Future<List<RouterDeviceModel>> build() async => _routers;
+
+  // Session password pre-seeded → the LOCAL apply path never prompts.
+  @override
+  String? getSessionPassword(String deviceId) => 'lab-router-password';
 }
 
 class _MockSelectedRouterNotifier extends SelectedRouterNotifier {
@@ -35,6 +42,7 @@ class _FakeAutoProvisioningService extends AutoProvisioningService {
     required this.report,
     required this.preview,
     required super.apiClient,
+    this.applyResult,
   });
 
   @override
@@ -51,6 +59,25 @@ class _FakeAutoProvisioningService extends AutoProvisioningService {
     Map<String, dynamic> configPayload,
   ) async =>
       preview;
+
+  /// Terminal operation returned by the sync (LOCAL apply path). Captured
+  /// together with the payload so tests can assert what reached the backend.
+  AutoProvisionOperationModel? applyResult;
+  Map<String, dynamic>? lastApplyPayload;
+
+  @override
+  Future<AutoProvisionOperationModel> applyProvisioning(
+    String deviceId,
+    Map<String, dynamic> applyPayload, {
+    bool syncExecution = false,
+  }) async {
+    lastApplyPayload = applyPayload;
+    final result = applyResult;
+    if (result == null) {
+      throw StateError('applyProvisioning was not expected in this test.');
+    }
+    return result;
+  }
 
   @override
   Future<List<AutoProvisionOperationModel>> listOperations(String deviceId) async => [
@@ -73,6 +100,56 @@ class _FakeAutoProvisioningService extends AutoProvisioningService {
 
   @override
   Future<List<AutoProvisionBackupItem>> listBackups(String deviceId) async => const [];
+}
+
+/// LOCAL execution stub: returns a fixed [ProvisionApplyResult] and records
+/// what the screen passed in — especially `internetProbeTarget`, which must
+/// NEVER be defaulted by the app (the operator supplies it explicitly).
+class _FakeLocalDiscoveryService extends MikrotikDiscoveryService {
+  final ProvisionApplyResult result;
+  bool executed = false;
+  String? lastProbeTarget;
+
+  _FakeLocalDiscoveryService(this.result);
+
+  @override
+  Future<RouterDiscoverySnapshotModel> discoverLocally({
+    required String host,
+    required String username,
+    required String password,
+    int apiPort = 8728,
+    int restPort = 80,
+    String rosVersion = 'V7',
+    bool useSsl = false,
+  }) async =>
+      // No real network in widget tests: an empty local snapshot; the fake
+      // AutoProvisioningService supplies the actual discovery report.
+      const RouterDiscoverySnapshotModel(
+        interfaces: [],
+        ipAddresses: [],
+        bridges: [],
+        hotspotServers: [],
+      );
+
+  @override
+  Future<ProvisionApplyResult> executePlanLocally({
+    required String host,
+    int apiPort = 8728,
+    int restPort = 80,
+    required String username,
+    required String password,
+    required List<GeneratedCommandModel> commands,
+    required String rosVersion,
+    bool useSsl = false,
+    String? customBackupName,
+    String? customBackupPassword,
+    String? internetProbeTarget,
+    void Function(String stage, int current, int total)? onProgress,
+  }) async {
+    executed = true;
+    lastProbeTarget = internetProbeTarget;
+    return result;
+  }
 }
 
 void main() {
@@ -325,4 +402,236 @@ void main() {
     expect(find.textContaining('WIFI_QCOM'), findsOneWidget);
     expect(find.text('اسم الشبكة (SSID)'), findsOneWidget);
   });
+
+  // ===========================================================================
+  // EXECUTION vs VERIFICATION separation on the LOCAL apply path (req 1–4, 6)
+  // ===========================================================================
+
+  /// PRIVATE-IP router → the screen takes the direct LOCAL execution path
+  /// (Binary API on LAN), the only path where this split matters on-device.
+  RouterDeviceModel localRouter({String host = '192.168.88.1'}) =>
+      RouterDeviceModel(
+        id: 'dev-1',
+        name: 'راوتر المختبر',
+        host: host,
+        apiPort: 8728,
+        restPort: 443,
+        rosVersion: 'V7',
+        useSsl: false,
+        username: 'admin',
+        status: 'connected',
+      );
+
+  /// Drives screens 1 → 2 → 3 and confirms the apply dialog.
+  Future<void> navigateToApplyAndConfirm(WidgetTester tester) async {
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('متابعة لإعدادات البرمجة'));
+    await tester.tap(find.text('متابعة لإعدادات البرمجة'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('توليد ومعاينة خطة البرمجة'));
+    await tester.tap(find.text('توليد ومعاينة خطة البرمجة'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('تطبيق البرمجة الآن بأمان'));
+    await tester.tap(find.text('تطبيق البرمجة الآن بأمان'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('بدء التطبيق الآن'));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+    'LOCAL apply + verification-only gap (no internet target): NO execution-failure abort — syncs the split and renders the tri-state result',
+    (tester) async {
+      final fakeDiscovery = _FakeLocalDiscoveryService(
+        const ProvisionApplyResult(
+          success: false,
+          executionCompleted: true, // commands completed on the router
+          deviceId: '192.168.88.1',
+          deviceName: 'L009UiGS-RM',
+          failedStage: 'VERIFICATION',
+          failureReason:
+              'تعذر إثبات الاتصال الخارجي (Ping): لم يُحدد هدف فحص خارجي صريح.',
+          executedStages: [
+            ExecutedStageLogModel(
+              stage: 'PRE_BACKUP',
+              status: 'SUCCESS',
+              timestamp: '2026-12-21T00:00:00Z',
+            ),
+            ExecutedStageLogModel(
+              stage: 'WAN',
+              status: 'VERIFIED',
+              timestamp: '2026-12-21T00:00:05Z',
+            ),
+          ],
+          verification: ProvisionVerificationResultModel(
+            internetReachable: false,
+            wanConfigured: true,
+            defaultRouteActive: true,
+            hotspotOperational: true,
+            overallStatus: 'PARTIALLY_VERIFIED',
+            diagnosticsMessage:
+                'تعذر إعلان نجاح كامل: إثبات الإنترنت يبقى UNKNOWN دون فحص خارجي موثوق.',
+            pingStatus: 'UNKNOWN',
+            pingDetail: 'لم يُحدد هدف فحص خارجي صريح (وجهة اختبار الإنترنت).',
+          ),
+        ),
+      );
+
+      final fakeSvc = _FakeAutoProvisioningService(
+        report: makeReport(hasWifi: false),
+        preview: fakePreview,
+        apiClient: apiClient,
+        applyResult: AutoProvisionOperationModel(
+          id: 'op-local-gap',
+          deviceId: 'dev-1',
+          // EXECUTION state: COMPLETED (the commands ran), never FAILED.
+          status: 'COMPLETED',
+          template: 'CLEAN_SETUP',
+          progressPercent: 100,
+          totalSteps: 1,
+          totalCommands: 1,
+          succeededCommands: 1,
+          failedCommands: 0,
+          skippedCommands: 0,
+          // failureReason stays NULL → the banner falls back to the honest
+          // diagnostics message of the verification verdict.
+          failureReason: null,
+          verificationResult: const {
+            'overallStatus': 'PARTIALLY_VERIFIED',
+            'pingStatus': 'UNKNOWN',
+            'internetReachable': false,
+            'wanConfigured': true,
+            'defaultRouteActive': true,
+            'hotspotOperational': true,
+            'diagnosticsMessage':
+                'تعذر إعلان نجاح كامل: إثبات الإنترنت يبقى UNKNOWN دون فحص خارجي موثوق.',
+          },
+          steps: const [],
+          commandLogs: const [],
+          backups: const [],
+        ),
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            localStorageProvider.overrideWithValue(storage),
+            routersProvider.overrideWith(() => _MockRoutersNotifier([localRouter()])),
+            selectedRouterIdProvider.overrideWith(() => _MockSelectedRouterNotifier('dev-1')),
+            autoProvisioningServiceProvider.overrideWithValue(fakeSvc),
+            mikrotikDiscoveryServiceProvider.overrideWithValue(fakeDiscovery),
+          ],
+          child: MaterialApp(
+            home: AutoProvisioningScreen(initialRouter: localRouter()),
+          ),
+        ),
+      );
+
+      await navigateToApplyAndConfirm(tester);
+
+      // The LOCAL execution ran, with NO default internet destination.
+      expect(fakeDiscovery.executed, isTrue);
+      expect(
+        fakeDiscovery.lastProbeTarget,
+        isNull,
+        reason: 'the app must never invent an internet test destination',
+      );
+
+      // The sync payload carries the split explicitly (execution vs verdict).
+      expect(fakeSvc.lastApplyPayload?['executionMode'], 'LOCAL');
+      final clientRes =
+          fakeSvc.lastApplyPayload?['clientExecutionResult'] as Map<String, dynamic>?;
+      expect(clientRes, isNotNull);
+      expect(clientRes!['success'], isFalse, reason: 'the verdict stays partial');
+      expect(clientRes['executionCompleted'], isTrue, reason: 'the execution record is carried to the backend');
+
+      // NO red execution-failure banner («تنبيه») — the flow did not abort.
+      expect(find.text('تنبيه'), findsNothing);
+
+      // The tri-state result screen rendered with the honest partial verdict.
+      expect(find.textContaining('النتيجة النهائية'), findsOneWidget);
+      expect(find.text('الإنترنت غير مثبتة (بلا فحص خارجي)'), findsOneWidget);
+      expect(find.text('بوابة المسار غير مفحوصة'), findsOneWidget);
+      // Banner message = diagnostics (failureReason is null), never a
+      // command-failure wording.
+      expect(find.textContaining('إثبات الإنترنت يبقى UNKNOWN'), findsOneWidget);
+
+      // The result banner shows the COMPLETED (execution) state…
+      final banner =
+          tester.widget<ProvisioningAlertBanner>(find.byType(ProvisioningAlertBanner));
+      expect(banner.icon, Icons.check_circle_outline_rounded);
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  testWidgets(
+    'LOCAL apply + REAL command failure: still aborts with the red «تنبيه» banner and never reaches the result screen (req 6)',
+    (tester) async {
+      final fakeDiscovery = _FakeLocalDiscoveryService(
+        const ProvisionApplyResult(
+          success: false,
+          executionCompleted: false, // no completion claim on a real failure
+          deviceId: '192.168.88.1',
+          deviceName: 'L009UiGS-RM',
+          failedStage: 'IP_POOL',
+          failureReason: 'failure: input does not match any value (4)',
+          executedStages: [
+            ExecutedStageLogModel(
+              stage: 'IP_POOL',
+              status: 'FAILED',
+              error: 'failure: input does not match any value (4)',
+              timestamp: '2026-12-21T00:00:00Z',
+            ),
+          ],
+          verification: ProvisionVerificationResultModel(
+            internetReachable: false,
+            wanConfigured: false,
+            defaultRouteActive: false,
+            hotspotOperational: false,
+            overallStatus: 'VERIFICATION_FAILED',
+            diagnosticsMessage: 'توقفت العملية قبل إكمال التحقق.',
+            pingStatus: 'UNKNOWN',
+          ),
+        ),
+      );
+
+      final fakeSvc = _FakeAutoProvisioningService(
+        report: makeReport(hasWifi: false),
+        preview: fakePreview,
+        apiClient: apiClient,
+        // No applyResult: the flow must fail BEFORE any sync happens.
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            localStorageProvider.overrideWithValue(storage),
+            routersProvider.overrideWith(() => _MockRoutersNotifier([localRouter()])),
+            selectedRouterIdProvider.overrideWith(() => _MockSelectedRouterNotifier('dev-1')),
+            autoProvisioningServiceProvider.overrideWithValue(fakeSvc),
+            mikrotikDiscoveryServiceProvider.overrideWithValue(fakeDiscovery),
+          ],
+          child: MaterialApp(
+            home: AutoProvisioningScreen(initialRouter: localRouter()),
+          ),
+        ),
+      );
+
+      await navigateToApplyAndConfirm(tester);
+
+      expect(fakeDiscovery.executed, isTrue);
+      // A real failure aborts BEFORE the sync — no payload was ever sent.
+      expect(fakeSvc.lastApplyPayload, isNull);
+
+      // Red «تنبيه» banner carrying the REAL command failure reason.
+      expect(find.text('تنبيه'), findsOneWidget);
+      expect(
+        find.textContaining('failure: input does not match any value (4)'),
+        findsOneWidget,
+      );
+      // The result screen (tri-state verdict) is never shown for a real failure.
+      expect(find.textContaining('النتيجة النهائية'), findsNothing);
+      expect(find.text('الإنترنت غير مثبتة (بلا فحص خارجي)'), findsNothing);
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
 }

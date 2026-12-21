@@ -71,5 +71,14 @@ export class ProvisionApplyDto extends ProvisionPreviewDto {
   })
   @IsOptional()
   planToken?: any;
+
+  @ApiPropertyOptional({
+    description:
+      'Explicit external IPv4 "internet test destination" used as the ONLY evidence of internet availability (public address only, never defaulted by the server). When omitted, the internet verdict stays UNKNOWN and no VERIFIED_READY can be declared for plans that require internet proof.',
+  })
+  @IsString()
+  @IsOptional()
+  @MaxLength(64)
+  internetProbeTarget?: string;
 }
 

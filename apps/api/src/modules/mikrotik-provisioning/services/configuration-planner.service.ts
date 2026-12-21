@@ -3,6 +3,7 @@ import * as crypto from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
 import { PlanSigningService } from '../../../core/security/signing.service';
 import { resolveActiveDefaultRoutesEgress } from '../utils/topology-helpers.util';
+import { SMART_RESOURCE_DEFAULTS } from '../constants/resource-identity';
 import type { AutoProvisionConfigDto } from '../dto/auto-provisioning.dto';
 import type {
   AutoProvisioningPlan,
@@ -83,6 +84,9 @@ export class ConfigurationPlannerService {
     let nextCmdOrder = 1;
     // Fail-closed resource resolution issues collected by the adapters.
     const resolutionIssues: ResourceResolutionIssue[] = [];
+    // Non-blocking reuse decisions collected by the adapters (a resource
+    // functionally matched under a DIFFERENT name) — surfaced as INFO only.
+    const resourceNotices: string[] = [];
 
     const pushStage = (params: {
       stepOrder: number;
@@ -187,7 +191,14 @@ export class ConfigurationPlannerService {
     };
 
     const bridgeName = (config.lan.bridgeName || 'bridge-hotspot').trim();
-    const adapterCtx = { config, discovery, capabilities, startOrder: nextCmdOrder, resolutionIssues };
+    const adapterCtx = {
+      config,
+      discovery,
+      capabilities,
+      startOrder: nextCmdOrder,
+      resolutionIssues,
+      resourceNotices,
+    };
 
     // 1. WAN
     pushStage({
@@ -241,6 +252,9 @@ export class ConfigurationPlannerService {
     });
 
     // 4. DHCP
+    const dhcpServerDisplayName = (
+      config.lan.dhcpServerName || SMART_RESOURCE_DEFAULTS.DHCP_SERVER_NAME
+    ).trim();
     pushStage({
       stepOrder: 4,
       stage: 'DHCP',
@@ -249,8 +263,8 @@ export class ConfigurationPlannerService {
       dependsOn: ['IP_ADDRESSING'],
       preconditions: ['تعين عنوان البوابة على الجسر'],
       requiredCapabilities: [],
-      expectedResult: 'تشغيل خادم dhcp-sudafi بدون أخطاء.',
-      validationRule: 'التحقق من حالة dhcp-sudafi مفعّل على الجسر.',
+      expectedResult: `تشغيل خادم DHCP (${dhcpServerDisplayName}) بدون أخطاء.`,
+      validationRule: `التحقق من حالة خادم DHCP (${dhcpServerDisplayName}) مفعّل على الجسر.`,
       rollbackAction: 'حذف الشبكة وخادم DHCP والـ Pool المنشأة.',
       riskLevel: 'LOW',
       currentItems: discovery.dhcpServers.map((s) => `DHCP Server: ${s.name}@${s.interface}`),
@@ -426,6 +440,18 @@ export class ConfigurationPlannerService {
     }
     for (const mw of managementSafety.warnings) {
       warnings.push({ code: 'MANAGEMENT_NOTICE', severity: 'WARNING', message: mw });
+    }
+    // Reuse decisions are never blocks and never silent: each one becomes an
+    // INFO warning naming the resource that was adopted (possibly under a
+    // different name) so the operator sees exactly what the plan will reuse.
+    for (const notice of resourceNotices) {
+      warnings.push({
+        code: 'RESOURCE_REUSED',
+        severity: 'INFO',
+        message: notice,
+        suggestedAction:
+          'لا يلزم إجراء — المورد موجود ومطابق وظيفياً وسيُعاد استخدامه كما هو دون تعديل أو حذف.',
+      });
     }
     for (const cw of capabilities.warnings) {
       warnings.push({ code: 'CAPABILITY_NOTICE', severity: 'INFO', message: cw });

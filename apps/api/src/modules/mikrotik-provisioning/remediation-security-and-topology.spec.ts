@@ -634,6 +634,9 @@ function makeApplyDto(
     createPreBackup: true,
     executionMode: 'CLOUD',
     planToken,
+    // وجهة اختبار الإنترنت يزوّدها المشغّل صراحةً (ليست قيمة افتراضية) —
+    // بدونها يبقى إثبات الإنترنت UNKNOWN في مسار السحابة.
+    internetProbeTarget: '9.9.9.9',
     ...overrides,
   } as StartAutoProvisioningDto;
 }

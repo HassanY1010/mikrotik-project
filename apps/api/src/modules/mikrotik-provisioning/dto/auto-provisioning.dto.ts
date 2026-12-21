@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
+import { SMART_RESOURCE_DEFAULTS } from '../constants/resource-identity';
 import {
   ArrayMaxSize,
   IsArray,
@@ -203,21 +204,21 @@ export class WirelessProvisionConfigDto {
 }
 
 export class HotspotProvisionConfigDto {
-  @ApiPropertyOptional({ default: 'hs-sudafi' })
+  @ApiPropertyOptional({ default: SMART_RESOURCE_DEFAULTS.HOTSPOT_SERVER_NAME })
   @IsString()
   @IsOptional()
   @MaxLength(48)
   @Matches(SAFE_IDENTIFIER_REGEX)
   serverName?: string;
 
-  @ApiPropertyOptional({ default: 'hsp-server-sudafi' })
+  @ApiPropertyOptional({ default: SMART_RESOURCE_DEFAULTS.HOTSPOT_PROFILE_NAME })
   @IsString()
   @IsOptional()
   @MaxLength(48)
   @Matches(SAFE_IDENTIFIER_REGEX)
   serverProfileName?: string;
 
-  @ApiPropertyOptional({ default: 'hsp-sudafi' })
+  @ApiPropertyOptional({ default: SMART_RESOURCE_DEFAULTS.USER_PROFILE_NAME })
   @IsString()
   @IsOptional()
   @MaxLength(48)
@@ -469,6 +470,15 @@ export class StartAutoProvisioningDto extends AutoProvisionConfigDto {
   @IsObject()
   @IsOptional()
   clientExecutionResult?: Record<string, unknown>;
+
+  @ApiPropertyOptional({
+    description:
+      'Explicit external IPv4 "internet test destination" used as the ONLY evidence of internet availability (public address only, never defaulted by the server). When omitted, the internet verdict stays UNKNOWN and no VERIFIED_READY can be declared for plans that require internet proof.',
+  })
+  @IsString()
+  @IsOptional()
+  @MaxLength(64)
+  internetProbeTarget?: string;
 }
 
 export class CreateProvisionBackupDto {

@@ -65,6 +65,10 @@ class _AutoProvisioningScreenState extends ConsumerState<AutoProvisioningScreen>
   final _rateLimitCtrl = TextEditingController(text: '2M/5M');
   final _identityCtrl = TextEditingController();
 
+  // EXPLICIT internet test destination (optional, never defaulted): the only
+  // evidence used to prove internet availability after provisioning.
+  final _internetProbeCtrl = TextEditingController();
+
   // Security Policies
   bool _antiTethering = true;
   bool _clientIsolation = true;
@@ -106,6 +110,7 @@ class _AutoProvisioningScreenState extends ConsumerState<AutoProvisioningScreen>
     _hsDnsNameCtrl.dispose();
     _rateLimitCtrl.dispose();
     _identityCtrl.dispose();
+    _internetProbeCtrl.dispose();
     super.dispose();
   }
 
@@ -411,6 +416,13 @@ class _AutoProvisioningScreenState extends ConsumerState<AutoProvisioningScreen>
       payload['confirmPlan'] = true;
       payload['createPreBackup'] = _createPreBackup;
       payload['executionMode'] = 'CLOUD';
+      // Explicit internet test destination — sent only when the operator
+      // actually typed one. Never defaulted: empty means the backend keeps
+      // the internet verdict at UNKNOWN.
+      final probeTarget = _internetProbeCtrl.text.trim();
+      if (probeTarget.isNotEmpty) {
+        payload['internetProbeTarget'] = probeTarget;
+      }
       if (_preview?.planToken != null) {
         payload['planToken'] = _preview!.planToken;
       }
@@ -535,9 +547,18 @@ class _AutoProvisioningScreenState extends ConsumerState<AutoProvisioningScreen>
           commands: commands,
           rosVersion: currentRouter.rosVersion,
           useSsl: currentRouter.useSsl,
+          internetProbeTarget: _internetProbeCtrl.text.trim().isEmpty
+              ? null
+              : _internetProbeCtrl.text.trim(),
         );
 
-        if (!localResult.success) {
+        // Execution vs verification are separate outcomes: only a REAL command
+        // failure (no `executionCompleted`) aborts here as an execution error.
+        // A verification-only gap (commands done, internet proof UNKNOWN
+        // because no explicit test destination was set) must NOT throw — it
+        // syncs to the backend and renders the tri-state result screen with
+        // an explicit "execution completed / internet not proven" verdict.
+        if (localResult.isExecutionFailure) {
           throw Exception(localResult.failureReason ?? 'فشل تطبيق البرمجة على الراوتر.');
         }
 
@@ -1213,6 +1234,22 @@ class _AutoProvisioningScreenState extends ConsumerState<AutoProvisioningScreen>
           ),
         ),
         ProvisioningSectionCard(
+          title: 'فحص جاهزية الإنترنت',
+          subtitle: 'إثبات الوصول للإنترنت يتطلب وجهة اختبار خارجية صريحة — بلا قيمة افتراضية',
+          icon: Icons.public,
+          child: TextField(
+            controller: _internetProbeCtrl,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(
+              labelText: 'وجهة اختبار الإنترنت (اختياري)',
+              hintText: 'عنوان IPv4 عام تتحكم به تُرسله للراوتر عند الفحص',
+              helperMaxLines: 3,
+              helperText:
+                  'يُستخدم كدليل وحيد على وصول الإنترنت. بدونه (أو بعنوان خاص/غير صالح) يبقى إثبات الإنترنت UNKNOWN ولا يُعلن النجاح الكامل لخطط الاتصال.',
+            ),
+          ),
+        ),
+        ProvisioningSectionCard(
           title: 'جسر المشتركين وعنونة LAN',
           subtitle: 'يتم تصفية المنافذ الفيزيائية من قدرات الجهاز المكتشفة فقط',
           icon: Icons.hub_outlined,
@@ -1429,6 +1466,28 @@ class _AutoProvisioningScreenState extends ConsumerState<AutoProvisioningScreen>
             color: context.roseColor,
             icon: Icons.gpp_bad_outlined,
           ),
+        // Resource decisions on the face of the preview: reuse of an
+        // existing compatible resource (possibly under a different name),
+        // explicit conflicts, and unknown-discovery blocks — every decision
+        // the planner made about resources that already exist is visible
+        // here, never silent.
+        if (p.warnings.isNotEmpty)
+          ProvisioningSectionCard(
+            title: 'قرارات الموارد (${p.warnings.length})',
+            icon: Icons.rule_rounded,
+            accentColor: context.amberColor,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: p.warnings
+                  .map(
+                    (w) => Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Text('• $w', style: const TextStyle(fontSize: 12)),
+                    ),
+                  )
+                  .toList(),
+            ),
+          ),
         if (p.wanConfirmationRequired)
           ProvisioningSectionCard(
             title: 'تأكيد اختيار واجهة WAN',
@@ -1614,6 +1673,10 @@ class _AutoProvisioningScreenState extends ConsumerState<AutoProvisioningScreen>
 
     final v = op.verificationResult ?? const <String, dynamic>{};
     final overallStatus = v['overallStatus']?.toString() ?? op.status;
+    // Tri-state verdicts shown side by side: INTERNET (explicit external
+    // probe) and GATEWAY (first-hop diagnostic) are never conflated.
+    final internetState = v['pingStatus']?.toString() ?? 'UNKNOWN';
+    final gatewayState = v['gatewayPingStatus']?.toString() ?? 'UNKNOWN';
     final backupList = op.backups.isNotEmpty ? op.backups : _deviceBackups;
 
     return Column(
@@ -1643,8 +1706,26 @@ class _AutoProvisioningScreenState extends ConsumerState<AutoProvisioningScreen>
                 color: v['defaultRouteActive'] == true ? context.emeraldColor : context.amberColor,
               ),
               ProvisioningStatusPill(
-                label: v['internetReachable'] == true ? 'الإنترنت يعمل (Ping OK)' : 'لا استجابة Ping خارجية',
-                color: v['internetReachable'] == true ? context.emeraldColor : context.amberColor,
+                label: internetState == 'VERIFIED'
+                    ? 'الإنترنت مثبتة (فحص خارجي)'
+                    : internetState == 'FAILED'
+                        ? 'الفحص الخارجي لم يستجب'
+                        : 'الإنترنت غير مثبتة (بلا فحص خارجي)',
+                color: internetState == 'VERIFIED'
+                    ? context.emeraldColor
+                    : internetState == 'FAILED'
+                        ? context.roseColor
+                        : context.amberColor,
+              ),
+              ProvisioningStatusPill(
+                label: gatewayState == 'VERIFIED'
+                    ? 'بوابة المسار تستجيب'
+                    : gatewayState == 'FAILED'
+                        ? 'بوابة المسار لم تستجب'
+                        : 'بوابة المسار غير مفحوصة',
+                color: gatewayState == 'VERIFIED'
+                    ? context.emeraldColor
+                    : context.amberColor,
               ),
               ProvisioningStatusPill(
                 label: v['hotspotOperational'] == true ? 'خادم Hotspot نشط' : 'Hotspot متوقف',

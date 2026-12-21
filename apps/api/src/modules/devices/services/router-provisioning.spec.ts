@@ -314,6 +314,10 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
         profileName: 'hsp-sudafi',
         dnsName: 'login.sudafi.net',
       },
+      // وجهة اختبار الإنترنت يزوّدها المشغّل صراحةً في هذه الحالة (ليست قيمة
+      // افتراضية في الكود) — بدونها يبقى إثبات الإنترنت UNKNOWN ولا يُعلن
+      // النجاح الكامل لخطة اتصال.
+      internetProbeTarget: '9.9.9.9',
     };
 
     it('should block execution if cleanSetupConfirmed is missing on in-use router', async () => {
@@ -569,6 +573,9 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
         allowOverwrite: true,
         wan: { interface: 'ether1', mode: 'DHCP' },
         lan: { memberInterfaces: ['ether3'], gatewayIp: '10.5.50.1/24' },
+        // المشغّل حدّد وجهة اختبار صراحةً؛ الفحص الخارجي يفشل فيها هنا
+        // (المحاكي يرفض كل الضوابط) — الإنترنت لا يُثبت أبداً.
+        internetProbeTarget: '9.9.9.9',
       };
 
       const result = await service.apply('tenant-001', 'dev-001', applyDto, 'user-01');
@@ -814,6 +821,8 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
           antiTethering: true,
           protectManagementAccess: true,
         },
+        // وجهة اختبار الإنترنت يزوّدها المشغّل صراحةً (ليست قيمة افتراضية).
+        internetProbeTarget: '9.9.9.9',
       };
 
       const result = await service.apply('tenant-001', 'dev-001', applyDto, 'user-admin');
@@ -1191,6 +1200,8 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
           profileName: 'hsp-sudafi',
           defaultRateLimit: '2M/5M',
         },
+        // وجهة اختبار الإنترنت يزوّدها المشغّل صراحةً (ليست قيمة افتراضية).
+        internetProbeTarget: '9.9.9.9',
       };
 
       const result = await service.apply('tenant-001', 'dev-001', applyDto, 'user-admin');
@@ -1262,6 +1273,8 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
           profileName: 'hsp-sudafi',
           defaultRateLimit: '2M/5M',
         },
+        // وجهة اختبار الإنترنت يزوّدها المشغّل صراحةً (ليست قيمة افتراضية).
+        internetProbeTarget: '9.9.9.9',
       };
 
       const result = await service.apply('tenant-001', 'dev-001', applyDto, 'user-admin');
@@ -1434,6 +1447,8 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
           defaultRateLimit: '2M/5M',
           htmlDirectory: 'hotspot',
         },
+        // وجهة اختبار الإنترنت يزوّدها المشغّل صراحةً (ليست قيمة افتراضية).
+        internetProbeTarget: '9.9.9.9',
       };
 
       const result = await service.apply('tenant-001', 'dev-001', applyDto, 'user-admin');
@@ -6413,6 +6428,167 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
 
       expect(preview.generatedCommands.some((c) => c.command.includes('/ip/hotspot/profile/add'))).toBe(false);
       expect(preview.canProceed).toBe(false);
+    });
+  });
+
+  // =========================================================================
+  // Problem 1 — LOCAL success gate invariants: success ↔ overallStatus.
+  // The API may NEVER return success:false while declaring VERIFIED_READY;
+  // an unproven gate (Ping / WAN) downgrades the status to
+  // PARTIALLY_VERIFIED with a SPECIFIC reason that names the missing
+  // evidence (never the old generic sentence, never hiding diagnostics).
+  // =========================================================================
+  describe('20. LOCAL success gate invariants (success ↔ overallStatus)', () => {
+    // Each apply() below is a distinct session: the engine's replay guard
+    // rejects a second apply of an already-applied session key.
+    let gateSessionSeq = 0;
+    const localSnapshot = {
+      resource: { version: '7.16.2', uptime: '1h' },
+      interfaces: [
+        { name: 'ether1', type: 'ether' },
+        { name: 'ether2', type: 'ether' },
+      ],
+      bridges: [],
+      bridgePorts: [],
+      ipAddresses: [{ id: '*1', address: '192.168.88.1/24', interface: 'ether1' }],
+      hotspotServers: [],
+    };
+
+    const localApplyDto = (
+      verification: Record<string, unknown>,
+      opts: { clientSuccess?: boolean; sessionId?: string } = {},
+    ): any => ({
+      template: 'CLEAN_SETUP',
+      cleanSetupConfirmed: true,
+      allowOverwrite: true,
+      wan: { interface: 'ether1', mode: 'DHCP' },
+      lan: { bridgeName: 'bridge-hotspot', memberInterfaces: ['ether2'], gatewayIp: '10.5.50.1/24' },
+      hotspot: { serverName: 'hs-sudafi', profileName: 'hsp-sudafi', dnsName: 'login.sudafi.net' },
+      executionMode: 'LOCAL',
+      sessionId: opts.sessionId ?? `gate-${++gateSessionSeq}`,
+      snapshot: localSnapshot,
+      discoveredAt: new Date().toISOString(),
+      clientExecutionResult: {
+        success: opts.clientSuccess ?? true,
+        backupFilename: 'pre-sudafi-backup.backup',
+        executedStages: [
+          { stage: 'PRE_BACKUP', status: 'SUCCESS', timestamp: new Date().toISOString() },
+        ],
+        verification,
+      },
+    });
+
+    const provenVerification = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+      internetReachable: true,
+      wanConfigured: true,
+      defaultRouteActive: true,
+      hotspotOperational: true,
+      securityPoliciesVerified: true,
+      pingPacketsReceived: 3,
+      overallStatus: 'VERIFIED_READY',
+      diagnosticsMessage: 'تم التحقق الفعلي من جاهزية الراوتر.',
+      ...overrides,
+    });
+
+    it('proven gates (success:true + VERIFIED_READY + Ping/WAN proven) → full success with VERIFIED_READY', async () => {
+      const result = await service.apply(
+        'tenant-001',
+        'dev-001',
+        localApplyDto(provenVerification()),
+        'user-001',
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.verification.overallStatus).toBe('VERIFIED_READY');
+      expect(result.failureReason).toBeUndefined();
+    });
+
+    it('success:true + VERIFIED_READY but Ping NOT proven (internetReachable:false) → success:false + PARTIALLY_VERIFIED + a reason naming the ping gap', async () => {
+      const result = await service.apply(
+        'tenant-001',
+        'dev-001',
+        localApplyDto(provenVerification({ internetReachable: false, pingPacketsReceived: 0 })),
+        'user-001',
+      );
+
+      // The prohibited combination can no longer be emitted.
+      expect(result.success).toBe(false);
+      expect(result.verification.overallStatus).toBe('PARTIALLY_VERIFIED');
+      expect(result.verification.overallStatus).not.toBe('VERIFIED_READY');
+      // Specific reason: names the missing evidence AND keeps diagnostics visible.
+      expect(result.failureReason).toContain('فحص الاتصال الخارجي (Ping)');
+      expect(result.failureReason).toContain('تم التحقق الفعلي من جاهزية الراوتر.');
+      expect(result.failureReason).not.toBe(
+        'فشل التحقق الفعلي من إمكانية الوصول إلى الإنترنت أو الهوتسبوت بعد البرمجة.',
+      );
+      expect(result.failedStage).toBe('ROUTER_VERIFICATION');
+    });
+
+    it('success:true + VERIFIED_READY but WAN NOT proven → success:false + PARTIALLY_VERIFIED + a reason naming the WAN gap', async () => {
+      const result = await service.apply(
+        'tenant-001',
+        'dev-001',
+        localApplyDto(provenVerification({ wanConfigured: false })),
+        'user-001',
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.verification.overallStatus).toBe('PARTIALLY_VERIFIED');
+      expect(result.failureReason).toContain('WAN');
+      expect(result.failureReason).toContain('غير مؤكد');
+    });
+
+    it('client reports failure while declaring VERIFIED_READY → the response never declares VERIFIED_READY', async () => {
+      const result = await service.apply(
+        'tenant-001',
+        'dev-001',
+        localApplyDto(provenVerification(), { clientSuccess: false }),
+        'user-001',
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.verification.overallStatus).not.toBe('VERIFIED_READY');
+      expect(result.verification.overallStatus).toBe('PARTIALLY_VERIFIED');
+      expect(result.failureReason).toBeTruthy();
+    });
+
+    it('no verification report at all → VERIFICATION_FAILED, never a success, with an explanatory reason', async () => {
+      const dto = localApplyDto({});
+      delete dto.clientExecutionResult.verification;
+
+      const result = await service.apply('tenant-001', 'dev-001', dto, 'user-001');
+
+      expect(result.success).toBe(false);
+      expect(result.verification.overallStatus).toBe('VERIFICATION_FAILED');
+      expect(result.failureReason).toBeTruthy();
+    });
+
+    it('invariant sweep: no LOCAL response may ever pair success:false with VERIFIED_READY', async () => {
+      const cases: Array<Record<string, unknown>> = [
+        provenVerification(),
+        provenVerification({ internetReachable: false }),
+        provenVerification({ wanConfigured: false }),
+        provenVerification({ internetReachable: false, wanConfigured: false }),
+        provenVerification({ overallStatus: 'PARTIALLY_VERIFIED' }),
+        provenVerification({ overallStatus: 'VERIFICATION_FAILED', internetReachable: false }),
+        provenVerification({ overallStatus: 'VERIFIED_READY' }),
+      ];
+      for (const verification of cases) {
+        for (const clientSuccess of [true, false]) {
+          const result = await service.apply(
+            'tenant-001',
+            'dev-001',
+            localApplyDto(verification, { clientSuccess }),
+            'user-001',
+          );
+          if (result.success === false) {
+            expect(result.verification.overallStatus).not.toBe('VERIFIED_READY');
+          }
+          if (result.success === true) {
+            expect(result.verification.overallStatus).toBe('VERIFIED_READY');
+          }
+        }
+      }
     });
   });
 

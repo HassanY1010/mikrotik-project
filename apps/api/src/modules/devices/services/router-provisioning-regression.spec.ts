@@ -40,8 +40,12 @@ import {
  * 12  خطة موقّعة على عنوان آخر ⇒ منع التنفيذ (PLAN_HOST_MISMATCH)
  * 13  تطابق كامل بعد التنفيذ ⇒ VERIFIED + success=true (الضابط الإيجابي)
  * 14  تكافؤ Flutter/API + REST/Binary في قراءة الصفوف وفي بوابات النجاح
+ * 15  البوابة تصلح والفحص الخارجي يفشل ⇒ لا نجاح كاذب (البوابة ليست دليلاً على الإنترنت)
+ * 16  الإنترنت مثبت بالفحص الخارجي وفشل فحص البوابة ⇒ نجاح كامل وملاحظة بوابة فقط
+ * 17  بلا وجهة اختبار خارجية صريحة ⇒ UNKNOWN ولا VERIFIED_READY أبداً
+ * 18  وجهة اختبار خاصة أو اسم نطاق ⇒ رفض و UNKNOWN (لا نجاح ولا فشل مؤكد)
  */
-describe('RouterProvisioningService — Provisioning Reliability Regression (14 بنداً)', () => {
+describe('RouterProvisioningService — Provisioning Reliability Regression (18 بنداً)', () => {
   let service: RouterProvisioningService;
 
   const mockEncryptionService = {
@@ -132,6 +136,9 @@ describe('RouterProvisioningService — Provisioning Reliability Regression (14 
       profileName: 'hsp-sudafi',
       dnsName: 'login.sudafi.net',
     },
+    // وجهة اختبار الإنترنت يزوّدها المشغّل صراحةً (ليست قيمة افتراضية) —
+    // بدونها يبقى إثبات الإنترنت UNKNOWN ولا يُعلن VERIFIED_READY.
+    internetProbeTarget: '9.9.9.9',
   };
 
   /** خطة WAN ثابتة — تُستخدم لاختبار عنوان WAN والمسار الافتراضي حرفياً. */
@@ -691,6 +698,89 @@ describe('RouterProvisioningService — Provisioning Reliability Regression (14 
     }
     for (const state of nonSuccessStates) {
       expect(isSuccessState(state)).toBe(false);
+    }
+  });
+
+  it('البند 15: البوابة تصلح والفحص الخارجي يفشل ⇒ لا نجاح كاذب (البوابة ليست دليلاً على الإنترنت)', async () => {
+    // فشل يستهدف الوجهة الخارجية وحدها — القفزة الأولى (البوابة) سليمة.
+    mockMikrotikClient.pingHost = jest.fn().mockImplementation(async (host: string) =>
+      host === '9.9.9.9'
+        ? { host, packetsSent: 3, packetsReceived: 0, packetLossPercent: 100, isReachable: false }
+        : { host, packetsSent: 3, packetsReceived: 3, packetLossPercent: 0, avgRttMs: 5, isReachable: true },
+    );
+    useFakeRouter();
+
+    const result = await apply();
+
+    // إعدادات الراوتر مثبتة بالقراءة، لكن إثبات الإنترنت فشل فعلياً.
+    expect(checkStarting(result, 'DHCP_CLIENT:')?.state).toBe('VERIFIED');
+    expect(result.verification.pingStatus).toBe('FAILED');
+    expect(result.verification.internetReachable).toBe(false);
+    // البوابة تصلح (GATEWAY_REACHABLE) ولا تُعلَّم كنجاح إنترنت.
+    expect(result.verification.gatewayPingStatus).toBe('VERIFIED');
+    expect(result.verification.gatewayReachable).toBe(true);
+
+    expect(result.success).toBe(false);
+    expect(result.failedStage).toBe('VERIFICATION');
+    expect(result.verification.overallStatus).toBe('PARTIALLY_VERIFIED');
+    expect(result.verification.overallStatus).not.toBe('VERIFIED_READY');
+    const diag = result.verification.diagnosticsMessage;
+    expect(diag).toContain('تعذر إعلان نجاح كامل');
+    expect(diag).toContain('فحص الاتصال الخارجي (Ping) فشل');
+    expect(diag).not.toContain('تمت قراءة الحالة الفعلية');
+  });
+
+  it('البند 16: الإنترنت مثبت بالفحص الخارجي وفشل فحص البوابة ⇒ نجاح كامل وملاحظة بوابة فقط', async () => {
+    // الوجهة الخارجية تستجيب؛ أي هدف آخر (أي البوابة) لا يستجيب.
+    mockMikrotikClient.pingHost = jest.fn().mockImplementation(async (host: string) =>
+      host === '9.9.9.9'
+        ? { host, packetsSent: 3, packetsReceived: 3, packetLossPercent: 0, avgRttMs: 12, isReachable: true }
+        : { host, packetsSent: 3, packetsReceived: 0, packetLossPercent: 100, isReachable: false },
+    );
+    useFakeRouter();
+
+    const result = await apply();
+
+    expect(result.success).toBe(true);
+    expect(result.failedStage).toBeUndefined();
+    expect(result.verification.overallStatus).toBe('VERIFIED_READY');
+    expect(result.verification.pingStatus).toBe('VERIFIED');
+    expect(result.verification.internetReachable).toBe(true);
+    // فشل البوابة مسجَّل كفحص بوابة فقط — لا يمنع النجاح ولا يُبلَّغ كفشل اتصال.
+    expect(result.verification.gatewayPingStatus).toBe('FAILED');
+    expect(result.verification.gatewayReachable).toBe(false);
+    const diag = result.verification.diagnosticsMessage;
+    expect(diag).toContain('GATEWAY_REACHABLE');
+    expect(diag).not.toContain('تعذر إعلان نجاح كامل');
+    expect(diag).not.toContain('فحص الاتصال الخارجي (Ping) فشل');
+  });
+
+  it('البند 17: بلا وجهة اختبار خارجية صريحة ⇒ إثبات الإنترنت UNKNOWN ولا VERIFIED_READY أبداً', async () => {
+    useFakeRouter();
+
+    const withoutTarget: ProvisionApplyDto = { ...baseDto };
+    delete (withoutTarget as { internetProbeTarget?: string }).internetProbeTarget;
+    const result = await apply(withoutTarget);
+
+    expect(result.verification.pingStatus).toBe('UNKNOWN');
+    expect(result.verification.internetReachable).toBe(false);
+    expect(result.success).toBe(false);
+    expect(result.failedStage).toBe('VERIFICATION');
+    expect(result.verification.overallStatus).not.toBe('VERIFIED_READY');
+    expect(result.verification.diagnosticsMessage).toContain('تعذر إثبات الاتصال الخارجي (Ping)');
+    expect(result.verification.diagnosticsMessage).not.toContain('تمت قراءة الحالة الفعلية');
+  });
+
+  it('البند 18: وجهة اختبار خاصة أو اسم نطاق ⇒ رفض و UNKNOWN (لا نجاح ولا فشل مؤكد)', async () => {
+    const invalidTargets = ['192.168.1.1', '10.0.0.8', '127.0.0.1', '100.64.0.9', 'example.com'];
+    for (const bad of invalidTargets) {
+      useFakeRouter();
+      const result = await apply({ ...baseDto, internetProbeTarget: bad });
+      // مرفوض كدليل على الوصول للإنترنت — يبقى UNKNOWN (لا VERIFIED ولا FAILED).
+      expect(result.verification.pingStatus).toBe('UNKNOWN');
+      expect(result.verification.internetReachable).toBe(false);
+      expect(result.success).toBe(false);
+      expect(result.verification.overallStatus).not.toBe('VERIFIED_READY');
     }
   });
 });
