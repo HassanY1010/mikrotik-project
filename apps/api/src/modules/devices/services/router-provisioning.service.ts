@@ -27,6 +27,7 @@ import {
   routerOsRangesEqual,
 } from '../../../core/mikrotik/ip-range.util';
 import { classifyRouterOsDuplicateError } from '../../../core/mikrotik/routeros-error.util';
+import { lintRouterosCliCommand, contractFor } from '@mikrotik-saas/shared-types';
 import { PrismaService } from '../../../core/database/prisma.service';
 import { MikrotikClientFactory } from '../../../core/mikrotik/mikrotik-client.factory';
 import { EncryptionService } from '../../../core/security/encryption.service';
@@ -39,6 +40,7 @@ import {
   RouterIpAddressItem,
   RouterBridgePortItem,
 } from '../../../core/mikrotik/interfaces/mikrotik-client.interface';
+import { OWNERSHIP_PROVENANCE_CONFIG_NAME } from '../../portal/hotspot-ownership.service';
 import { ProvisionPreviewDto } from '../dto/provision-preview.dto';
 import { ProvisionApplyDto } from '../dto/provision-apply.dto';
 import { DeviceStatus } from '@prisma/client';
@@ -1410,6 +1412,21 @@ export class RouterProvisioningService {
         ? verification
         : { ...verification, overallStatus: effectiveStatus };
 
+      // Alternative ownership provenance (comment markers are rejected by
+      // /ip/hotspot/profile and /ip/hotspot/add — see routeros-resource-contract).
+      // Gated PER RESOURCE on: an `/add` this run actually SENT and RouterOS
+      // ACCEPTED (COMMAND_ACCEPTED + exact `=name=` binding — adoption/update
+      // stages never qualify) + read back VERIFIED. A failed, adopted or
+      // unverified run records nothing (fail closed).
+      await this.persistOwnershipProvenance({
+        tenantId,
+        deviceId: device.id,
+        userId: _userId,
+        dto,
+        executedStages,
+        verification: responseVerification,
+      });
+
       // A specific reason always wins over any generic fallback; the generic
       // sentence can only appear when the client sent no reason at all AND no
       // gate gap / diagnostics message exists.
@@ -2583,6 +2600,18 @@ export class RouterProvisioningService {
           rateLimit: dto.hotspot?.defaultRateLimit || '2M/5M',
           sessionTimeout: validityStr,
         },
+      });
+
+      // Alternative ownership provenance for the Hotspot resources this run
+      // created (the RouterOS `comment` marker is unsupported on two of them).
+      // Per-resource gate: created by this run AND read back VERIFIED.
+      await this.persistOwnershipProvenance({
+        tenantId,
+        deviceId: device.id,
+        userId: _userId,
+        dto,
+        executedStages,
+        verification,
       });
 
       // Fetch fresh telemetry on completion so dashboard gauges are immediately populated
@@ -4838,7 +4867,13 @@ export class RouterProvisioningService {
       desiredSummary: `addr=${cleanIp}, dns=${dnsName}`,
       addCommand: {
         stage: 'HOTSPOT_PROFILE',
-        command: `/ip/hotspot/profile/add =name=${hsProfileName} =hotspot-address=${cleanIp} =dns-name=${dnsName} =html-directory=${htmlDir} =login-by=${loginBy} =use-radius=no =comment=SudaFi-Profile`,
+        // NO `=comment=` here on purpose. The customer's RouterOS rejected
+        // `unknown parameter comment` on this exact path (incident
+        // 2026-12-21); commit 4f81a6b had already removed it as unsupported
+        // and 72053b1 re-introduced it. Ownership for this resource is
+        // proven by persisted provisioning records instead — see
+        // `routeros-resource-contract.ts` (evidence: FIELD_REJECTED).
+        command: `/ip/hotspot/profile/add =name=${hsProfileName} =hotspot-address=${cleanIp} =dns-name=${dnsName} =html-directory=${htmlDir} =login-by=${loginBy} =use-radius=no`,
         description: `إنشاء ملف تعريف خادم الهوتسبوت بالدومين (${dnsName})`,
       },
       setCommand: (p) => {
@@ -5014,7 +5049,12 @@ export class RouterProvisioningService {
         desiredSummary: `iface=${bridgeName}, pool=${poolName}, prof=${hsProfileName}`,
         addCommand: {
           stage: 'HOTSPOT_SERVER',
-          command: `/ip/hotspot/add =name=${hsServerName} =interface=${bridgeName} =address-pool=${poolName} =profile=${hsProfileName} =disabled=no =comment=SudaFi-Managed`,
+          // NO `=comment=`: /ip/hotspot/add is registered UNSUPPORTED for
+          // ownership comments in `routeros-resource-contract.ts`
+          // (evidence: commit-4f81a6b removed it as "unsupported hotspot
+          // comments"). Decided for THIS resource on its own evidence, not
+          // by copying the Hotspot Profile fix — see the contract entry.
+          command: `/ip/hotspot/add =name=${hsServerName} =interface=${bridgeName} =address-pool=${poolName} =profile=${hsProfileName} =disabled=no`,
           description: `إنشاء خادم الهوتسبوت الرئيسي وتفعيله على (${bridgeName})`,
         },
         setCommand: (s) => {
@@ -5309,7 +5349,225 @@ export class RouterProvisioningService {
       }
     }
 
-    return commands;
+    return this.enforceRouterosParamContract(commands, resourceAudits);
+  }
+
+  /**
+   * SINGLE ENFORCEMENT POINT for RouterOS parameter compatibility.
+   *
+   * Every command this planner produces passes the shared resource contract
+   * (`packages/shared-types/src/routeros-resource-contract.ts`) before it can
+   * reach a transport. Application ownership metadata that a resource is
+   * proven to reject is removed here AND reported as a structured audit entry
+   * — never silently, never silently converted into "supported".
+   *
+   * Business configuration is NEVER touched by this pass: only `comment`
+   * (application metadata) can be removed. A missing required business
+   * parameter is surfaced as a structured audit + warning so the contract
+   * tests can fail on it instead of the router discovering it.
+   */
+  private enforceRouterosParamContract(
+    commands: GeneratedCommandItem[],
+    resourceAudits?: PlannedResourceAudit[],
+  ): GeneratedCommandItem[] {
+    return commands.map((cmd) => {
+      const lint = lintRouterosCliCommand(cmd.command);
+      if (!lint.changed && lint.missingRequiredParams.length === 0) return cmd;
+
+      for (const violation of lint.removedOwnershipMarkers) {
+        resourceAudits?.push({
+          stage: cmd.stage,
+          resourceType: contractFor(violation.path).resource,
+          identifier: violation.path,
+          state: 'CONFLICT',
+          action: 'SKIP_CONFLICT',
+          reason: violation.reason,
+          previousValue: `=${violation.param}=${violation.value}`,
+          desiredValue: 'لم يُرسل — إثبات الملكية يُؤخذ من سجلات التزويد المحفوظة لهذا الجهاز والمستأجر.',
+        });
+      }
+
+      if (lint.missingRequiredParams.length > 0) {
+        const reason =
+          `أمر مولَّد لـ ${cmd.stage} على ${lint.path} يفتقد معاملات إلزامية للإنشاء: ` +
+          `${lint.missingRequiredParams.join(', ')} — أُبقي الأمر كما هو (لا يُحذف أي معامل إلزامي صامتاً) ` +
+          'وأُبلِغ عنه هنا حتى يُصحَّح التخطيط قبل اعتباره مكتملاً.';
+        this.logger.warn(`[RouterOS Param Contract] ${reason}`);
+        resourceAudits?.push({
+          stage: cmd.stage,
+          resourceType: contractFor(lint.path).resource,
+          identifier: lint.path,
+          state: 'VERIFICATION_FAILED',
+          action: 'SKIP_CONFLICT',
+          reason,
+          desiredValue: lint.missingRequiredParams.join(', '),
+        });
+      }
+
+      if (!lint.changed) return cmd;
+      return { ...cmd, command: lint.cli };
+    });
+  }
+
+  /**
+   * Persists ALTERNATIVE ownership provenance for the Hotspot resources this
+   * run created — the replacement for the RouterOS `comment` marker that
+   * `/ip/hotspot/profile/add` and `/ip/hotspot/add` provably reject
+   * (incident 2026-12-21 / commit 4f81a6b).
+   *
+   * A resource name is recorded ONLY when ALL of the following hold for THAT
+   * resource:
+   *   1. THIS run actually SENT an `/add` for its exact resource path AND that
+   *      command declares the exact `=name=` being recorded — proven by a
+   *      stage at status COMMAND_ACCEPTED, the only status either executor
+   *      emits immediately after RouterOS accepted the send (API advanced
+   *      path: post-`runRawCommand`; LOCAL path: post-sendCommand / HTTP 2xx).
+   *      Adoption and update stages keep the PLANNED `/add` under
+   *      SKIPPED_VERIFIED / VERIFIED (or action MATCHED_EXISTING / UPDATED)
+   *      and NEVER qualify; a planned-but-unsent `/add` (COMMAND_SENT) does
+   *      not qualify either, and
+   *   2. the post-execution read-back check for it is `VERIFIED`.
+   *
+   * Anything less writes nothing for that resource, so a partial execution, a
+   * failed send, an adopted pre-existing row or a missing check can never
+   * manufacture ownership evidence (no retro-marking — D1 review 2026-12-22).
+   * The record lands in `provisioning_configurations.hotspotConfig` under the
+   * explicit keys `serverName` / `serverProfileName` / `userProfileName` with
+   * `configName = OWNERSHIP_PROVENANCE_CONFIG_NAME` — exactly the keys and
+   * marker `HotspotOwnershipService` admits for the SAME tenant + device
+   * (class APP_CONFIGURED / HIGH).
+   */
+  private async persistOwnershipProvenance(params: {
+    tenantId: string;
+    deviceId: string;
+    userId?: string;
+    dto: ProvisionApplyDto;
+    executedStages: ExecutedStageLog[];
+    verification: ProvisioningVerificationResult;
+  }): Promise<void> {
+    try {
+      const { tenantId, deviceId, userId, dto, executedStages, verification } = params;
+
+      const checkState = new Map<string, string>();
+      for (const check of verification?.checks ?? []) {
+        if (check?.key) checkState.set(check.key, check.state);
+      }
+
+      // Stages that ADOPTED or UPDATED a pre-existing row keep the PLANNED
+      // `/add` as their `command`; this action shape is one of the signals
+      // that separates them from a real creation (D1 review 2026-12-22).
+      const NON_CREATION_ACTIONS: ReadonlySet<string> = new Set([
+        'MATCHED_EXISTING',
+        'UPDATED',
+        'CONFLICT_BLOCKED',
+        'SKIPPED',
+        'FAILED',
+      ]);
+
+      /** The exact `=name=` value an `/add` command declares ('' when absent). */
+      const declaredName = (cmd: string): string => {
+        const m = /(?:^|\s)=name=(.*?)(?=\s=|$)/.exec(cmd);
+        return m ? m[1].trim() : '';
+      };
+
+      const createdAndVerified = (
+        addPath: string,
+        resourceName: string,
+        checkKey: string,
+      ): boolean => {
+        const createdByThisRun = executedStages.some((stage) => {
+          const cmd = (stage.command ?? '').trim();
+          if (!cmd.startsWith(addPath)) return false;
+          // RESOURCE + NAME binding: the accepted `/add` must declare exactly
+          // the name being recorded — creating another name proves nothing
+          // about this one.
+          if (declaredName(cmd) !== resourceName) return false;
+          if (stage.action && NON_CREATION_ACTIONS.has(stage.action)) return false;
+          // COMMAND_ACCEPTED is the ONLY status either executor emits for a
+          // command it actually sent and RouterOS accepted:
+          //   API advanced path — pushed immediately after `runRawCommand`
+          //   resolves (the single producer of this status in this service);
+          //   LOCAL path (Flutter) — pushed after sendCommand / HTTP 2xx.
+          // Planned-only (COMMAND_SENT), adoption (SKIPPED_VERIFIED), update
+          // (VERIFIED), failure (FAILED/UNKNOWN) and legacy (SUCCESS) never
+          // qualify: an `/add` merely present in the plan is not execution
+          // proof, and a generic VERIFIED is not creation proof.
+          return stage.status === PROVISION_STATUS.commandAccepted;
+        });
+        if (!createdByThisRun) return false;
+        return checkState.get(checkKey) === 'VERIFIED';
+      };
+
+      const serverProfileName =
+        dto.hotspot?.profileName || ADVANCED_RESOURCE_DEFAULTS.HOTSPOT_PROFILE_NAME;
+      const serverName = dto.hotspot?.serverName || ADVANCED_RESOURCE_DEFAULTS.HOTSPOT_SERVER_NAME;
+
+      // Start from the requested hotspot configuration, then re-introduce the
+      // three provenance keys ONLY where creation was proven above — the
+      // requested `serverName` on its own is an intention, never evidence.
+      const hotspotConfig: Record<string, unknown> = { ...(dto.hotspot ?? {}) };
+      delete hotspotConfig.serverName;
+      delete hotspotConfig.serverProfileName;
+      delete hotspotConfig.userProfileName;
+
+      if (
+        createdAndVerified(
+          '/ip/hotspot/profile/add',
+          serverProfileName,
+          `HOTSPOT_SERVER_PROFILE:${serverProfileName}`,
+        )
+      ) {
+        hotspotConfig.serverProfileName = serverProfileName;
+      }
+      if (
+        createdAndVerified(
+          '/ip/hotspot/user/profile/add',
+          serverProfileName,
+          `HOTSPOT_USER_PROFILE:${serverProfileName}`,
+        )
+      ) {
+        hotspotConfig.userProfileName = serverProfileName;
+      }
+      if (createdAndVerified('/ip/hotspot/add', serverName, `HOTSPOT_SERVER:${serverName}`)) {
+        hotspotConfig.serverName = serverName;
+      }
+
+      const provenKeys = ['serverName', 'serverProfileName', 'userProfileName'].filter((k) =>
+        Object.prototype.hasOwnProperty.call(hotspotConfig, k),
+      );
+      if (provenKeys.length === 0) {
+        this.logger.debug(
+          `[Ownership Provenance] no Hotspot resource was created AND verified in this run — no ownership record written for device ${deviceId}.`,
+        );
+        return;
+      }
+
+      await this.prisma.provisioningConfiguration.create({
+        data: {
+          tenantId,
+          deviceId,
+          createdById: userId ?? null,
+          configName: OWNERSHIP_PROVENANCE_CONFIG_NAME,
+          wanConfig: (dto.wan ?? {}) as object,
+          lanConfig: (dto.lan ?? {}) as object,
+          hotspotConfig: hotspotConfig as object,
+          systemConfig: {},
+          securityConfig: {},
+          schedulerConfig: {},
+        },
+      });
+
+      this.logger.log(
+        `[Ownership Provenance] recorded alternative provenance for device ${deviceId}: ${provenKeys.join(', ')}`,
+      );
+    } catch (err) {
+      // Best-effort: failing to RECORD evidence must never fail the provisioning
+      // run itself. The consequence is conservative — the resource stays
+      // UNKNOWN and the portal demands a manual selection instead of guessing.
+      this.logger.warn(
+        `[Ownership Provenance] failed to persist for device ${params.deviceId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private sanitizeCommandForDisplay(cmd: string): string {

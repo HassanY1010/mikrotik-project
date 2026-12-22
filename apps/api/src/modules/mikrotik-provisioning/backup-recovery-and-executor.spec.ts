@@ -15,6 +15,7 @@ import { MikrotikProvisioningService } from './mikrotik-provisioning.service';
 import type { StartAutoProvisioningDto } from './dto/auto-provisioning.dto';
 import type { AutoProvisioningPlan } from './interfaces/auto-provisioning.interface';
 import { extractPlanExpectations } from '../devices/services/provisioning-verification';
+import { OWNERSHIP_PROVENANCE_CONFIG_NAME } from '../portal/hotspot-ownership.service';
 
 function createStatefulMockPrisma() {
   const operations = new Map<string, any>();
@@ -1377,5 +1378,98 @@ describe('LOCAL execution false-success gate (fail-closed verification)', () => 
     const reason = String(result.operation.failureReason);
     expect(reason).toContain('زُعم اكتمال تنفيذ الأوامر');
     expect(reason).toContain('غير صالح');
+  });
+});
+
+// =============================================================================
+// OWNERSHIP PROVENANCE WRITE GATE — smart path (D1/D2 review 2026-12-22)
+//
+// `persistSuccessState` may record provenance name keys ONLY when THIS
+// operation holds a SUCCESS `/add` command log for the exact resource + name.
+// Planned-but-unsent, adopted (SKIPPED) and failed creations never qualify,
+// and a failed evidence query drops every key (fail closed).
+// =============================================================================
+describe('CommandExecutorService ownership provenance write gate', () => {
+  function makeExecutor(commandLogFindMany: (args: any) => Promise<any>) {
+    const prisma: any = {
+      hotspotProfile: { upsert: jest.fn().mockResolvedValue({ id: 'hp-1' }) },
+      provisioningCommandLog: { findMany: jest.fn(commandLogFindMany) },
+      provisioningConfiguration: { create: jest.fn().mockResolvedValue({ id: 'cfg-1' }) },
+      mikroTikDevice: { update: jest.fn().mockResolvedValue({}) },
+    };
+    const executor = new CommandExecutorService(
+      prisma,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      { log: jest.fn() } as any,
+    );
+    return { prisma, executor };
+  }
+
+  const dto: any = {
+    wan: { interface: 'ether1', mode: 'DHCP', enableNat: true },
+    lan: { bridgeName: 'bridge-hotspot' },
+    hotspot: {
+      serverName: 'hs-sudafi',
+      serverProfileName: 'hsp-sudafi',
+      userProfileName: 'hsp-sudafi',
+      defaultRateLimit: '2M/5M',
+    },
+  };
+
+  const persist = (executor: any) =>
+    executor.persistSuccessState('tenant-1', 'dev-1', 'op-1', 'user-1', dto);
+
+  it('keeps only names proven by a SUCCESS /add log of THIS operation', async () => {
+    const { prisma, executor } = makeExecutor(async ({ where }: any) => {
+      // The real query contract: THIS operation, SUCCESS logs only.
+      expect(where.operationId).toBe('op-1');
+      expect(where.status).toBe('SUCCESS');
+      return [
+        { commandMasked: '/ip/hotspot/profile/add =name=hsp-sudafi =dns-name=login.sudafi.net' },
+        { commandMasked: '/ip/hotspot/add =name=hs-sudafi =interface=bridge-hotspot' },
+      ];
+    });
+    await persist(executor);
+
+    const data = prisma.provisioningConfiguration.create.mock.calls[0][0].data;
+    expect(data.tenantId).toBe('tenant-1');
+    expect(data.deviceId).toBe('dev-1');
+    expect(data.configName).toBe(OWNERSHIP_PROVENANCE_CONFIG_NAME);
+    expect(data.hotspotConfig.serverProfileName).toBe('hsp-sudafi');
+    expect(data.hotspotConfig.serverName).toBe('hs-sudafi');
+    // Creation of the profile/server never leaks to the user profile: no
+    // SUCCESS `/ip/hotspot/user/profile/add` log for it → key dropped.
+    expect(data.hotspotConfig.userProfileName).toBeUndefined();
+  });
+
+  it('drops ALL provenance keys when the evidence query fails (fail closed)', async () => {
+    const { prisma, executor } = makeExecutor(async () => {
+      throw new Error('connection lost');
+    });
+    await persist(executor);
+
+    expect(prisma.provisioningConfiguration.create).toHaveBeenCalledTimes(1);
+    const data = prisma.provisioningConfiguration.create.mock.calls[0][0].data;
+    expect(data.hotspotConfig.serverName).toBeUndefined();
+    expect(data.hotspotConfig.serverProfileName).toBeUndefined();
+    expect(data.hotspotConfig.userProfileName).toBeUndefined();
+  });
+
+  it('records nothing for adopted resources (adoption logs are SKIPPED, never SUCCESS)', async () => {
+    const { prisma, executor } = makeExecutor(async ({ where }: any) => {
+      expect(where.status).toBe('SUCCESS');
+      // The real DB answers empty: the adopted `/add` was logged SKIPPED.
+      return [];
+    });
+    await persist(executor);
+
+    const data = prisma.provisioningConfiguration.create.mock.calls[0][0].data;
+    expect(data.hotspotConfig.serverName).toBeUndefined();
+    expect(data.hotspotConfig.serverProfileName).toBeUndefined();
+    expect(data.hotspotConfig.userProfileName).toBeUndefined();
   });
 });

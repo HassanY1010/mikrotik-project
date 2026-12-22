@@ -33,6 +33,7 @@ import { ProvisioningBackupService } from './provisioning-backup.service';
 import { ProvisioningLoggerService } from './provisioning-logger.service';
 import { ProvisioningValidatorService } from './provisioning-validator.service';
 import { RouterDiscoveryEngineService } from './router-discovery-engine.service';
+import { extractCreatedNames, OWNERSHIP_PROVENANCE_CONFIG_NAME } from '../../portal/hotspot-ownership.service';
 
 const STALE_OPERATION_TIMEOUT_MS = 10 * 60 * 1000;
 const ACTIVE_OPERATION_STATUSES = ['PENDING', 'BACKING_UP', 'RUNNING', 'VERIFYING'] as const;
@@ -2036,12 +2037,54 @@ export class CommandExecutorService implements OnModuleInit {
       },
     });
 
+    // Ownership provenance keys are EVIDENCE, not intention. The three name
+    // keys below are read by `HotspotOwnershipService` to prove that WE
+    // created a resource, so they may only be recorded when THIS operation
+    // holds a SUCCESS `/add` command log for that exact resource+name:
+    //   * an adopted / pre-existing resource is never recorded as ours
+    //     (no false ownership by name),
+    //   * a FAILED creation records nothing (fail closed).
+    // Every other hotspot setting (rate limits, dns-name, ...) is ordinary
+    // configuration and is persisted unchanged.
+    const requestedHotspot = { ...(dto.hotspot || {}) } as Record<string, unknown>;
+    const PROVENANCE_NAME_KEYS: Array<{ key: string; resource: string }> = [
+      { key: 'serverName', resource: 'HOTSPOT_SERVER' },
+      { key: 'serverProfileName', resource: 'HOTSPOT_SERVER_PROFILE' },
+      { key: 'userProfileName', resource: 'HOTSPOT_USER_PROFILE' },
+    ];
+    let createdResourceNames = new Set<string>();
+    try {
+      const successLogs = await this.prisma.provisioningCommandLog.findMany({
+        where: { operationId, status: 'SUCCESS' },
+        select: { commandMasked: true },
+        take: 300,
+      });
+      createdResourceNames = new Set(
+        successLogs
+          .flatMap((log) => extractCreatedNames(log.commandMasked))
+          .map(([resource, name]) => `${resource} ${name}`),
+      );
+    } catch {
+      // Fail closed: without proof the provenance keys are simply dropped.
+      createdResourceNames = new Set();
+    }
+    for (const { key, resource } of PROVENANCE_NAME_KEYS) {
+      const name = requestedHotspot[key];
+      if (typeof name !== 'string' || !createdResourceNames.has(`${resource} ${name.trim()}`)) {
+        delete requestedHotspot[key];
+      }
+    }
+
     await this.prisma.provisioningConfiguration.create({
       data: {
         tenantId,
         deviceId,
         operationId,
         createdById: userId ?? null,
+        // D2 SAFETY: mark the row as EXPLICIT provenance so the evidence read
+        // admits it; historical (pre-gate) rows keep the default configName
+        // and are never admitted as ownership evidence.
+        configName: OWNERSHIP_PROVENANCE_CONFIG_NAME,
         wanConfig: {
           interface: dto.wan.interface,
           mode: dto.wan.mode,
@@ -2049,7 +2092,7 @@ export class CommandExecutorService implements OnModuleInit {
         },
         lanConfig: dto.lan as any,
         wirelessConfig: dto.wireless ? { ...dto.wireless, password: dto.wireless.password ? '********' : undefined } : undefined,
-        hotspotConfig: (dto.hotspot || {}) as any,
+        hotspotConfig: requestedHotspot as any,
         systemConfig: (dto.system || {}) as any,
         securityConfig: (dto.securityPolicies || {}) as any,
         schedulerConfig: (dto.scheduler || {}) as any,

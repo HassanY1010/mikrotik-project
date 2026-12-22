@@ -703,4 +703,9 @@ export * from './hotspot-target-resolution';
 export * from './hotspot-ownership';
 export * from './hotspot-reconciliation';
 
+// ---------- RouterOS resource parameter compatibility contract ----------
+// Per-resource, per-operation parameter support with explicit evidence
+// levels. Every planner lints its commands through this before transport.
+export * from './routeros-resource-contract';
+
 

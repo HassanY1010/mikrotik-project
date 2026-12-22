@@ -18,6 +18,7 @@ import {
 } from '../../../core/mikrotik/ip-range.util';
 import { maskExecutionWords } from '../utils/secret-redactor.util';
 import { CANONICAL_DEFAULTS } from '../constants/canonical-scripts';
+import { lintRouterosWords } from '@mikrotik-saas/shared-types';
 
 /**
  * Shared base adapter containing version-agnostic network provisioning logic
@@ -1365,9 +1366,10 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
             `=login-by=${loginBy}`,
             `=http-cookie-lifetime=${cookieLifetime}`,
             '=use-radius=no',
-            // Ownership marker: written ONLY on resources we create, never
-            // retro-fitted onto a legacy profile. No secret material.
-            '=comment=SudaFi-Profile',
+            // NO `=comment=` on purpose: /ip/hotspot/profile/add provably
+            // rejects `comment` (incident 2026-12-21, FIELD_REJECTED) and this
+            // path is registered UNSUPPORTED in `routeros-resource-contract`.
+            // Ownership is proven by persisted provisioning records instead.
           ],
           { createdResourceType: 'hotspot-profile' },
         ),
@@ -1520,9 +1522,10 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
               // exist on the router.
               `=profile=${effectiveProfileName}`,
               '=disabled=no',
-              // Ownership marker: written ONLY on resources we create, never
-              // retro-fitted onto a legacy server. No secret material.
-              '=comment=SudaFi-Managed',
+              // NO `=comment=`: /ip/hotspot/add is registered UNSUPPORTED for
+              // ownership comments in `routeros-resource-contract.ts`
+              // (evidence: commit-4f81a6b). Decided from this resource's own
+              // evidence, not by copying the Hotspot Profile fix.
             ],
             { createdResourceType: 'hotspot-server' },
           ),
@@ -1559,7 +1562,46 @@ export abstract class BaseRouterOsAdapter implements IRouterOsAdapter {
       ),
     );
 
-    return cmds;
+    return this.enforceRouterosParamContract(cmds);
+  }
+
+  /**
+   * SINGLE ENFORCEMENT POINT for RouterOS parameter compatibility (smart /
+   * auto-provisioning path). Mirrors
+   * `RouterProvisioningService.enforceRouterosParamContract` so the SAME
+   * resource cannot receive different unsupported parameters depending on
+   * which planner produced the plan.
+   *
+   * Only application ownership metadata (`comment`) can be removed, and only
+   * when the resource contract proves the resource rejects it. Business
+   * parameters are never dropped; a missing required one is logged so the
+   * contract tests can fail on it instead of the router discovering it.
+   */
+  private enforceRouterosParamContract(cmds: PlannedCommandSpec[]): PlannedCommandSpec[] {
+    return cmds.map((cmd) => {
+      const lint = lintRouterosWords(cmd.executionWords ?? []);
+      if (!lint.changed && lint.missingRequiredParams.length === 0) return cmd;
+
+      for (const violation of lint.removedOwnershipMarkers) {
+        // Structured, actionable notice — the marker is dropped BEFORE the
+        // transport and the reason travels with the plan.
+        console.warn(`[RouterOS Param Contract] ${cmd.stage} ${violation.path}: ${violation.reason}`);
+      }
+      if (lint.missingRequiredParams.length > 0) {
+        console.warn(
+          `[RouterOS Param Contract] ${cmd.stage} ${lint.path} is missing required parameter(s): ${lint.missingRequiredParams.join(', ')}`,
+        );
+      }
+      if (!lint.changed) return cmd;
+
+      const masked = maskExecutionWords(lint.words).join(' ');
+      return {
+        ...cmd,
+        executionWords: lint.words,
+        commandMasked: masked,
+        cliPreview: masked,
+      };
+    });
   }
 
   abstract buildUserProfileCommands(input: AdapterStageCommandInput): PlannedCommandSpec[];

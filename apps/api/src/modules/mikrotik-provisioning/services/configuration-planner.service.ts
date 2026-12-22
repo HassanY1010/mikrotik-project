@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
 import { PlanSigningService } from '../../../core/security/signing.service';
@@ -15,6 +15,8 @@ import type {
 } from '../interfaces/auto-provisioning.interface';
 import { RouterCompatibilityService } from './router-compatibility.service';
 import { ProvisioningValidatorService } from './provisioning-validator.service';
+import { lintRouterosWords } from '@mikrotik-saas/shared-types';
+import { maskExecutionWords } from '../utils/secret-redactor.util';
 
 @Injectable()
 export class ConfigurationPlannerService {
@@ -23,6 +25,8 @@ export class ConfigurationPlannerService {
     private readonly validatorService: ProvisioningValidatorService,
     private readonly planSigningService: PlanSigningService,
   ) {}
+
+  private readonly logger = new Logger(ConfigurationPlannerService.name);
 
   /**
    * Builds the full 12-stage parameterized Auto Provisioning Plan matched strictly
@@ -159,7 +163,7 @@ export class ConfigurationPlannerService {
         return;
       }
 
-      const cmds = params.buildCmds(nextCmdOrder);
+      const cmds = this.enforceRouterosParamContract(params.buildCmds(nextCmdOrder));
       nextCmdOrder += cmds.length;
 
       stages.push({
@@ -551,5 +555,47 @@ export class ConfigurationPlannerService {
         publicKey: signedToken.publicKey,
       },
     };
+  }
+
+  /**
+   * SINGLE ENFORCEMENT POINT for RouterOS parameter compatibility on the
+   * SMART path (auto-provisioning). Every stage builder's output — WAN, LAN,
+   * DHCP, Hotspot, User Profile (ROS6 + ROS7), Scheduler, Queue — passes the
+   * shared resource contract (`routeros-resource-contract.ts`) here, before
+   * the plan can be signed or executed. It mirrors
+   * `RouterProvisioningService.enforceRouterosParamContract` (advanced path)
+   * and the base-adapter enforcement, so the SAME resource can never receive
+   * different unsupported parameters depending on which planner produced it.
+   *
+   * Only proven-rejected application metadata (`comment`) is ever removed,
+   * and the removal is logged with its evidence. Business parameters are
+   * never dropped; a missing required one is reported so tests fail on it
+   * instead of a customer's router discovering it.
+   */
+  private enforceRouterosParamContract(cmds: PlannedCommandSpec[]): PlannedCommandSpec[] {
+    return cmds.map((cmd) => {
+      const lint = lintRouterosWords(cmd.executionWords ?? []);
+      if (!lint.changed && lint.missingRequiredParams.length === 0) return cmd;
+
+      for (const violation of lint.removedOwnershipMarkers) {
+        this.logger.warn(
+          `[RouterOS Param Contract] ${cmd.stage} ${violation.path}: ${violation.reason}`,
+        );
+      }
+      if (lint.missingRequiredParams.length > 0) {
+        this.logger.warn(
+          `[RouterOS Param Contract] ${cmd.stage} ${lint.path} is missing required parameter(s): ${lint.missingRequiredParams.join(', ')}`,
+        );
+      }
+      if (!lint.changed) return cmd;
+
+      const masked = maskExecutionWords(lint.words).join(' ');
+      return {
+        ...cmd,
+        executionWords: lint.words,
+        commandMasked: masked,
+        cliPreview: masked,
+      };
+    });
   }
 }

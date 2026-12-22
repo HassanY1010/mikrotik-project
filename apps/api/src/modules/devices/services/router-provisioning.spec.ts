@@ -2414,28 +2414,51 @@ describe('RouterProvisioningService (MikroTik Provisioning Engine Phase 1)', () 
         // 3 instead of 4: the unconditional `/ip/hotspot/user/profile/set`
         // against the guessed `*0` id is gone — the default user profile is
         // only touched when its state was READ and differs (rule B).
-        //
-        // OWNERSHIP MARKERS (Smart Legacy Reconciliation): a command we use to
-        // CREATE a Hotspot server / server-profile now carries our marker
-        // comment so the provenance layer can later PROVE ownership without
-        // relying on names. The marker is fixed, secret-free, and is never
-        // written by a `set` — a legacy resource must never be retro-marked.
         expect(hotspotProfileCmds.length).toBeGreaterThanOrEqual(3);
+
+        // =========================================================================
+        // REGRESSION GUARD — incident 2026-12-21 (`unknown parameter comment`).
+        //
+        // `/ip/hotspot/profile/add` REJECTED `=comment=` on a customer router
+        // (FIELD_REJECTED), `/ip/hotspot/add` was already removed by 4f81a6b
+        // as "unsupported hotspot comments", and `/ip/hotspot/user/profile/*`
+        // was removed by the same commit. Commit 72053b1 re-introduced the
+        // markers and INVERTED this test so it asserted their presence.
+        //
+        // The test must assert the ORIGINAL property again: none of these
+        // commands may carry application ownership metadata, and the business
+        // configuration must survive intact (metadata removal is never
+        // configuration removal).
+        // =========================================================================
         for (const cmd of hotspotProfileCmds) {
-          if (cmd.command.startsWith('/ip/hotspot/profile/add')) {
-            expect(cmd.command).toContain('=comment=SudaFi-Profile');
-          } else if (cmd.command.startsWith('/ip/hotspot/add')) {
-            expect(cmd.command).toContain('=comment=SudaFi-Managed');
-          } else {
-            expect(cmd.command).not.toContain('=comment=');
-          }
-          const commentWord = cmd.command
-            .split(/\s+/)
-            .find((w) => w.startsWith('=comment='));
-          if (commentWord) {
-            expect(commentWord).toMatch(/^=comment=SudaFi-(Profile|Managed)$/);
-          }
+          expect(cmd.command).not.toContain('=comment=');
         }
+
+        const profileAdd = hotspotProfileCmds.find((c) => c.command.startsWith('/ip/hotspot/profile/add'));
+        expect(profileAdd).toBeDefined();
+        for (const required of [
+          '=name=',
+          '=hotspot-address=',
+          '=dns-name=',
+          '=html-directory=',
+          '=login-by=',
+          '=use-radius=',
+        ]) {
+          expect(profileAdd!.command).toContain(required);
+        }
+
+        const serverAdd = hotspotProfileCmds.find((c) => c.command.startsWith('/ip/hotspot/add'));
+        expect(serverAdd).toBeDefined();
+        for (const required of ['=name=', '=interface=', '=address-pool=', '=profile=', '=disabled=no']) {
+          expect(serverAdd!.command).toContain(required);
+        }
+
+        const userProfileAdd = hotspotProfileCmds.find((c) =>
+          c.command.startsWith('/ip/hotspot/user/profile/add'),
+        );
+        expect(userProfileAdd).toBeDefined();
+        expect(userProfileAdd!.command).toContain('=name=');
+        expect(userProfileAdd!.command).toContain('=rate-limit=');
       });
 
       // 6. Dynamic IP conflict cannot be cleaned up and is NOT downgraded (blocks canProceed: false)

@@ -16,6 +16,23 @@ const MAX_COMMAND_LOG_ROWS = 300;
 const MAX_JSON_DEPTH = 6;
 
 /**
+ * `provisioning_configurations.configName` that marks a row written as EXPLICIT
+ * ownership provenance by one of the two GATED writers:
+ *   - `RouterProvisioningService.persistOwnershipProvenance` (advanced/LOCAL
+ *     runs — only after an accepted `/add` + VERIFIED read-back), and
+ *   - `CommandExecutorService.persistSuccessState` (smart runs — only after a
+ *     SUCCESS `/add` command log of the SAME operation + name).
+ *
+ * D2 SAFETY: configuration rows written BEFORE those gates existed (and any
+ * future non-provenance configuration row) carry plain config names such as
+ * `default` and hold INTENTION keys only. Admitting them would turn "we meant
+ * to create X" into APP_CONFIGURED ownership. The read below therefore admits
+ * ONLY rows carrying this marker — no migration, no assumption about old rows:
+ * they simply stop being evidence (UNKNOWN, nothing auto-modified).
+ */
+export const OWNERSHIP_PROVENANCE_CONFIG_NAME = 'advanced-ownership-provenance';
+
+/**
  * Keys inside provisioning config/snapshot JSON that name a Hotspot resource.
  * Deliberately explicit: we never infer a name from a free-text field, and we
  * never treat a name SIMILAR to our defaults as evidence (that is the whole
@@ -114,7 +131,11 @@ export class HotspotOwnershipService {
     try {
       await (this.prisma as any).withTenantRls(tenantId, async (tx: PrismaService) => {
         const configurations = await tx.provisioningConfiguration.findMany({
-          where: { tenantId, deviceId },
+          // D2 SAFETY: only EXPLICIT provenance rows are admissible. Rows with
+          // any other configName (historical `default` rows written before the
+          // write-side gates existed) hold intention keys only and are never
+          // turned into APP_CONFIGURED ownership.
+          where: { tenantId, deviceId, configName: OWNERSHIP_PROVENANCE_CONFIG_NAME },
           select: { id: true, hotspotConfig: true, createdAt: true },
           orderBy: { createdAt: 'desc' },
           take: MAX_CONFIGURATION_ROWS,
@@ -131,13 +152,49 @@ export class HotspotOwnershipService {
         }
 
         const operations = await tx.provisioningOperation.findMany({
-          where: { tenantId, deviceId },
+          // SAFETY (ownership): an operation row is created BEFORE execution
+          // with the full intended config. Admitting it while PENDING/RUNNING/
+          // FAILED would turn "we meant to create X" into proof that we did —
+          // which is exactly how a foreign resource gets retro-marked as ours.
+          // Only a COMPLETED operation may serve as provenance evidence.
+          where: { tenantId, deviceId, status: 'COMPLETED' },
           select: { id: true, configSnapshot: true, createdAt: true },
           orderBy: { createdAt: 'desc' },
           take: MAX_OPERATION_ROWS,
         });
+
+        // SAFETY (ownership), second gate: even a COMPLETED operation's
+        // configSnapshot records INTENTION (the configuration we asked for),
+        // not creation. A run that adopted a pre-existing matching resource
+        // completes without ever issuing an `/add`. A name from the snapshot
+        // is therefore admitted ONLY when this same operation also holds a
+        // SUCCESS `/add` command log for that exact resource + name.
+        const operationIds = operations.map((op) => op.id);
+        const createdNamesByOperation = new Map<string, Set<string>>();
+        if (operationIds.length > 0) {
+          const creationLogs = await tx.provisioningCommandLog.findMany({
+            where: { tenantId, operationId: { in: operationIds }, status: 'SUCCESS' },
+            select: { id: true, operationId: true, commandMasked: true },
+            take: MAX_COMMAND_LOG_ROWS,
+          });
+          for (const log of creationLogs) {
+            if (!log.operationId) continue;
+            let set = createdNamesByOperation.get(log.operationId);
+            if (!set) {
+              set = new Set<string>();
+              createdNamesByOperation.set(log.operationId, set);
+            }
+            for (const [resource, name] of extractCreatedNames(log.commandMasked)) {
+              set.add(`${resource} ${name}`);
+            }
+          }
+        }
+
         for (const row of operations) {
+          const createdNames = createdNamesByOperation.get(row.id);
           for (const [resource, name] of extractResourceNames(row.configSnapshot)) {
+            // Intention without creation → not evidence (fail closed).
+            if (!createdNames?.has(`${resource} ${name}`)) continue;
             push(resource, name, {
               source: 'PROVISIONING_OPERATION',
               reference: row.id,
@@ -148,7 +205,12 @@ export class HotspotOwnershipService {
         }
 
         const commandLogs = await tx.provisioningCommandLog.findMany({
-          where: { tenantId, operation: { deviceId } },
+          // SAFETY (ownership): command-log rows are created PENDING and only
+          // later marked SUCCESS/FAILED. `extractCreatedNames` trusts an
+          // `/add` command as creation evidence, so a FAILED creation would
+          // otherwise manufacture ownership for a resource the router never
+          // created. Only SUCCESS logs are admissible.
+          where: { tenantId, operation: { deviceId }, status: 'SUCCESS' },
           select: { id: true, commandMasked: true, createdAt: true },
           orderBy: { createdAt: 'desc' },
           take: MAX_COMMAND_LOG_ROWS,
