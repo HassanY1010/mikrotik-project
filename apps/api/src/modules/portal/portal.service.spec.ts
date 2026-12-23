@@ -1201,7 +1201,14 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
       expect(res.verification.htmlDirectorySwitch.status).toBe('PASS');
       // No probe bound ⇒ the page stage is honestly NOT tested, never a pass
       expect(res.verification.pageServedOverHttp.status).toBe('NOT_TESTED');
+      expect(res.verification.captiveRedirect.status).toBe('NOT_TESTED');
+      expect(res.verification.loginPageRendered.status).toBe('NOT_TESTED');
       expect(res.verification.authentication.status).toBe('NOT_TESTED');
+      // The network slice is always present as its own stage (PASS, FAIL or
+      // NOT_TESTED) — it is never folded into "profile bound to server".
+      expect(res.verification.networkPreconditions).toBeDefined();
+      expect(['PASS', 'FAIL', 'NOT_TESTED']).toContain(res.verification.networkPreconditions.status);
+      expect(res.publishOutcome).not.toBe('FULLY_VERIFIED');
       expect(res.message).toContain('لم يُجرَ');
       expect(res.message).toContain('verification');
     });
@@ -1213,6 +1220,12 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
           status: 'PASS' as const,
           url: 'http://10.5.50.1/login.html',
           detail: 'HTTP 200 with login form',
+          vantage: 'saas' as const,
+          evidence: {
+            pageServedOverHttp: { status: 'PASS' as const, detail: 'HTTP 200 direct from the login URL' },
+            captiveRedirect: { status: 'PASS' as const, detail: '302 -> http://login.sudafi.net/login.html' },
+            loginPageRendered: { status: 'PASS' as const, detail: 'login form present' },
+          },
         }),
       };
       const module: TestingModule = await Test.createTestingModule({
@@ -1238,7 +1251,60 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
       expect(probe.probe).toHaveBeenCalled();
       // Authentication is still never claimed without a field test
       expect(res.verification.authentication.status).toBe('NOT_TESTED');
+      // The three new independent stages are present and reported separately
+      expect(res.verification.captiveRedirect.status).toBe('PASS');
+      expect(res.verification.loginPageRendered.status).toBe('PASS');
+      expect(res.verification.networkPreconditions).toBeDefined();
+      // Even with everything proven except authentication, this is NOT
+      // "fully operational" and the outcome says so.
+      expect(res.publishOutcome).toBe('PARTIALLY_VERIFIED');
       expect(res.message).toContain('تقديم الصفحة عبر HTTP = ناجح');
+      expect(res.message).toContain('اعتراض البوابة وإعادة التوجيه = ناجح');
+    });
+
+    it('a direct HTTP 200 alone must NOT be read as a captive redirect (independent stages)', async () => {
+      const router = makeDirectRouter({ profile: { name: 'hsprof1' } });
+      const probe = {
+        probe: jest.fn().mockResolvedValue({
+          status: 'PASS' as const,
+          url: 'http://10.5.50.1/login.html',
+          detail: 'HTTP 200 direct',
+          vantage: 'saas' as const,
+          evidence: {
+            // The file IS served…
+            pageServedOverHttp: { status: 'PASS' as const, detail: 'HTTP 200 direct from the login URL' },
+            // …but an arbitrary URL was NOT intercepted.
+            captiveRedirect: {
+              status: 'FAIL' as const,
+              detail: 'HTTP 200 from the random probe URL — no interception',
+            },
+            loginPageRendered: { status: 'PASS' as const, detail: 'login form present' },
+          },
+        }),
+      };
+      const module: TestingModule = await Test.createTestingModule({
+        providers: [
+          PortalService,
+          PortalCompilerService,
+          { provide: DevicesService, useValue: devicesService },
+          { provide: AgentService, useValue: agentService },
+          { provide: MikrotikClientFactory, useValue: { getClient: jest.fn().mockResolvedValue(router.client) } },
+          { provide: HOTSPOT_PAGE_PROBE, useValue: probe },
+        ],
+      }).compile();
+      devicesService.findById.mockResolvedValue({
+        id: mockDeviceId,
+        name: 'CCR Router',
+        passwordEncrypted: 'enc-pass',
+      });
+      const service = module.get<PortalService>(PortalService);
+
+      const res: any = await publishDirect(service, { applyToProfile: '' });
+
+      expect(res.verification.pageServedOverHttp.status).toBe('PASS');
+      expect(res.verification.captiveRedirect.status).toBe('FAIL');
+      expect(res.publishOutcome).not.toBe('FULLY_VERIFIED');
+      expect(res.message).toContain('اعتراض البوابة وإعادة التوجيه = فشل');
     });
 
     it('should label pageServedOverHttp=FAIL when the probe shows no portal service (publish stays honest)', async () => {
@@ -1248,6 +1314,12 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
           status: 'FAIL' as const,
           url: 'http://10.5.50.1/login.html',
           detail: 'ECONNREFUSED on port 80',
+          vantage: 'saas' as const,
+          evidence: {
+            pageServedOverHttp: { status: 'FAIL' as const, detail: 'ECONNREFUSED on port 80' },
+            captiveRedirect: { status: 'NOT_TESTED' as const, detail: 'unreachable from the SaaS vantage point' },
+            loginPageRendered: { status: 'NOT_TESTED' as const, detail: 'unreachable from the SaaS vantage point' },
+          },
         }),
       };
       const module: TestingModule = await Test.createTestingModule({
@@ -1271,6 +1343,11 @@ describe('PortalService & PortalCompilerService (Task 5.1)', () => {
 
       expect(res.status).toBe('COMPLETED');
       expect(res.verification.pageServedOverHttp.status).toBe('FAIL');
+      // The redirect/render stages are independent: an unreachable probe does
+      // not become a redirect failure and never a redirect pass.
+      expect(res.verification.captiveRedirect.status).toBe('NOT_TESTED');
+      expect(res.verification.loginPageRendered.status).toBe('NOT_TESTED');
+      expect(res.publishOutcome).not.toBe('FULLY_VERIFIED');
       expect(res.message).toContain('فشل');
       expect(res.message).toContain('لا يعني أن البوابة تعمل بالكامل');
     });

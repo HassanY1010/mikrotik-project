@@ -373,7 +373,7 @@ HotspotResolutionResult resolveHotspotTarget({
         .map((v) => v.isEmpty ? '(غير محدد)' : v)
         .join('، ');
     notes.add(
-      'تنبيه: ${candidates.length} خوادم نشطة مرتبطة بالبروفايل ($profileName) على الواجهات ($ifaces) — لم يتم اختيار خادم واحد عشوائياً؛ تغيير html-directory على البروفايل ينطبق على الجميع.',
+      'تنبيه: ${candidates.length} خوادم نشطة مرتبطة بالبروفايل ($profileName) على الواجهات ($ifaces) — لم يتم اختيار خادم واحد عشوائياً؛ تغيير html-directory على البروفايل ينطبق على الجميع.${iface.isEmpty ? ' [REQUIRES_USER_SELECTION]' : ' (حُدِّدت واجهة العملاء صراحةً)'}',
     );
   }
 
@@ -421,6 +421,23 @@ class PublishVerificationStage {
 
 PublishVerificationStage notTestedStage(String reason) => PublishVerificationStage(PublishVerificationStage.notTested, reason);
 
+/// ALL ten stages NOT_TESTED with the same reason — the shape of a publish
+/// that never reached the router (PENDING / LOCAL_DEPLOY_REQUIRED). Mirrors
+/// `pendingPublishVerification` in hotspot-target-resolution.ts: an absent
+/// stage can never be read as a pass.
+HotspotPublishVerification pendingPublishVerification(String reason) => HotspotPublishVerification(
+      filesUploaded: notTestedStage(reason),
+      filesVerifiedBySize: notTestedStage(reason),
+      filesVerifiedByContent: notTestedStage(reason),
+      profileBoundToServer: notTestedStage(reason),
+      htmlDirectorySwitch: notTestedStage(reason),
+      networkPreconditions: notTestedStage(reason),
+      pageServedOverHttp: notTestedStage(reason),
+      captiveRedirect: notTestedStage(reason),
+      loginPageRendered: notTestedStage(reason),
+      authentication: notTestedStage(reason),
+    );
+
 const String notTestedNoFieldAccess = 'لم يُجرَ اختبار ميداني: لا يوجد اتصال بالراوتر من موقع التنفيذ.';
 
 class HotspotPublishVerification {
@@ -432,24 +449,47 @@ class HotspotPublishVerification {
     required this.htmlDirectorySwitch,
     required this.pageServedOverHttp,
     required this.authentication,
-  });
+    // Three INDEPENDENT stages added by the remediation. Optional with a
+    // NOT_TESTED default so older call sites/tests keep compiling AND an
+    // absent stage can never be read as a pass.
+    PublishVerificationStage? networkPreconditions,
+    PublishVerificationStage? captiveRedirect,
+    PublishVerificationStage? loginPageRendered,
+  })  : networkPreconditions = networkPreconditions ?? notTestedStage('لم تُقرأ متطلبات الشبكة في هذه العملية.'),
+        captiveRedirect = captiveRedirect ?? notTestedStage('لم يُجرَ اختبار اعتراض الطلبات وإعادة التوجيه.'),
+        loginPageRendered = loginPageRendered ?? notTestedStage('لم يُجرَ اختبار عرض نموذج تسجيل الدخول.');
 
   final PublishVerificationStage filesUploaded;
   final PublishVerificationStage filesVerifiedBySize;
   final PublishVerificationStage filesVerifiedByContent;
   final PublishVerificationStage profileBoundToServer;
   final PublishVerificationStage htmlDirectorySwitch;
+  /// Read-only network prerequisites (addresses/interfaces/bridge/DHCP/DNS).
+  final PublishVerificationStage networkPreconditions;
+  /// The login file can be served over HTTP (NOT proof of interception).
   final PublishVerificationStage pageServedOverHttp;
+  /// An unauthenticated plain-HTTP request is intercepted → the portal.
+  final PublishVerificationStage captiveRedirect;
+  /// The login URL really renders the expected login form.
+  final PublishVerificationStage loginPageRendered;
   final PublishVerificationStage authentication;
 
-  bool get fullyOperational =>
-      filesUploaded.status == PublishVerificationStage.pass &&
-      filesVerifiedBySize.status == PublishVerificationStage.pass &&
-      filesVerifiedByContent.status == PublishVerificationStage.pass &&
-      profileBoundToServer.status == PublishVerificationStage.pass &&
-      htmlDirectorySwitch.status == PublishVerificationStage.pass &&
-      pageServedOverHttp.status == PublishVerificationStage.pass &&
-      authentication.status == PublishVerificationStage.pass;
+  List<PublishVerificationStage> get stages => [
+        filesUploaded,
+        filesVerifiedBySize,
+        filesVerifiedByContent,
+        profileBoundToServer,
+        htmlDirectorySwitch,
+        networkPreconditions,
+        pageServedOverHttp,
+        captiveRedirect,
+        loginPageRendered,
+        authentication,
+      ];
+
+  /// True ONLY when every stage — including the three independent ones — is
+  /// proven PASS. The only state allowed to be described as "البوابة تعمل".
+  bool get fullyOperational => stages.every((s) => s.status == PublishVerificationStage.pass);
 
   Map<String, dynamic> toJson() => {
         'filesUploaded': filesUploaded.toJson(),
@@ -457,8 +497,92 @@ class HotspotPublishVerification {
         'filesVerifiedByContent': filesVerifiedByContent.toJson(),
         'profileBoundToServer': profileBoundToServer.toJson(),
         'htmlDirectorySwitch': htmlDirectorySwitch.toJson(),
+        'networkPreconditions': networkPreconditions.toJson(),
         'pageServedOverHttp': pageServedOverHttp.toJson(),
+        'captiveRedirect': captiveRedirect.toJson(),
+        'loginPageRendered': loginPageRendered.toJson(),
         'authentication': authentication.toJson(),
         'fullyOperational': fullyOperational,
       };
+
+  /// Parses a verification payload produced by the API/Agent (missing new
+  /// stages degrade to NOT_TESTED, never to a pass).
+  factory HotspotPublishVerification.fromJson(Map<String, dynamic> json) {
+    PublishVerificationStage stageOf(String key, String fallbackReason) {
+      final raw = json[key];
+      if (raw is Map<String, dynamic> && raw['status'] is String) {
+        return PublishVerificationStage(raw['status'] as String, raw['detail'] as String?);
+      }
+      return notTestedStage(fallbackReason);
+    }
+
+    return HotspotPublishVerification(
+      filesUploaded: stageOf('filesUploaded', 'لم يُرفع الملفات بعد.'),
+      filesVerifiedBySize: stageOf('filesVerifiedBySize', 'لم يُتحقق من أحجام الملفات بعد.'),
+      filesVerifiedByContent: stageOf('filesVerifiedByContent', 'لم يُتحقق من محتوى الملفات بعد.'),
+      profileBoundToServer: stageOf('profileBoundToServer', 'لم يُتحقق من ارتباط البروفايل بعد.'),
+      htmlDirectorySwitch: stageOf('htmlDirectorySwitch', 'لم يُتحقق من تبديل html-directory بعد.'),
+      networkPreconditions: stageOf('networkPreconditions', 'لم تُقرأ متطلبات الشبكة.'),
+      pageServedOverHttp: stageOf('pageServedOverHttp', 'لم يُجرَ اختبار تقديم الصفحة.'),
+      captiveRedirect: stageOf('captiveRedirect', 'لم يُجرَ اختبار اعتراض الطلبات.'),
+      loginPageRendered: stageOf('loginPageRendered', 'لم يُجرَ اختبار عرض النموذج.'),
+      authentication: stageOf('authentication', 'لم تُجرَ مصادقة فعلية.'),
+    );
+  }
+}
+
+/// Honest publish outcome — the ONLY states a UI may render.
+/// `FULLY_VERIFIED` is reachable only when EVERY stage is proven PASS.
+const String publishOutcomeFullyVerified = 'FULLY_VERIFIED';
+const String publishOutcomePartiallyVerified = 'PARTIALLY_VERIFIED';
+const String publishOutcomePending = 'PENDING';
+const String publishOutcomeFailed = 'FAILED';
+
+/// Mirrors `derivePublishOutcome` in hotspot-target-resolution.ts.
+String derivePublishOutcome(HotspotPublishVerification? verification, {String? apiStatus}) {
+  final status = (apiStatus ?? '').toUpperCase();
+  if (status == 'PENDING') return publishOutcomePending;
+  if (status == 'FAILED') return publishOutcomeFailed;
+  if (verification == null) return publishOutcomePending;
+
+  const hardFailures = [
+    'filesUploaded',
+    'filesVerifiedBySize',
+    'filesVerifiedByContent',
+    'htmlDirectorySwitch',
+  ];
+  final byKey = <String, PublishVerificationStage>{
+    'filesUploaded': verification.filesUploaded,
+    'filesVerifiedBySize': verification.filesVerifiedBySize,
+    'filesVerifiedByContent': verification.filesVerifiedByContent,
+    'profileBoundToServer': verification.profileBoundToServer,
+    'htmlDirectorySwitch': verification.htmlDirectorySwitch,
+    'networkPreconditions': verification.networkPreconditions,
+    'pageServedOverHttp': verification.pageServedOverHttp,
+    'captiveRedirect': verification.captiveRedirect,
+    'loginPageRendered': verification.loginPageRendered,
+    'authentication': verification.authentication,
+  };
+  if (hardFailures.any((k) => byKey[k]?.status == PublishVerificationStage.fail)) {
+    return publishOutcomeFailed;
+  }
+  if (verification.fullyOperational) return publishOutcomeFullyVerified;
+  final anyPass = byKey.values.any((s) => s.status == PublishVerificationStage.pass);
+  return anyPass ? publishOutcomePartiallyVerified : publishOutcomePending;
+}
+
+/// Arabic label for an outcome — single source of truth for the mobile UI.
+String publishOutcomeLabel(String outcome) {
+  switch (outcome) {
+    case publishOutcomeFullyVerified:
+      return 'تم التحقق الكامل من عمل البوابة';
+    case publishOutcomePartiallyVerified:
+      return 'اكتمل الرفع — لم يُثبت عمل البوابة بعد';
+    case publishOutcomePending:
+      return 'النشر لم يُنفَّذ بعد';
+    case publishOutcomeFailed:
+      return 'فشل النشر';
+    default:
+      return 'حالة نشر غير معروفة';
+  }
 }

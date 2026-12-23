@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { apiClient } from '../../core/api/api-client';
 import { DeviceItem, HotspotPortalConfigItem, AgentCommandStatusItem } from '../../core/types/view-models';
+import { derivePublishOutcome, publishOutcomeLabel } from '@mikrotik-saas/shared-types';
 
 /**
  * Structured `TARGET_SELECTION_REQUIRED` payload produced by the shared
@@ -201,7 +202,7 @@ export const HotspotPortalDesignerView: React.FC = () => {
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [saving, setSaving] = useState<boolean>(false);
-  const [toastMessage, setToastMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
+  const [toastMessage, setToastMessage] = useState<{ text: string; type: 'success' | 'error' | 'warning' } | null>(null);
 
   // Portal form state
   const [templateId, setTemplateId] = useState<string>('');
@@ -231,6 +232,10 @@ export const HotspotPortalDesignerView: React.FC = () => {
   // ENABLED Hotspot server and fails explicitly when none exists (no
   // hardcoded "hsprof1", which is never created by any provisioning path).
   const [applyToProfile, setApplyToProfile] = useState<string>('');
+  // Explicit client-network interface chosen by the operator (empty = leave
+  // the unified resolver to discover it). Never derived from the management
+  // connection; an ambiguous server set is refused, not silently resolved.
+  const [clientInterface, setClientInterface] = useState<string>('');
   const [isPublishing, setIsPublishing] = useState<boolean>(false);
   const [commandStatus, setCommandStatus] = useState<AgentCommandStatusItem | null>(null);
 
@@ -536,6 +541,9 @@ export const HotspotPortalDesignerView: React.FC = () => {
       templateId: templateId || undefined,
       directoryName: targetDirectory || 'hotspot',
       applyToProfile: applyToProfile || undefined,
+      // Explicit operator selection — sent only when provided so it reaches
+      // `resolveHotspotTarget` (disambiguation + INTERFACE_NOT_SERVED checks).
+      clientInterface: clientInterface || undefined,
       overwriteConfirmed: overwriteConfirmed || undefined,
       // Smart Legacy Reconciliation: only set after an explicit operator
       // answer in the disambiguation dialog — never silently. The approval
@@ -547,7 +555,13 @@ export const HotspotPortalDesignerView: React.FC = () => {
     });
 
     const cmdId = res?.queuedCommandId || res?.operationId;
-    setToastMessage({ text: 'تم إرسال أمر النشر إلى طابور الوكيل بنجاح! جاري المتابعة...', type: 'success' });
+    // Queued ≠ published: this only means the command entered the agent
+    // queue. It must never be rendered as a verified deployment.
+    setToastMessage({
+      text:
+        'تم إرسال أمر النشر إلى طابور الوكيل (PENDING) — لم تُرفع الملفات بعد ولم تُثبَت أي مرحلة تحقق. جاري المتابعة...',
+      type: 'warning',
+    });
 
     // Poll command status
     if (cmdId) {
@@ -651,11 +665,25 @@ export const HotspotPortalDesignerView: React.FC = () => {
             clearInterval(interval);
             setIsPublishing(false);
             const result = cmd.result as Record<string, any> | null | undefined;
-            const successText =
-              result?.message && typeof result.message === 'string'
+            // The Agent now returns an honest outcome derived from the staged
+            // verification — the toast renders THAT, never a blanket success.
+            const verification =
+              result && typeof result.verification === 'object' && result.verification !== null
+                ? result.verification
+                : undefined;
+            const outcome: string =
+              typeof result?.publishOutcome === 'string'
+                ? result.publishOutcome
+                : derivePublishOutcome(verification, cmd.status);
+            const label = publishOutcomeLabel(outcome as Parameters<typeof publishOutcomeLabel>[0]);
+            const detail =
+              result && typeof result.message === 'string' && result.message.length > 0
                 ? result.message
-                : 'اكتمل نشر صفحة تسجيل الدخول على الراوتر بنجاح! (COMPLETED)';
-            setToastMessage({ text: successText, type: 'success' });
+                : 'اكتمل تنفيذ أمر النشر على الراوتر.';
+            setToastMessage({
+              text: `${label}. ${detail}`,
+              type: outcome === 'FULLY_VERIFIED' ? 'success' : outcome === 'FAILED' ? 'error' : 'warning',
+            });
           } else if (cmd.status === 'FAILED' || cmd.status === 'EXPIRED') {
             clearInterval(interval);
             // Agent-side overwrite protection: ask for consent and re-dispatch once
@@ -787,12 +815,30 @@ export const HotspotPortalDesignerView: React.FC = () => {
             display: 'flex',
             alignItems: 'center',
             gap: '0.75rem',
-            background: toastMessage.type === 'success' ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)',
-            border: `1px solid ${toastMessage.type === 'success' ? '#10B981' : '#EF4444'}`,
-            color: toastMessage.type === 'success' ? '#34D399' : '#F87171',
+            background:
+              toastMessage.type === 'success'
+                ? 'rgba(16, 185, 129, 0.15)'
+                : toastMessage.type === 'warning'
+                ? 'rgba(245, 158, 11, 0.15)'
+                : 'rgba(239, 68, 68, 0.15)',
+            border: `1px solid ${
+              toastMessage.type === 'success' ? '#10B981' : toastMessage.type === 'warning' ? '#F59E0B' : '#EF4444'
+            }`,
+            color:
+              toastMessage.type === 'success'
+                ? '#34D399'
+                : toastMessage.type === 'warning'
+                ? '#FBBF24'
+                : '#F87171',
           }}
         >
-          {toastMessage.type === 'success' ? <CheckCircle2 size={20} /> : <AlertCircle size={20} />}
+          {toastMessage.type === 'success' ? (
+            <CheckCircle2 size={20} />
+          ) : toastMessage.type === 'warning' ? (
+            <AlertCircle size={20} />
+          ) : (
+            <AlertCircle size={20} />
+          )}
           <span>{toastMessage.text}</span>
         </div>
       )}
@@ -1120,6 +1166,22 @@ export const HotspotPortalDesignerView: React.FC = () => {
                     style={{ width: '100%', padding: '0.625rem 0.875rem', background: 'var(--bg-input)', border: '1px solid var(--border)', borderRadius: '8px', color: 'var(--text-primary)' }}
                   />
                 </div>
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '0.8125rem', color: 'var(--text-secondary)', marginBottom: '0.375rem' }}>
+                  واجهة شبكة العملاء (اختياري)
+                </label>
+                <input
+                  type="text"
+                  value={clientInterface}
+                  onChange={(e) => setClientInterface(e.target.value)}
+                  placeholder="مثال: bridge-local — اتركها فارغة للاكتشاف التلقائي"
+                  style={{ width: '100%', padding: '0.625rem 0.875rem', background: 'var(--bg-input)', border: '1px solid var(--border)', borderRadius: '8px', color: 'var(--text-primary)' }}
+                />
+                <span style={{ display: 'block', fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
+                  تُستخدم لتأكيد الواجهة التي يخدمها خادم الهوتسبوت عند وجود عدة خوادم؛ لا يُشتق القيمة من واجهة الإدارة أبداً.
+                </span>
               </div>
 
               {/* Command status monitor card */}

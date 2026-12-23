@@ -37,9 +37,15 @@ import {
   planHotspotReconciliation,
   notTestedStage,
   isPortalFullyOperational,
+  readNetworkPreconditionReads,
+  evaluateNetworkPreconditions,
+  networkPreconditionStage,
+  derivePublishOutcome,
+  publishOutcomeLabel,
   type HotspotPublishVerification,
   type PublishVerificationStage,
   type RouterAttributes,
+  type CaptiveProbeEvidence,
 } from '@mikrotik-saas/shared-types';
 import { defaultPageProbe, type HotspotPageProbe } from './page-probe';
 
@@ -1236,19 +1242,71 @@ export class RouterOsWorker implements IRouterWorker {
       }
     }
 
-    // 7. HTTP probe of the login page — the only stage that can show the page
-    // is really served. Never fails the publish; only labels the stage.
+    // 7-1. READ-ONLY NETWORK PRECONDITIONS. Everything that decides whether a
+    // client device can SEE the page (addresses, interfaces, bridge ports,
+    // DHCP, DNS) used to be never read during a publish. Read-only, isolated
+    // per command, never fails the publish: an unreadable slice is NOT_TESTED,
+    // a proven breakage is FAIL, and neither may be reported as success.
+    let networkPreconditions: PublishVerificationStage;
+    try {
+      const collected = await readNetworkPreconditionReads(
+        async (command) => {
+          const res = await this.executeCommand(command);
+          const rows = Array.isArray(res) ? res : [res];
+          const trap = rows.find((r) => r.type === '!trap');
+          if (trap) throw new Error(trap.attributes?.message ?? 'RouterOS trap');
+          return rows.filter((r) => r.type === '!re').map((r) => r.attributes ?? {});
+        },
+        { hotspotServers: hsRecs, profile: targetResolution.profile as Record<string, string> },
+      );
+      const evaluation = evaluateNetworkPreconditions(collected.reads, {
+        serverInterface: resolvedServerInterface,
+        clientInterface: payload.clientInterface?.trim() || null,
+      });
+      networkPreconditions = networkPreconditionStage(evaluation);
+    } catch (netErr) {
+      networkPreconditions = notTestedStage(
+        `Network precondition reads failed: ${netErr instanceof Error ? netErr.message : String(netErr)}`,
+      );
+    }
+
+    // 7-2. HTTP probe — THREE independent facts (direct serving, captive
+    // redirect, login form rendering). Never fails the publish; only labels
+    // the stages.
     let pageServedOverHttp: PublishVerificationStage;
+    let captiveRedirect: PublishVerificationStage;
+    let loginPageRendered: PublishVerificationStage;
     try {
       const probeRes = await this.pageProbe.probe({
         host: this.config.host,
         hotspotAddress: targetResolution.profile['hotspot-address'] ?? null,
+        dnsName: targetResolution.profile['dns-name'] ?? null,
       });
-      pageServedOverHttp = { status: probeRes.status, detail: `${probeRes.detail} [${probeRes.url}]` };
+      const evidence = (probeRes as { evidence?: CaptiveProbeEvidence }).evidence;
+      if (evidence && evidence.pageServedOverHttp) {
+        pageServedOverHttp = {
+          status: evidence.pageServedOverHttp.status,
+          detail: `${evidence.pageServedOverHttp.detail} [${probeRes.url}]`,
+        };
+        captiveRedirect = evidence.captiveRedirect;
+        loginPageRendered = evidence.loginPageRendered;
+      } else {
+        // Legacy probe contract (older injected doubles): only the
+        // direct-serving label exists, so the two independent stages stay
+        // honestly NOT_TESTED instead of inheriting a pass.
+        pageServedOverHttp = { status: probeRes.status, detail: `${probeRes.detail} [${probeRes.url}]` };
+        captiveRedirect = notTestedStage(
+          'The injected probe returns no interception evidence (legacy contract) — captive redirect was NOT tested.',
+        );
+        loginPageRendered = notTestedStage(
+          'The injected probe returns no rendering evidence (legacy contract) — login form rendering was NOT tested.',
+        );
+      }
     } catch (probeErr) {
-      pageServedOverHttp = notTestedStage(
-        `Page probe could not run: ${probeErr instanceof Error ? probeErr.message : String(probeErr)}`,
-      );
+      const reason = `Page probe could not run: ${probeErr instanceof Error ? probeErr.message : String(probeErr)}`;
+      pageServedOverHttp = notTestedStage(reason);
+      captiveRedirect = notTestedStage(reason);
+      loginPageRendered = notTestedStage(reason);
     }
 
     // Staged verification: every stage independent, never a blanket success.
@@ -1272,17 +1330,39 @@ export class RouterOsWorker implements IRouterWorker {
             detail: `Read-after-write confirmed html-directory="${stagingDir}" is the directory Hotspot serves.`,
           }
         : notTestedStage('html-directory was not switched.'),
+      networkPreconditions,
       pageServedOverHttp,
+      captiveRedirect,
+      loginPageRendered,
       authentication: notTestedStage('No real credential round-trip was performed (no field test from this run).'),
     };
 
     const fullyOperational = isPortalFullyOperational(verification);
+    const publishOutcome = derivePublishOutcome(verification, 'COMPLETED');
     const pageStateText =
       pageServedOverHttp.status === 'PASS'
         ? 'PASS (login page served over HTTP)'
         : pageServedOverHttp.status === 'FAIL'
           ? `FAIL — ${pageServedOverHttp.detail ?? 'page not served'}`
           : 'NOT TESTED';
+    const redirectStateText =
+      captiveRedirect.status === 'PASS'
+        ? 'PASS (unauthenticated requests are intercepted and redirected to the portal)'
+        : captiveRedirect.status === 'FAIL'
+          ? `FAIL — ${captiveRedirect.detail ?? 'no interception'}`
+          : 'NOT TESTED';
+    const renderedStateText =
+      loginPageRendered.status === 'PASS'
+        ? 'PASS (login form rendered)'
+        : loginPageRendered.status === 'FAIL'
+          ? `FAIL — ${loginPageRendered.detail ?? 'form not rendered'}`
+          : 'NOT TESTED';
+    const networkStateText =
+      networkPreconditions.status === 'PASS'
+        ? 'PASS (network prerequisites proven)'
+        : networkPreconditions.status === 'FAIL'
+          ? `FAIL — ${networkPreconditions.detail?.split('\n')[0] ?? 'network prerequisites not proven'}`
+          : 'NOT PROVEN';
     const contentPhrase = filesVerifiedByContent.status === 'PASS' ? ' + content re-read matched' : '';
     const resolutionNote =
       profileResolution === 'requested'
@@ -1303,6 +1383,8 @@ export class RouterOsWorker implements IRouterWorker {
       serverAmbiguous: resolvedServerAmbiguous,
       resolutionNotes,
       verification,
+      publishOutcome,
+      publishOutcomeLabel: publishOutcomeLabel(publishOutcome),
       loginHtmlExpectedBytes,
       loginHtmlVerifiedBytes,
       originalProfileName,
@@ -1314,7 +1396,7 @@ export class RouterOsWorker implements IRouterWorker {
       // Only meaningful when rollbackAttempted is true; never claimed without
       // a post-restore read-back.
       rollbackVerified: false,
-      message: `Uploaded ${written.length} captive portal file(s) to ${stagingDir}/ and verified them by byte size (${verified.length}/${written.length})${contentPhrase}. Target resolved by unified rules: ${resolutionNote} → profile "${profileUpdated ?? originalProfileName}"${resolvedServerName ? ` via server "${resolvedServerName}"` : ''}${resolvedServerInterface ? ` on interface "${resolvedServerInterface}"` : ''}${resolvedServerAmbiguous ? ' (several servers share this profile — none was picked arbitrarily)' : ''}; read-after-write confirmed the effective served directory is "${stagingDir}" (previous directory "${originalHtmlDirectory ?? 'hotspot'}" kept for rollback). Page served over HTTP: ${pageStateText}; authentication: NOT TESTED.${fullyOperational ? ' All verification stages proven — the portal is operational.' : ' This success covers upload and path activation ONLY and does NOT mean the portal is working end-to-end — see the verification object.'}`,
+      message: `Uploaded ${written.length} captive portal file(s) to ${stagingDir}/ and verified them by byte size (${verified.length}/${written.length})${contentPhrase}. Target resolved by unified rules: ${resolutionNote} → profile "${profileUpdated ?? originalProfileName}"${resolvedServerName ? ` via server "${resolvedServerName}"` : ''}${resolvedServerInterface ? ` on interface "${resolvedServerInterface}"` : ''}${resolvedServerAmbiguous ? ' (several servers share this profile — none was picked arbitrarily)' : ''}; read-after-write confirmed the effective served directory is "${stagingDir}" (previous directory "${originalHtmlDirectory ?? 'hotspot'}" kept for rollback). Page served over HTTP: ${pageStateText}; captive redirect: ${redirectStateText}; login form rendered: ${renderedStateText}; network prerequisites: ${networkStateText}; authentication: NOT TESTED.${fullyOperational ? ' All verification stages proven — the portal is operational.' : ` This result is "${publishOutcomeLabel(publishOutcome)}" and does NOT mean the portal is working end-to-end — see the verification object.`}`,
     };
   }
 

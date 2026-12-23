@@ -7,7 +7,7 @@
 // =============================================================================
 
 // ---------- Enumerations ----------
-import type { HotspotPublishVerification } from './hotspot-target-resolution';
+import type { HotspotPublishVerification, PublishOutcome } from './hotspot-target-resolution';
 import type { HotspotApprovalBinding, HotspotPublishContext } from './hotspot-reconciliation';
 
 /** Tenant account status */
@@ -654,6 +654,14 @@ export interface HotspotPortalPublishResult {
    * never reported as a pass. See `isPortalFullyOperational`.
    */
   verification?: HotspotPublishVerification;
+  /**
+   * Honest outcome derived from `verification` (never from the upload alone):
+   * FULLY_VERIFIED | PARTIALLY_VERIFIED | PENDING | FAILED. Produced by
+   * `derivePublishOutcome` so the API, Agent and every UI agree.
+   */
+  publishOutcome?: PublishOutcome;
+  /** Arabic label for `publishOutcome`. */
+  publishOutcomeLabel?: string;
   /** Expected UTF-8 byte size of login.html before upload (when present in the bundle). */
   loginHtmlExpectedBytes?: number;
   /** Verified byte size of login.html read back from the router after upload. */
@@ -697,6 +705,8 @@ export interface HotspotInspectionResult {
 // ---------- Unified Hotspot target resolution + staged publish verification ----------
 // Single source of truth shared by the API, the LAN Agent and (mirrored) Flutter.
 export * from './hotspot-target-resolution';
+export * from './hotspot-network-preconditions';
+export * from './hotspot-captive-verification';
 
 // ---------- Smart Legacy Reconciliation: provenance + safe target plan ----------
 // Same single-source-of-truth contract, mirrored line-for-line in Dart.

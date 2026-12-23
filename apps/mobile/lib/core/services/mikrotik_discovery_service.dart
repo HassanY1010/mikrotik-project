@@ -12,6 +12,8 @@ import '../models/models.dart';
 import 'ntp_duplicate_reconciler.dart';
 import 'provisioning_verification.dart';
 import 'hotspot_target_resolution.dart';
+import 'hotspot_network_preconditions.dart';
+import 'hotspot_captive_verification.dart';
 import 'hotspot_ownership.dart';
 import 'hotspot_reconciliation.dart';
 
@@ -3846,13 +3848,38 @@ class MikrotikDiscoveryService {
         }
       }
 
-      // 3. HTTP probe of the login page — the ONLY stage that can show the
-      //    page is really served. It never fails the publish; it only labels
-      //    the stage honestly (PASS / FAIL / NOT_TESTED + reason).
-      final PublishVerificationStage pageServedOverHttp = await _probeHotspotPage(
+      // 3a. READ-ONLY NETWORK PRECONDITIONS — everything that actually
+      //     decides whether a client device can SEE the page (addresses,
+      //     interfaces, bridge ports, DHCP, DNS) used to be never read here.
+      //     Read-only, isolated per command, never fails the publish: an
+      //     unreadable slice is NOT_TESTED, a proven breakage is FAIL, and
+      //     neither may be reported as success.
+      PublishVerificationStage networkPreconditions;
+      try {
+        final collection = await readNetworkPreconditionReads(
+          (command) => client.sendCommand(command),
+          hotspotServers: _asRouterAttributes(serverRows),
+          profile: target.profile,
+        );
+        final evaluation = evaluateNetworkPreconditions(
+          collection.reads,
+          serverInterface: resolvedServerInterface,
+          clientInterface: clientInterface,
+        );
+        networkPreconditions = networkPreconditionStage(evaluation);
+      } catch (netErr) {
+        networkPreconditions = notTestedStage('تعذرت قراءة متطلبات الشبكة: $netErr');
+      }
+
+      // 3b. HTTP probe — THREE independent facts (direct serving, captive
+      //     redirect, login form rendering). It never fails the publish; it
+      //     only labels the stages honestly (PASS / FAIL / NOT_TESTED).
+      final captiveEvidence = await _probeCaptivePortal(
         host: host,
         hotspotAddress: hotspotAddress,
+        dnsName: target.profile['dns-name'],
       );
+      final pageServedOverHttp = captiveEvidence.pageServedOverHttp;
 
       // Staged verification: every stage independent, never a blanket success.
       final verification = HotspotPublishVerification(
@@ -3870,18 +3897,39 @@ class MikrotikDiscoveryService {
           'البروفايل ($targetProfileName) مرتبط بخادم هوتسبوت نشط${resolvedServerName != null ? ' ($resolvedServerName)' : ''}${resolvedServerInterface != null ? ' على الواجهة ($resolvedServerInterface)' : ''}.',
         ),
         htmlDirectorySwitch: _htmlSwitchStage(profileSwitchVerified, stagingDir),
+        networkPreconditions: networkPreconditions,
         pageServedOverHttp: pageServedOverHttp,
+        captiveRedirect: captiveEvidence.captiveRedirect,
+        loginPageRendered: captiveEvidence.loginPageRendered,
         authentication: notTestedStage(
           'لم تُجرَ مصادقة فعلية (لا اختبار ميداني ولا بيانات اختبار من هذه البيئة).',
         ),
       );
 
       final fullyOperational = verification.fullyOperational;
+      final publishOutcome = derivePublishOutcome(verification, apiStatus: 'COMPLETED');
       final pageStateText = pageServedOverHttp.status == PublishVerificationStage.pass
           ? 'ناجح (صفحة الدخول تُقدَّم عبر HTTP)'
           : pageServedOverHttp.status == PublishVerificationStage.fail
               ? 'فشل — ${pageServedOverHttp.detail ?? 'لا تُقدَّم الصفحة'}'
               : 'لم يُجرَ';
+      final redirectStage = verification.captiveRedirect;
+      final redirectStateText = redirectStage.status == PublishVerificationStage.pass
+          ? 'ناجح (اعتراض الطلبات وإعادة التوجيه إلى البوابة مثبتة)'
+          : redirectStage.status == PublishVerificationStage.fail
+              ? 'فشل — ${redirectStage.detail ?? 'لا يوجد اعتراض'}'
+              : 'لم يُجرَ';
+      final renderedStage = verification.loginPageRendered;
+      final renderedStateText = renderedStage.status == PublishVerificationStage.pass
+          ? 'ناجح (نموذج الدخول ظاهر)'
+          : renderedStage.status == PublishVerificationStage.fail
+              ? 'فشل — ${renderedStage.detail ?? 'النموذج غير ظاهر'}'
+              : 'لم يُجرَ';
+      final networkStateText = networkPreconditions.status == PublishVerificationStage.pass
+          ? 'ناجح (متطلبات الشبكة مثبتة)'
+          : networkPreconditions.status == PublishVerificationStage.fail
+              ? 'فشل — ${networkPreconditions.detail?.split('\n').first ?? 'متطلبات الشبكة غير مثبتة'}'
+              : 'لم يُثبَت';
       final contentPhrase =
           filesVerifiedByContent.status == PublishVerificationStage.pass ? ' وتطابق المحتوى نصياً' : '';
       final resolutionNote =
@@ -3892,6 +3940,7 @@ class MikrotikDiscoveryService {
         'stagingDirectory': stagingDir,
         'filesWritten': filesWritten,
         'filesVerified': filesVerified,
+        'verifiedFilesCount': filesVerified.length,
         'profileUpdated': profileUpdated,
         'allProfilesUpdated': [profileUpdated],
         'profileSwitchVerified': profileSwitchVerified,
@@ -3901,6 +3950,10 @@ class MikrotikDiscoveryService {
         'serverAmbiguous': resolvedServerAmbiguous,
         'resolutionNotes': resolutionNotes,
         'verification': verification.toJson(),
+        // Honest outcome derived from the evidence — the UI must render THIS
+        // instead of an unconditional green success.
+        'publishOutcome': publishOutcome,
+        'publishOutcomeLabel': publishOutcomeLabel(publishOutcome),
         if (loginHtmlExpectedBytes != null) 'loginHtmlExpectedBytes': loginHtmlExpectedBytes,
         if (loginHtmlVerifiedBytes != null) 'loginHtmlVerifiedBytes': loginHtmlVerifiedBytes,
         'originalProfileName': targetProfileName,
@@ -3911,7 +3964,7 @@ class MikrotikDiscoveryService {
         'rollbackAttempted': false,
         'rollbackVerified': false,
         'message':
-            'تم رفع ${filesWritten.length} ملف إلى ($stagingDir) والتحقق من أحجامها بالبايت (${filesVerified.length}/$filesToWriteCount)$contentPhrase، وتحديد الهدف عبر القواعد الموحدة: $resolutionNote → البروفايل ($profileUpdated)${resolvedServerName != null ? ' عبر الخادم ($resolvedServerName)' : ''}${resolvedServerInterface != null ? ' على الواجهة ($resolvedServerInterface)' : ''}${resolvedServerAmbiguous ? ' (عدة خوادم على نفس البروفايل — لم يُخترَ واحد عشوائياً)' : ''}، وتأكيد قراءة html-directory=($stagingDir) بعد التغيير (المجلد السابق ($originalHtmlDirectory) محفوظ للتراجع). الحالة التشغيلية: تقديم الصفحة عبر HTTP = $pageStateText؛ المصادقة = لم تُجرَ.${fullyOperational ? ' كل مراحل التحقق مثبتة — البوابة تعمل.' : ' هذا النجاح يخص الرفع وتفعيل المسار فقط ولا يعني أن البوابة تعمل بالكامل — راجع حقل verification.'}',
+            'تم رفع ${filesWritten.length} ملف إلى ($stagingDir) والتحقق من أحجامها بالبايت (${filesVerified.length}/$filesToWriteCount)$contentPhrase، وتحديد الهدف عبر القواعد الموحدة: $resolutionNote → البروفايل ($profileUpdated)${resolvedServerName != null ? ' عبر الخادم ($resolvedServerName)' : ''}${resolvedServerInterface != null ? ' على الواجهة ($resolvedServerInterface)' : ''}${resolvedServerAmbiguous ? ' (عدة خوادم على نفس البروفايل — لم يُخترَ واحد عشوائياً)' : ''}، وتأكيد قراءة html-directory=($stagingDir) بعد التغيير (المجلد السابق ($originalHtmlDirectory) محفوظ للتراجع). الحالة التشغيلية: تقديم الصفحة عبر HTTP = $pageStateText؛ اعتراض البوابة وإعادة التوجيه = $redirectStateText؛ عرض نموذج الدخول = $renderedStateText؛ متطلبات الشبكة = $networkStateText؛ المصادقة = لم تُجرَ.${fullyOperational ? ' كل مراحل التحقق مثبتة — البوابة تعمل.' : ' هذا النجاح يخص (${publishOutcomeLabel(publishOutcome)}) ولا يعني أن البوابة تعمل بالكامل — راجع حقل verification.'}',
       };
     } finally {
       await client.close();
@@ -3933,80 +3986,102 @@ class MikrotikDiscoveryService {
         )
       : notTestedStage('لم يتم تبديل html-directory.');
 
-  /// HTTP probe of the login page — the ONLY stage that can show the page is
-  /// really served. Never fails the publish; only labels the stage
-  /// PASS / FAIL / NOT_TESTED with an explicit reason (mirror of
-  /// apps/api/src/modules/portal/hotspot-page-probe.ts).
-  Future<PublishVerificationStage> _probeHotspotPage({
+  /// Three-way HTTP probe of the captive portal (mirror of the Agent probe in
+  /// apps/agent/src/router/page-probe.ts and the API probe in
+  /// apps/api/src/modules/portal/hotspot-page-probe.ts). Every judgement is
+  /// delegated to the shared `evaluateCaptiveEvidence` so the three vantage
+  /// points cannot disagree:
+  ///
+  ///   A. direct serving  — can `http://<hotspot-address>/login.html` answer?
+  ///   B. captive redirect — is a controlled plain-HTTP URL intercepted and
+  ///                         redirected to the CONFIGURED portal (host + path)?
+  ///                         An arbitrary 302 is never a pass.
+  ///   C. login rendering — does the login URL really contain the form?
+  ///
+  /// Never fails the publish; only labels the stages PASS / FAIL /
+  /// NOT_TESTED with an explicit reason.
+  Future<CaptiveProbeEvidence> _probeCaptivePortal({
     required String host,
     String? hotspotAddress,
+    String? dnsName,
     Duration timeout = const Duration(seconds: 3),
   }) async {
     final target =
         (hotspotAddress != null && hotspotAddress.trim().isNotEmpty) ? hotspotAddress.trim() : host.trim();
-    final url = 'http://$target/login.html';
     if (target.isEmpty) {
-      return PublishVerificationStage(PublishVerificationStage.notTested, 'لا يوجد عنوان للاختبار.');
+      return evaluateCaptiveEvidence(
+        const CaptiveProbeRawEvidence(),
+        expectations: CaptiveProbeExpectations(expectedHost: dnsName),
+      );
     }
+
+    final directUrl = loginPageUrl(target);
+    final redirectUrl = captiveProbeUrl(target, captiveProbeToken());
+
+    final direct = await _httpExchange(directUrl, timeout);
+    final redirect = await _httpExchange(redirectUrl, timeout);
+    final rendered = await _followRedirects(directUrl, timeout);
+
+    return evaluateCaptiveEvidence(
+      CaptiveProbeRawEvidence(direct: direct, redirect: redirect, rendered: rendered),
+      expectations: CaptiveProbeExpectations(expectedHost: dnsName),
+    );
+  }
+
+  /// Single plain-HTTP request WITHOUT following redirects.
+  Future<CaptiveHttpExchange> _httpExchange(String url, Duration timeout) async {
+    if (url.isEmpty) return const CaptiveHttpExchange(url: '');
     final client = HttpClient()..connectionTimeout = timeout;
     try {
       final req = await client.getUrl(Uri.parse(url)).timeout(timeout);
       req.followRedirects = false;
       final res = await req.close().timeout(timeout);
 
-      if (res.statusCode >= 300 && res.statusCode < 400) {
-        final location = res.headers.value('location') ?? '';
-        if (RegExp('login', caseSensitive: false).hasMatch(location)) {
-          return PublishVerificationStage(
-            PublishVerificationStage.pass,
-            'الراوتر حوّل الطلب إلى ($location) — خدمة Hotspot اعتراضية نشطة وصفحة الدخول تُقدَّم. [$url]',
-          );
-        }
-        return PublishVerificationStage(
-          PublishVerificationStage.fail,
-          'استجابة توجيه ${res.statusCode} إلى (${location.isEmpty ? 'بدون موقع' : location}) لا تشير إلى صفحة تسجيل الدخول. [$url]',
-        );
-      }
-
-      final buffer = StringBuffer();
-      await for (final piece in res.transform(utf8.decoder)) {
-        buffer.write(piece);
-        if (buffer.length > 65536) break;
-      }
-      final body = buffer.toString();
-
+      String? body;
       if (res.statusCode >= 200 && res.statusCode < 300) {
-        if (RegExp('link-login-only|<form', caseSensitive: false).hasMatch(body)) {
-          return PublishVerificationStage(
-            PublishVerificationStage.pass,
-            'استجابة HTTP ${res.statusCode} تحتوي على نموذج تسجيل الدخول (${body.length} بايت). [$url]',
-          );
+        final buffer = StringBuffer();
+        await for (final piece in res.transform(utf8.decoder)) {
+          buffer.write(piece);
+          if (buffer.length >= 65536) break;
         }
-        return PublishVerificationStage(
-          PublishVerificationStage.fail,
-          'استجابة HTTP ${res.statusCode} لكن المحتوى ليس صفحة دخول Hotspot (${body.length} بايت). [$url]',
-        );
+        body = buffer.toString();
+      } else {
+        await res.drain<void>();
       }
-      return PublishVerificationStage(
-        PublishVerificationStage.fail,
-        'استجابة HTTP ${res.statusCode} من الراوتر. [$url]',
+
+      return CaptiveHttpExchange(
+        url: url,
+        status: res.statusCode,
+        location: res.headers.value('location'),
+        body: body,
       );
     } catch (err) {
       final text = err.toString();
       final refused = text.contains('refused') || text.contains('10061') || text.contains('111');
-      if (err is SocketException && refused) {
-        return PublishVerificationStage(
-          PublishVerificationStage.fail,
-          'العنوان يستجيب على مستوى الشبكة لكن لا توجد خدمة HTTP للصفحة على المنفذ 80 ($text). [$url]',
-        );
-      }
-      return PublishVerificationStage(
-        PublishVerificationStage.notTested,
-        'تعذر الوصول إلى $url من موقع التنفيذ ($text) — لم يُجرَ اختبار تقديم الصفحة.',
+      return CaptiveHttpExchange(
+        url: url,
+        error: text,
+        refused: refused && err is SocketException,
       );
     } finally {
       client.close(force: true);
     }
+  }
+
+  /// Follows at most 3 hops and returns the final exchange.
+  Future<CaptiveHttpExchange> _followRedirects(String startUrl, Duration timeout) async {
+    var current = startUrl;
+    var last = await _httpExchange(current, timeout);
+    for (var hop = 0; hop < 3; hop++) {
+      final status = last.status ?? 0;
+      final location = last.location;
+      if (status < 300 || status >= 400 || location == null || location.isEmpty) break;
+      final resolved = Uri.tryParse(current)?.resolve(location);
+      if (resolved == null) break;
+      current = resolved.toString();
+      last = await _httpExchange(current, timeout);
+    }
+    return last;
   }
 
   /// Fetches total count of live Hotspot users in MikroTik router memory (/ip/hotspot/user/print =count-only=)

@@ -40,10 +40,17 @@ import {
   notTestedStage,
   isPortalFullyOperational,
   pendingPublishVerification,
+  readNetworkPreconditionReads,
+  evaluateNetworkPreconditions,
+  networkPreconditionStage,
+  derivePublishOutcome,
+  publishOutcomeLabel,
   type HotspotPublishVerification,
+  type PublishOutcome,
   type PublishVerificationStage,
   type RouterAttributes,
   type HotspotOwnershipEvidence,
+  type CaptiveProbeEvidence,
 } from '@mikrotik-saas/shared-types';
 
 @Injectable()
@@ -480,6 +487,13 @@ export class PortalService {
     resolutionNotes?: string[];
     /** Staged verification — see `HotspotPublishVerification`. */
     verification?: HotspotPublishVerification;
+    /**
+     * Honest outcome derived from `verification` (never derived from the
+     * upload alone): FULLY_VERIFIED | PARTIALLY_VERIFIED | PENDING | FAILED.
+     */
+    publishOutcome?: PublishOutcome;
+    /** Arabic label for `publishOutcome`. */
+    publishOutcomeLabel?: string;
     loginHtmlExpectedBytes?: number;
     loginHtmlVerifiedBytes?: number;
     originalProfileName?: string;
@@ -1174,26 +1188,91 @@ export class PortalService {
           store.set(template.id, template);
         }
 
-        // 3g. HTTP probe of the login page — the ONLY stage that can show the
-        // page is really served. Optional (no probe bound ⇒ NOT_TESTED) and it
-        // never fails the publish; it only labels the stage honestly.
+        // 3g-1. READ-ONLY NETWORK PRECONDITIONS. Everything that actually
+        // decides whether a client device can SEE the page — addressing,
+        // interfaces, bridge membership, DHCP, DNS — used to be never read
+        // during a publish. Read-only, isolated per command, and it NEVER
+        // fails the publish: an unreadable slice is NOT_TESTED, a proven
+        // breakage is FAIL, and neither is allowed to be reported as success.
+        let networkPreconditions: PublishVerificationStage;
+        try {
+          const collected = await readNetworkPreconditionReads(
+            async (command) => {
+              const res = await client.executeCommand(command);
+              const rows = Array.isArray(res) ? res : [res];
+              const trap = rows.find((r: any) => r?.type === '!trap');
+              if (trap) throw new Error(trap.attributes?.message ?? 'RouterOS trap');
+              return rows
+                .filter((r: any) => r?.type === '!re')
+                .map((r: any) => (r.attributes ?? {}) as Record<string, string>);
+            },
+            {
+              hotspotServers: hsRecs.map((r: any) => (r.attributes ?? {}) as Record<string, string>),
+              profile: (targetResolution.profile ?? null) as Record<string, string> | null,
+            },
+          );
+          const evaluation = evaluateNetworkPreconditions(collected.reads, {
+            serverInterface: resolvedServerInterface,
+            clientInterface: dto.clientInterface?.trim() || null,
+          });
+          networkPreconditions = networkPreconditionStage(evaluation);
+          if (collected.errors.length > 0) {
+            this.logger.warn(
+              `Network precondition reads incomplete on ${device.name}: ${collected.errors.join(' | ')}`,
+            );
+          }
+        } catch (netErr) {
+          networkPreconditions = notTestedStage(
+            `تعذرت قراءة متطلبات الشبكة: ${netErr instanceof Error ? netErr.message : String(netErr)}`,
+          );
+        }
+
+        // 3g-2. HTTP probe — THREE independent facts (direct serving,
+        // captive redirect, login form rendering). Optional (no probe bound ⇒
+        // NOT_TESTED) and it never fails the publish; it only labels the
+        // stages honestly.
         let pageServedOverHttp: PublishVerificationStage;
+        let captiveRedirect: PublishVerificationStage;
+        let loginPageRendered: PublishVerificationStage;
         if (this.pageProbe) {
           try {
             const probeRes = await this.pageProbe.probe({
               host: (device as any).host ?? '',
               hotspotAddress: targetResolution.profile['hotspot-address'] ?? null,
+              dnsName: targetResolution.profile['dns-name'] ?? null,
             });
-            pageServedOverHttp = { status: probeRes.status, detail: `${probeRes.detail} [${probeRes.url}]` };
+            const evidence = (probeRes as { evidence?: CaptiveProbeEvidence }).evidence;
+            if (evidence && evidence.pageServedOverHttp) {
+              pageServedOverHttp = {
+                status: evidence.pageServedOverHttp.status,
+                detail: `${evidence.pageServedOverHttp.detail} [${probeRes.url}]`,
+              };
+              captiveRedirect = evidence.captiveRedirect;
+              loginPageRendered = evidence.loginPageRendered;
+            } else {
+              // Legacy probe contract (older injected doubles): only the
+              // direct-serving label exists, so the two independent stages
+              // stay honestly NOT_TESTED instead of inheriting a pass.
+              pageServedOverHttp = { status: probeRes.status, detail: `${probeRes.detail} [${probeRes.url}]` };
+              captiveRedirect = notTestedStage(
+                'المجس المحقون لا يعيد دليل اعتراض (عقد قديم) — لم يُجرَ اختبار إعادة التوجيه.',
+              );
+              loginPageRendered = notTestedStage(
+                'المجس المحقون لا يعيد دليل عرض النموذج — لم يُجرَ اختبار عرض نموذج الدخول.',
+              );
+            }
           } catch (probeErr) {
-            pageServedOverHttp = notTestedStage(
-              `تعذر تنفيذ اختبار الصفحة: ${probeErr instanceof Error ? probeErr.message : String(probeErr)}`,
-            );
+            const reason = `تعذر تنفيذ اختبار الصفحة: ${probeErr instanceof Error ? probeErr.message : String(probeErr)}`;
+            pageServedOverHttp = notTestedStage(reason);
+            captiveRedirect = notTestedStage(reason);
+            loginPageRendered = notTestedStage(reason);
           }
         } else {
-          pageServedOverHttp = notTestedStage(
-            'لم يُجرَ اختبار الصفحة عبر HTTP: لا يوجد مجس صفحة مربوط بهذه البيئة (اختبارات آلية أو بيئة بلا وصول للراوتر).',
-          );
+          const reason =
+            'لم يُجرَ اختبار الصفحة عبر HTTP: لا يوجد مجس صفحة مربوط بهذه البيئة (اختبارات آلية أو بيئة بلا وصول للراوتر).';
+          pageServedOverHttp = notTestedStage(reason);
+          captiveRedirect = notTestedStage(reason);
+          loginPageRendered = notTestedStage(reason);
         }
 
         // Staged verification: every stage independent, never a blanket success.
@@ -1217,19 +1296,35 @@ export class PortalService {
                 detail: `قراءة بعد الكتابة أكدت html-directory=(${stagingDir}) وأن المجلد الفعلي المُقدَّم هوه.`,
               }
             : notTestedStage('لم يتم تبديل html-directory.'),
+          networkPreconditions,
           pageServedOverHttp,
+          captiveRedirect,
+          loginPageRendered,
           authentication: notTestedStage(
             'لم تُجرَ مصادقة فعلية (لا اختبار ميداني ولا بيانات اختبار من هذه البيئة).',
           ),
         };
 
         const fullyOperational = isPortalFullyOperational(verification);
+        const publishOutcome = derivePublishOutcome(verification, 'COMPLETED');
         const pageStateText =
           pageServedOverHttp.status === 'PASS'
             ? 'ناجح (صفحة الدخول تُقدَّم عبر HTTP)'
             : pageServedOverHttp.status === 'FAIL'
               ? `فشل — ${pageServedOverHttp.detail ?? 'لا تُقدَّم الصفحة'}`
               : 'لم يُجرَ';
+        const redirectStateText =
+          captiveRedirect.status === 'PASS'
+            ? 'ناجح (اعتراض الطلبات وإعادة التوجيه إلى البوابة مثبتة)'
+            : captiveRedirect.status === 'FAIL'
+              ? `فشل — ${captiveRedirect.detail ?? 'لا يوجد اعتراض'}`
+              : 'لم يُجرَ';
+        const networkStateText =
+          networkPreconditions.status === 'PASS'
+            ? 'ناجح (متطلبات الشبكة مثبتة)'
+            : networkPreconditions.status === 'FAIL'
+              ? `فشل — ${networkPreconditions.detail?.split('\n')[0] ?? 'متطلبات الشبكة غير مثبتة'}`
+              : 'لم يُثبَت';
         const contentPhrase =
           filesVerifiedByContent.status === 'PASS' ? ' وتطابق المحتوى نصياً' : '';
         const resolutionNote =
@@ -1254,6 +1349,10 @@ export class PortalService {
           serverAmbiguous: resolvedServerAmbiguous,
           resolutionNotes,
           verification,
+          // Honest outcome derived from the evidence — the UI must render THIS
+          // instead of an unconditional green success.
+          publishOutcome,
+          publishOutcomeLabel: publishOutcomeLabel(publishOutcome),
           loginHtmlExpectedBytes,
           loginHtmlVerifiedBytes,
           originalProfileName,
@@ -1265,7 +1364,7 @@ export class PortalService {
           // Only meaningful when rollbackAttempted is true; never claimed
           // without a post-restore read-back.
           rollbackVerified: false,
-          message: `تم رفع ${filesWritten.length} ملف إلى (${stagingDir}) والتحقق من أحجامها بالبايت (${filesVerified.length}/${filesToWrite.length})${contentPhrase}، وتحديد الهدف عبر القواعد الموحدة: ${resolutionNote} → البروفايل (${profileUpdated ?? originalProfileName})${resolvedServerName ? ` عبر الخادم (${resolvedServerName})` : ''}${resolvedServerInterface ? ` على الواجهة (${resolvedServerInterface})` : ''}${resolvedServerAmbiguous ? ' (عدة خوادم على نفس البروفايل — لم يُخترَ واحد عشوائياً)' : ''}، وتأكيد قراءة html-directory=(${stagingDir}) بعد التغيير (المجلد السابق (${originalHtmlDirectory ?? 'hotspot'}) محفوظ للتراجع). الحالة التشغيلية: تقديم الصفحة عبر HTTP = ${pageStateText}؛ المصادقة = لم تُجرَ.${fullyOperational ? ' كل مراحل التحقق مثبتة — البوابة تعمل.' : ' هذا النجاح يخص الرفع وتفعيل المسار فقط ولا يعني أن البوابة تعمل بالكامل — راجع حقل verification.'}`,
+          message: `تم رفع ${filesWritten.length} ملف إلى (${stagingDir}) والتحقق من أحجامها بالبايت (${filesVerified.length}/${filesToWrite.length})${contentPhrase}، وتحديد الهدف عبر القواعد الموحدة: ${resolutionNote} → البروفايل (${profileUpdated ?? originalProfileName})${resolvedServerName ? ` عبر الخادم (${resolvedServerName})` : ''}${resolvedServerInterface ? ` على الواجهة (${resolvedServerInterface})` : ''}${resolvedServerAmbiguous ? ' (عدة خوادم على نفس البروفايل — لم يُخترَ واحد عشوائياً)' : ''}، وتأكيد قراءة html-directory=(${stagingDir}) بعد التغيير (المجلد السابق (${originalHtmlDirectory ?? 'hotspot'}) محفوظ للتراجع). الحالة التشغيلية: تقديم الصفحة عبر HTTP = ${pageStateText}؛ اعتراض البوابة وإعادة التوجيه = ${redirectStateText}؛ عرض نموذج الدخول = ${loginPageRendered.status === 'PASS' ? 'ناجح (نموذج الدخول ظاهر)' : loginPageRendered.status === 'FAIL' ? `فشل — ${loginPageRendered.detail}` : 'لم يُجرَ'}؛ متطلبات الشبكة = ${networkStateText}؛ المصادقة = لم تُجرَ.${fullyOperational ? ' كل مراحل التحقق مثبتة — البوابة تعمل.' : ` هذا النجاح يخص (${publishOutcomeLabel(publishOutcome)}) ولا يعني أن البوابة تعمل بالكامل — راجع حقل verification.`}`,
         };
       } catch (directErr) {
         if (

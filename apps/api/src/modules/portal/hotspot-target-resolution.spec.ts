@@ -3,6 +3,8 @@ import {
   notTestedStage,
   pendingPublishVerification,
   isPortalFullyOperational,
+  derivePublishOutcome,
+  publishOutcomeLabel,
   NOT_TESTED_NO_FIELD_ACCESS,
   type RouterAttributes,
   type HotspotPublishVerification,
@@ -254,6 +256,27 @@ describe('resolveHotspotTarget — unified server/profile resolution', () => {
       expect(res.serverInterface).toBeNull();
       expect(res.servers).toHaveLength(2);
       expect(res.notes.join(' ')).toContain('لم يتم اختيار خادم واحد عشوائياً');
+      // Explicit diagnostic state: without a pinned clientInterface the
+      // ambiguity is surfaced as a machine-readable code, never absorbed.
+      expect(res.notes.join(' ')).toContain('REQUIRES_USER_SELECTION');
+    });
+
+    it('pinning clientInterface on an ambiguous server set resolves it explicitly', () => {
+      const res = resolveHotspotTarget({
+        ...readOk,
+        profiles: [profile('hsprof1')],
+        servers: [
+          server({ '.id': '*s1', interface: 'bridge-local' }),
+          server({ '.id': '*s2', name: 'hs-second', interface: 'wlan2' }),
+        ],
+        clientInterface: 'wlan2',
+      });
+
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      expect(res.serverAmbiguous).toBe(false);
+      expect(res.serverInterface).toBe('wlan2');
+      expect(res.notes.join(' ')).not.toContain('REQUIRES_USER_SELECTION');
     });
 
     it('refuses when enabled servers point at DIFFERENT profiles (AMBIGUOUS_SERVER)', () => {
@@ -456,7 +479,10 @@ describe('staged publish verification (no false success)', () => {
     filesVerifiedByContent: pass(),
     profileBoundToServer: pass(),
     htmlDirectorySwitch: pass(),
+    networkPreconditions: pass(),
     pageServedOverHttp: pass(),
+    captiveRedirect: pass(),
+    loginPageRendered: pass(),
     authentication: pass(),
   });
 
@@ -474,7 +500,7 @@ describe('staged publish verification (no false success)', () => {
   it('pendingPublishVerification marks EVERY stage NOT_TESTED (PENDING/LOCAL_DEPLOY_REQUIRED)', () => {
     const v = pendingPublishVerification('النشر لم يصل إلى الراوتر بعد');
 
-    expect(Object.values(v)).toHaveLength(7);
+    expect(Object.values(v)).toHaveLength(10);
     for (const stage of Object.values(v)) {
       expect(stage.status).toBe('NOT_TESTED');
       expect(stage.detail).toContain('النشر لم يصل إلى الراوتر');
@@ -510,5 +536,70 @@ describe('staged publish verification (no false success)', () => {
     expect(isPortalFullyOperational(v)).toBe(false);
     expect(v.pageServedOverHttp.status).toBe('NOT_TESTED');
     expect(v.authentication.status).toBe('NOT_TESTED');
+    expect(derivePublishOutcome(v, 'COMPLETED')).toBe('PARTIALLY_VERIFIED');
+  });
+
+  it('a LEGACY 7-stage response (no new stages) can never read as fully operational', () => {
+    // Backward compatibility means "still parseable", NOT "still claimable":
+    // an older payload without networkPreconditions/captiveRedirect/
+    // loginPageRendered is missing evidence, so it must not be a pass.
+    const legacy: HotspotPublishVerification = {
+      filesUploaded: pass(),
+      filesVerifiedBySize: pass(),
+      filesVerifiedByContent: pass(),
+      profileBoundToServer: pass(),
+      htmlDirectorySwitch: pass(),
+      pageServedOverHttp: pass(),
+      authentication: pass(),
+    };
+
+    expect(isPortalFullyOperational(legacy)).toBe(false);
+    expect(derivePublishOutcome(legacy, 'COMPLETED')).toBe('PARTIALLY_VERIFIED');
+    expect(pendingPublishVerification('x').networkPreconditions?.status).toBe('NOT_TESTED');
+    expect(pendingPublishVerification('x').captiveRedirect?.status).toBe('NOT_TESTED');
+    expect(pendingPublishVerification('x').loginPageRendered?.status).toBe('NOT_TESTED');
+  });
+
+  describe('derivePublishOutcome (the only states a UI may show)', () => {
+    it('PENDING status wins — a queued command is never a success', () => {
+      expect(derivePublishOutcome(allPass(), 'PENDING')).toBe('PENDING');
+      expect(derivePublishOutcome(undefined, 'PENDING')).toBe('PENDING');
+    });
+
+    it('no verification at all is PENDING, never success', () => {
+      expect(derivePublishOutcome(null, 'COMPLETED')).toBe('PENDING');
+      expect(derivePublishOutcome(undefined, undefined)).toBe('PENDING');
+    });
+
+    it('FAILED status is FAILED', () => {
+      expect(derivePublishOutcome(allPass(), 'FAILED')).toBe('FAILED');
+    });
+
+    it('upload-only evidence is PARTIALLY_VERIFIED, not FULLY_VERIFIED', () => {
+      const v = pendingPublishVerification('x');
+      v.filesUploaded = pass('uploaded');
+      expect(derivePublishOutcome(v, 'COMPLETED')).toBe('PARTIALLY_VERIFIED');
+    });
+
+    it('every stage PASS is FULLY_VERIFIED', () => {
+      expect(derivePublishOutcome(allPass(), 'COMPLETED')).toBe('FULLY_VERIFIED');
+    });
+
+    it('a hard upload/switch failure is FAILED', () => {
+      const v = allPass();
+      v.filesVerifiedBySize = { status: 'FAIL', detail: 'size mismatch' };
+      expect(derivePublishOutcome(v, 'COMPLETED')).toBe('FAILED');
+    });
+
+    it('nothing proven yet is PENDING', () => {
+      expect(derivePublishOutcome(pendingPublishVerification('x'), 'COMPLETED')).toBe('PENDING');
+    });
+
+    it('labels are honest Arabic claims', () => {
+      expect(publishOutcomeLabel('FULLY_VERIFIED')).toContain('التحقق الكامل');
+      expect(publishOutcomeLabel('PARTIALLY_VERIFIED')).toContain('لم يُثبت عمل البوابة');
+      expect(publishOutcomeLabel('PENDING')).toContain('لم يُنفَّذ');
+      expect(publishOutcomeLabel('FAILED')).toContain('فشل');
+    });
   });
 });

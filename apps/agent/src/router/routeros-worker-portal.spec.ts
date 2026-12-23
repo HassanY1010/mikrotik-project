@@ -97,6 +97,21 @@ const makeWorker = (state: FakeRouterState) => {
       status: 'NOT_TESTED',
       url: 'http://stub/login.html',
       detail: 'Stubbed probe — no network access in unit tests.',
+      vantage: 'agent' as const,
+      evidence: {
+        pageServedOverHttp: {
+          status: 'NOT_TESTED' as const,
+          detail: 'Stubbed probe — no network access in unit tests.',
+        },
+        captiveRedirect: {
+          status: 'NOT_TESTED' as const,
+          detail: 'Stubbed probe — لم يُجرَ اختبار الاعتراض في الاختبارات.',
+        },
+        loginPageRendered: {
+          status: 'NOT_TESTED' as const,
+          detail: 'Stubbed probe — لم يُجرَ اختبار عرض نموذج الدخول في الاختبارات.',
+        },
+      },
     }),
   };
 
@@ -565,6 +580,21 @@ describe('RouterOsWorker.publishHotspotPortal (unified publish path)', () => {
         status: 'PASS',
         url: 'http://192.168.1.114/login.html',
         detail: 'HTTP 200 with a login form.',
+        vantage: 'agent' as const,
+        evidence: {
+          pageServedOverHttp: {
+            status: 'PASS' as const,
+            detail: 'HTTP 200 direct from the login URL — the file is served.',
+          },
+          captiveRedirect: {
+            status: 'PASS' as const,
+            detail: '302 interception to the configured portal.',
+          },
+          loginPageRendered: {
+            status: 'PASS' as const,
+            detail: 'login form present',
+          },
+        },
       }),
     };
 
@@ -594,6 +624,21 @@ describe('RouterOsWorker.publishHotspotPortal (unified publish path)', () => {
         status: 'NOT_TESTED',
         url: 'http://192.168.1.114/login.html',
         detail: 'Could not reach the router from the Agent.',
+        vantage: 'agent' as const,
+        evidence: {
+          pageServedOverHttp: {
+            status: 'NOT_TESTED' as const,
+            detail: 'Could not reach the router from the Agent.',
+          },
+          captiveRedirect: {
+            status: 'NOT_TESTED' as const,
+            detail: 'لم يُجرَ اختبار الاعتراض — الهدف غير قابل للوصول من موقع التنفيذ.',
+          },
+          loginPageRendered: {
+            status: 'NOT_TESTED' as const,
+            detail: 'لم يُجرَ اختبار عرض نموذج الدخول — الهدف غير قابل للوصول من موقع التنفيذ.',
+          },
+        },
       }),
     };
 
@@ -615,6 +660,23 @@ describe('RouterOsWorker.publishHotspotPortal (unified publish path)', () => {
         status: 'FAIL',
         url: 'http://192.168.1.114/login.html',
         detail: 'The address answers but no HTTP portal service is listening on port 80 (ECONNREFUSED).',
+        vantage: 'agent' as const,
+        evidence: {
+          pageServedOverHttp: {
+            status: 'FAIL' as const,
+            detail: 'The address answers but no HTTP portal service is listening on port 80 (ECONNREFUSED).',
+          },
+          // A refused connection proves NOTHING about interception or
+          // rendering: those two stages stay honestly NOT_TESTED.
+          captiveRedirect: {
+            status: 'NOT_TESTED' as const,
+            detail: 'تعذر الوصول — لم يُجرَ اختبار الاعتراض (فشل HTTPS لا يُستخدم أبداً كدليل على HTTP).',
+          },
+          loginPageRendered: {
+            status: 'NOT_TESTED' as const,
+            detail: 'تعذر الوصول — لم يُجرَ اختبار عرض نموذج الدخول.',
+          },
+        },
       }),
     };
 
@@ -625,6 +687,11 @@ describe('RouterOsWorker.publishHotspotPortal (unified publish path)', () => {
 
     expect(result.published).toBe(true);
     expect(result.verification?.pageServedOverHttp.status).toBe('FAIL');
+    // The three probe stages stay independent: a refused direct connection
+    // never becomes a redirect failure (and never a redirect pass).
+    expect(result.verification?.captiveRedirect?.status).toBe('NOT_TESTED');
+    expect(result.verification?.loginPageRendered?.status).toBe('NOT_TESTED');
+    expect(result.publishOutcome).not.toBe('FULLY_VERIFIED');
     expect(result.message).toContain('FAIL');
     expect(isPortalFullyOperational(result.verification!)).toBe(false);
   });

@@ -12,6 +12,7 @@ import '../../../core/storage/local_storage.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/router_password_prompt_dialog.dart';
 import '../services/hotspot_portal_validator.dart';
+import 'portal_publish_status_dialog.dart';
 
 enum PortalViewMode {
   twoOptions, // Initial screen displaying ONLY the 2 choices
@@ -32,6 +33,11 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
   // Selected preset for Ready-Made templates
   String _selectedPresetKey = 'MODERN_DARK';
   String? _selectedRouterId;
+  // Explicit client-network interface chosen by the operator (empty = leave
+  // the unified resolver to discover it). NEVER guessed from the management
+  // connection: an empty value simply means "no pin", and an ambiguous set of
+  // servers is refused by the resolver instead of silently resolved.
+  late final TextEditingController _clientInterfaceController;
   bool _isInspecting = false;
   bool _isPublishing = false;
 
@@ -121,6 +127,7 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
     _networkNameController = TextEditingController(
       text: (savedNetwork != null && savedNetwork.trim().isNotEmpty) ? savedNetwork : defaultNetwork,
     );
+    _clientInterfaceController = TextEditingController(text: '');
 
     final savedMethod = storage?.getHotspotLoginMethod();
     if (savedMethod != null && (savedMethod == 'VOUCHER' || savedMethod == 'USER_PASS' || savedMethod == 'BOTH')) {
@@ -139,6 +146,7 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
   @override
   void dispose() {
     _networkNameController.dispose();
+    _clientInterfaceController.dispose();
     super.dispose();
   }
 
@@ -289,6 +297,15 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
         if (isLocalOnly) 'compileOnly': true,
       };
 
+      // Explicit operator selection of the client-facing interface. It is sent
+      // ONLY when the operator typed it: nothing here ever guesses an
+      // interface from the management connection, and the resolver refuses an
+      // ambiguous server set instead of silently picking one.
+      final pinnedInterface = _clientInterfaceController.text.trim();
+      if (pinnedInterface.isNotEmpty) {
+        payload['clientInterface'] = pinnedInterface;
+      }
+
       if (isReadyMade) {
         final currentPreset = _presets[_selectedPresetKey] ?? _presets['MODERN_DARK']!;
         final customNetName = _networkNameController.text.trim().isNotEmpty
@@ -374,10 +391,22 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
 
       final raw = res.data;
       final data = (raw is Map && raw['data'] != null) ? raw['data'] : raw;
-      var msg = data is Map ? (data['message'] ?? 'تم نشر الصفحة والتحقق من وجودها بنجاح.') : 'تم النشر بنجاح.';
+      var msg = data is Map
+          ? (data['message'] ?? 'اكتمل إجراء النشر دون رسالة من الخادم — راجع مراحل التحقق قبل اعتبار البوابة تعمل.')
+          : 'اكتمل إجراء النشر دون نتيجة من الخادم — راجع مراحل التحقق قبل اعتبار البوابة تعمل.';
       var stagingDir = data is Map ? data['stagingDirectory']?.toString() : null;
       var origDir = data is Map ? data['originalHtmlDirectory']?.toString() : null;
       var origProf = data is Map ? data['originalProfileName']?.toString() : null;
+      // Evidence-driven dialog state. `verification` is NEVER discarded: the
+      // success dialog derives its title/colour/count from it (and from the
+      // publish outcome), never from the mere fact that a call returned.
+      Map<String, dynamic>? verificationMap;
+      String? publishOutcome = data is Map ? data['publishOutcome']?.toString() : null;
+      String? apiStatus = data is Map ? data['status']?.toString() : null;
+      int? verifiedFilesCount = data is Map ? _asInt(data['filesVerified']) : null;
+      if (data is Map) {
+        verificationMap = _asMap(data['verification']);
+      }
 
       if (data is Map &&
           (data['status'] == 'LOCAL_DEPLOY_REQUIRED' || data['requiresLocalExecution'] == true)) {
@@ -415,6 +444,9 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
               // Empty target = unified discovery (profile bound to the enabled
               // Hotspot server); a hardcoded name would be silently rejected.
               applyToProfile: '',
+              // Same explicit selection as the backend payload — it must reach
+              // `resolveHotspotTarget` on the local path too.
+              clientInterface: pinnedInterface.isEmpty ? null : pinnedInterface,
               applyToServer: localDecision?.server,
               htmlDirectoryConfirmed: localDecision?.approveHtmlDirectory ?? false,
               htmlDirectoryApproval: localDecision?.approvalBinding,
@@ -468,9 +500,15 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
         }
 
         msg = localRes['message']?.toString() ??
-            'تم رفع ملفات الصفحة بنجاح إلى الراوتر محلياً وتفعيل البروفايل.';
+            'تم رفع ملفات الصفحة محلياً — راجع مراحل التحقق قبل اعتبار البوابة تعمل.';
         stagingDir = localRes['stagingDirectory']?.toString();
         origProf = localRes['profileUpdated']?.toString();
+        // The local result carries the SAME staged verification object as the
+        // backend — it must reach the dialog instead of being thrown away.
+        verificationMap = _asMap(localRes['verification']);
+        publishOutcome = localRes['publishOutcome']?.toString();
+        apiStatus = 'COMPLETED';
+        verifiedFilesCount = _asInt(localRes['filesVerified']) ?? verifiedFilesCount;
       }
 
       // Persist active hotspot login method for cross-feature compatibility
@@ -487,7 +525,12 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
           routerName: selectedRouter.name,
           routerId: targetId,
           message: msg.toString(),
-          filesCount: isReadyMade ? 3 : (_importedBundle?.files.length ?? 1),
+          // The verified file count comes from the publish result — the old
+          // hardcoded `isReadyMade ? 3` claim is gone.
+          filesCount: verifiedFilesCount,
+          verification: verificationMap,
+          apiStatus: apiStatus,
+          publishOutcome: publishOutcome,
           stagingDirectory: stagingDir,
           originalHtmlDirectory: origDir,
           profileName: origProf,
@@ -841,117 +884,112 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
     return result ?? false;
   }
 
+  /// Explicit "client network interface" field. It is intentionally FREE
+  /// TEXT and never pre-filled: the interface must come from the operator (or
+  /// from a future picker fed by a router read), never be guessed from the
+  /// interface used to manage the router. Empty = discovery path.
+  Widget _buildClientInterfaceField(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'واجهة شبكة العملاء (اختياري):',
+          style: TextStyle(color: context.textPrimary, fontSize: 13, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 6),
+        TextFormField(
+          key: const Key('clientInterfaceField'),
+          controller: _clientInterfaceController,
+          onChanged: (_) => setState(() {}),
+          decoration: InputDecoration(
+            hintText: 'مثال: bridge-local — اتركها فارغة للاكتشاف التلقائي',
+            hintStyle: const TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+            helperText:
+                'تُستخدم لتأكيد الواجهة التي يخدمها خادم الهوتسبوت عند وجود عدة خوادم؛ لا يُشتق القيمة من واجهة الإدارة أبداً.',
+            helperMaxLines: 2,
+            filled: true,
+            fillColor: context.bgScaffold,
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: context.borderColor)),
+            enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: context.borderColor)),
+            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          ),
+          style: const TextStyle(fontSize: 13),
+        ),
+      ],
+    );
+  }
+
   void _showSuccessDialog({
     required String routerName,
     required String routerId,
     required String message,
-    required int filesCount,
+    int? filesCount,
+    Map<String, dynamic>? verification,
+    String? apiStatus,
+    String? publishOutcome,
     String? stagingDirectory,
     String? originalHtmlDirectory,
     String? profileName,
   }) {
-    showDialog(
+    // Evidence-driven rendering (see portal_publish_status_dialog.dart): the
+    // title, icon, colour, message and file count all come from the actual
+    // verification object — a PENDING or upload-only result can never be
+    // displayed as a verified working portal.
+    showPortalPublishStatusDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: ctx.bgCard,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(18),
-          side: const BorderSide(color: Color(0xFF10B981), width: 1.5),
-        ),
-        title: Row(
-          children: [
-            const Icon(Icons.check_circle_rounded, color: Color(0xFF10B981), size: 24),
-            const SizedBox(width: 8),
-            Text(
-              'تم النشر المرحلي والتحقق بنجاح',
-              style: TextStyle(color: ctx.textPrimary, fontSize: 16, fontWeight: FontWeight.bold),
-            ),
-          ],
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              message,
-              style: TextStyle(color: ctx.textSecondary, fontSize: 13, height: 1.5),
-            ),
-            const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: const Color(0xFF10B981).withOpacity(0.12),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: const Color(0xFF10B981).withOpacity(0.3)),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('الراوتر: $routerName', style: const TextStyle(color: Color(0xFF10B981), fontSize: 12, fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 4),
-                  Text('عدد الملفات التي تم التحقق منها: $filesCount', style: TextStyle(color: ctx.textSecondary, fontSize: 11)),
-                  const SizedBox(height: 4),
-                  Text('المجلد المرحلي النشط: ${stagingDirectory ?? "hotspot-staging"}', style: const TextStyle(color: AppTheme.primary, fontSize: 11)),
-                  if (originalHtmlDirectory != null && profileName != null) ...[
-                    const SizedBox(height: 4),
-                    Text('الإعداد الأصلي المحفوظ: $originalHtmlDirectory (بروفايل $profileName)', style: TextStyle(color: ctx.textSecondary, fontSize: 11)),
-                  ],
-                ],
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          if (originalHtmlDirectory != null && profileName != null)
-            TextButton.icon(
-              onPressed: () async {
-                Navigator.of(ctx).pop();
-                try {
-                  final apiClient = ref.read(apiClientProvider);
-                  await apiClient.post(
-                    ApiEndpoints.portalRollbackProfile(routerId),
-                    data: {
-                      'profileName': profileName,
-                      'htmlDirectory': originalHtmlDirectory,
-                    },
-                  );
-                  if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text('تم التراجع بنجاح وإعادة البروفايل ($profileName) إلى ($originalHtmlDirectory).'),
-                        backgroundColor: const Color(0xFF10B981),
-                      ),
-                    );
-                  }
-                } catch (e) {
-                  if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text('فشل أمر التراجع: $e'),
-                        backgroundColor: const Color(0xFFEF4444),
-                      ),
-                    );
-                  }
-                }
-              },
-              icon: const Icon(Icons.undo_rounded, size: 16, color: Color(0xFFF59E0B)),
-              label: const Text('تراجع إلى الصفحة السابقة', style: TextStyle(color: Color(0xFFF59E0B), fontSize: 12)),
-            ),
-          ElevatedButton(
-            onPressed: () {
-              Navigator.of(ctx).pop();
-              setState(() => _currentMode = PortalViewMode.twoOptions);
+      routerName: routerName,
+      message: message,
+      verification: verification,
+      apiStatus: apiStatus,
+      outcome: publishOutcome,
+      verifiedFilesCount: filesCount,
+      stagingDirectory: stagingDirectory,
+      originalHtmlDirectory: originalHtmlDirectory,
+      profileName: profileName,
+      onDone: () => setState(() => _currentMode = PortalViewMode.twoOptions),
+      onRollback: (String prof, String dir) async {
+        try {
+          final apiClient = ref.read(apiClientProvider);
+          await apiClient.post(
+            ApiEndpoints.portalRollbackProfile(routerId),
+            data: {
+              'profileName': prof,
+              'htmlDirectory': dir,
             },
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFF10B981),
-              foregroundColor: Colors.white,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-            ),
-            child: const Text('تم'),
-          ),
-        ],
-      ),
+          );
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('تم التراجع بنجاح وإعادة البروفايل ($prof) إلى ($dir).'),
+                backgroundColor: const Color(0xFF10B981),
+              ),
+            );
+          }
+        } catch (e) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('فشل أمر التراجع: $e'),
+                backgroundColor: const Color(0xFFEF4444),
+              ),
+            );
+          }
+        }
+      },
     );
+  }
+
+  /// Normalises a backend `verification` payload into a dialog-ready map.
+  static Map<String, dynamic>? _asMap(dynamic value) {
+    if (value is Map) return Map<String, dynamic>.from(value);
+    return null;
+  }
+
+  /// Length of a `filesVerified` array (null when absent/not a list).
+  static int? _asInt(dynamic value) {
+    if (value is List) return value.length;
+    if (value is int) return value;
+    return null;
   }
 
   // ---------------------------------------------------------------------------
@@ -1396,6 +1434,8 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
                       if (val != null) setState(() => _selectedRouterId = val);
                     },
                   ),
+                const SizedBox(height: 16),
+                _buildClientInterfaceField(context),
                 const SizedBox(height: 16),
 
                 // Deploy Button
@@ -2052,6 +2092,8 @@ class _HotspotPortalDesignerScreenState extends ConsumerState<HotspotPortalDesig
                       if (val != null) setState(() => _selectedRouterId = val);
                     },
                   ),
+                const SizedBox(height: 16),
+                _buildClientInterfaceField(context),
                 const SizedBox(height: 16),
 
                 // Deploy Button

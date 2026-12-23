@@ -384,8 +384,12 @@ export function resolveHotspotTarget(params: ResolveHotspotTargetParams): Hotspo
   const serverAmbiguous = candidates.length > 1;
   if (serverAmbiguous) {
     const ifaces = Array.from(new Set(candidates.map((s) => (s['interface'] ?? '').trim() || '(غير محدد)')));
+    // Explicit diagnostic state: when the operator did NOT pin an interface,
+    // the ambiguity is surfaced as a machine-readable code instead of being
+    // silently resolved to an arbitrary server.
+    const selectionState = iface ? ' (حُدِّدت واجهة العملاء صراحةً)' : ' [REQUIRES_USER_SELECTION]';
     notes.push(
-      `تنبيه: ${candidates.length} خوادم نشطة مرتبطة بالبروفايل (${profileName}) على الواجهات (${ifaces.join('، ')}) — لم يتم اختيار خادم واحد عشوائياً؛ تغيير html-directory على البروفايل ينطبق على الجميع.`,
+      `تنبيه: ${candidates.length} خوادم نشطة مرتبطة بالبروفايل (${profileName}) على الواجهات (${ifaces.join('، ')}) — لم يتم اختيار خادم واحد عشوائياً؛ تغيير html-directory على البروفايل ينطبق على الجميع.${selectionState}`,
     );
   }
 
@@ -450,10 +454,105 @@ export interface HotspotPublishVerification {
   profileBoundToServer: PublishVerificationStage;
   /** `html-directory` switch confirmed by a read-back of BOTH directory fields. */
   htmlDirectorySwitch: PublishVerificationStage;
-  /** The login page answered over HTTP from the probing location. */
+  /**
+   * Read-only network prerequisites (addresses / interfaces / bridge ports /
+   * DHCP / DNS / hotspot-address↔interface consistency). Optional for backward
+   * compatibility: an older response without this key must read as
+   * NOT_TESTED — never as a pass (see `isPortalFullyOperational`).
+   */
+  networkPreconditions?: PublishVerificationStage;
+  /**
+   * The login page answered over HTTP from the probing location.
+   *
+   * IMPORTANT: this stage proves ONLY that `/login.html` can be served. It is
+   * NOT proof that an arbitrary unauthenticated HTTP request is intercepted —
+   * that is `captiveRedirect`.
+   */
   pageServedOverHttp: PublishVerificationStage;
+  /**
+   * An unauthenticated request to a controlled plain-HTTP URL was intercepted
+   * and redirected to the CONFIGURED login portal (right host + login path).
+   * An arbitrary 302 is not a pass; a direct 200 is not a pass.
+   */
+  captiveRedirect?: PublishVerificationStage;
+  /**
+   * The page reached through the login URL actually renders the expected
+   * login form (markers present). A redirect alone never proves this.
+   */
+  loginPageRendered?: PublishVerificationStage;
   /** A real credential round-trip (CHAP/PAP/voucher) succeeded. */
   authentication: PublishVerificationStage;
+}
+
+/**
+ * The four honestly-derived publish outcomes the UI is allowed to show.
+ * `FULLY_VERIFIED` is reachable only when EVERY stage is proven PASS.
+ */
+export type PublishOutcome = 'FULLY_VERIFIED' | 'PARTIALLY_VERIFIED' | 'PENDING' | 'FAILED';
+
+const REQUIRED_STAGE_KEYS: (keyof HotspotPublishVerification)[] = [
+  'filesUploaded',
+  'filesVerifiedBySize',
+  'filesVerifiedByContent',
+  'profileBoundToServer',
+  'htmlDirectorySwitch',
+  'networkPreconditions',
+  'pageServedOverHttp',
+  'captiveRedirect',
+  'loginPageRendered',
+  'authentication',
+];
+
+function stageStatus(v: HotspotPublishVerification, key: keyof HotspotPublishVerification): PublishVerificationStageStatus | undefined {
+  const stage = v[key] as PublishVerificationStage | undefined;
+  return stage ? stage.status : undefined;
+}
+
+/**
+ * Derives what the UI may claim from the evidence actually present.
+ *
+ * - `apiStatus === 'PENDING'` (agent command not executed yet) → PENDING.
+ * - No verification object at all → PENDING (no evidence is never success).
+ * - Any upload/switch stage FAILED → FAILED.
+ * - Every stage PASS → FULLY_VERIFIED.
+ * - At least one stage PASS → PARTIALLY_VERIFIED (upload-only ≠ operational).
+ * - Nothing proven yet → PENDING.
+ */
+export function derivePublishOutcome(
+  verification: HotspotPublishVerification | null | undefined,
+  apiStatus?: string | null,
+): PublishOutcome {
+  const normalizedStatus = (apiStatus ?? '').toUpperCase();
+  if (normalizedStatus === 'PENDING') return 'PENDING';
+  if (normalizedStatus === 'FAILED') return 'FAILED';
+  if (!verification) return 'PENDING';
+
+  const hardFailureKeys: (keyof HotspotPublishVerification)[] = [
+    'filesUploaded',
+    'filesVerifiedBySize',
+    'filesVerifiedByContent',
+    'htmlDirectorySwitch',
+  ];
+  if (hardFailureKeys.some((k) => stageStatus(verification, k) === 'FAIL')) return 'FAILED';
+
+  if (isPortalFullyOperational(verification)) return 'FULLY_VERIFIED';
+
+  const anyPass = REQUIRED_STAGE_KEYS.some((k) => stageStatus(verification, k) === 'PASS');
+  return anyPass ? 'PARTIALLY_VERIFIED' : 'PENDING';
+}
+
+/** Arabic label for an outcome — single source of truth for every UI. */
+export function publishOutcomeLabel(outcome: PublishOutcome): string {
+  switch (outcome) {
+    case 'FULLY_VERIFIED':
+      return 'تم التحقق الكامل من عمل البوابة';
+    case 'PARTIALLY_VERIFIED':
+      return 'اكتمل الرفع — لم يُثبت عمل البوابة بعد';
+    case 'PENDING':
+      return 'النشر لم يُنفَّذ بعد';
+    case 'FAILED':
+      return 'فشل النشر';
+  }
 }
 
 export const NOT_TESTED_NO_FIELD_ACCESS =
@@ -475,12 +574,20 @@ export function pendingPublishVerification(reason: string): HotspotPublishVerifi
     filesVerifiedByContent: notTestedStage(reason),
     profileBoundToServer: notTestedStage(reason),
     htmlDirectorySwitch: notTestedStage(reason),
+    networkPreconditions: notTestedStage(reason),
     pageServedOverHttp: notTestedStage(reason),
+    captiveRedirect: notTestedStage(reason),
+    loginPageRendered: notTestedStage(reason),
     authentication: notTestedStage(reason),
   };
 }
 
-/** True only when EVERY stage is proven — the only state allowed to be called "البوابة تعمل". */
+/**
+ * True only when EVERY stage — including the three independent ones
+ * (`networkPreconditions`, `captiveRedirect`, `loginPageRendered`) — is
+ * proven PASS. The check is explicit on purpose: an absent optional stage
+ * (older response) must count as NOT proven, never as a pass.
+ */
 export function isPortalFullyOperational(v: HotspotPublishVerification): boolean {
-  return Object.values(v).every((s) => s.status === 'PASS');
+  return REQUIRED_STAGE_KEYS.every((key) => stageStatus(v, key) === 'PASS');
 }

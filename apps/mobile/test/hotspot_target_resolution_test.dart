@@ -459,7 +459,10 @@ void main() {
           filesVerifiedByContent: pass(),
           profileBoundToServer: pass(),
           htmlDirectorySwitch: pass(),
+          networkPreconditions: pass(),
           pageServedOverHttp: pass(),
+          captiveRedirect: pass(),
+          loginPageRendered: pass(),
           authentication: pass(),
         );
 
@@ -529,10 +532,34 @@ void main() {
           'filesVerifiedByContent',
           'profileBoundToServer',
           'htmlDirectorySwitch',
+          'networkPreconditions',
           'pageServedOverHttp',
+          'captiveRedirect',
+          'loginPageRendered',
           'authentication',
         ]),
       );
+      expect(json.length, 11); // 10 stages + the flag — nothing hidden
+    });
+
+    test('a LEGACY 7-stage payload (no new stages) can never read as fully operational', () {
+      // Backward compatibility means "still parseable", NOT "still
+      // claimable": a payload without the three independent stages is
+      // missing evidence, so fromJson must default them to NOT_TESTED.
+      final legacy = HotspotPublishVerification.fromJson(const {
+        'filesUploaded': {'status': 'PASS'},
+        'filesVerifiedBySize': {'status': 'PASS'},
+        'filesVerifiedByContent': {'status': 'PASS'},
+        'profileBoundToServer': {'status': 'PASS'},
+        'htmlDirectorySwitch': {'status': 'PASS'},
+        'pageServedOverHttp': {'status': 'PASS'},
+        'authentication': {'status': 'PASS'},
+      });
+
+      expect(legacy.networkPreconditions.status, PublishVerificationStage.notTested);
+      expect(legacy.captiveRedirect.status, PublishVerificationStage.notTested);
+      expect(legacy.loginPageRendered.status, PublishVerificationStage.notTested);
+      expect(legacy.fullyOperational, isFalse);
     });
   });
 }
