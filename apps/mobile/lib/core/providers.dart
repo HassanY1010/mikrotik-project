@@ -442,15 +442,37 @@ class CachedProfilesNotifier extends Notifier<List<HotspotProfileModel>> {
     state = storage.getCachedProfiles(deviceId: selectedId);
   }
 
+  Future<List<String>> fetchIpPools(String deviceId) async {
+    try {
+      final apiClient = ref.read(apiClientProvider);
+      final res = await apiClient.get('/devices/$deviceId/hotspot/pools');
+      final raw = res.data;
+      final list = raw is List ? raw : (raw is Map && raw['data'] is List ? raw['data'] as List : []);
+      return list
+          .map((e) => e is Map ? (e['name']?.toString() ?? '') : e.toString())
+          .where((n) => n.isNotEmpty)
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
   Future<Map<String, dynamic>> createProfile({
     required String name,
     required String deviceId,
     String? displayName,
     String? rateLimit,
     String? sessionTimeout,
+    String? idleTimeout,
+    String? keepaliveTimeout,
     String? validity,
     double? price,
     int? sharedUsers,
+    String? addressPool,
+    bool? addMacCookie,
+    String? macCookieTimeout,
+    String? onLogin,
+    String? onLoginMode,
     double? dataLimitGb,
     double? dataLimitMb,
   }) async {
@@ -466,11 +488,18 @@ class CachedProfilesNotifier extends Notifier<List<HotspotProfileModel>> {
           'name': name.trim(),
           'deviceId': deviceId,
           if (displayName != null && displayName.isNotEmpty) 'displayName': displayName.trim(),
-          if (rateLimit != null && rateLimit.isNotEmpty) 'rateLimit': rateLimit.trim(),
-          'sessionTimeout': sessionTimeout != null && sessionTimeout.isNotEmpty ? sessionTimeout.trim() : null,
+          if (rateLimit != null) 'rateLimit': rateLimit.trim(),
+          if (sessionTimeout != null) 'sessionTimeout': sessionTimeout.trim(),
+          if (idleTimeout != null) 'idleTimeout': idleTimeout.trim(),
+          if (keepaliveTimeout != null) 'keepaliveTimeout': keepaliveTimeout.trim(),
           'validity': validity != null && validity.isNotEmpty ? validity.trim() : null,
           if (price != null) 'price': price,
           if (sharedUsers != null) 'sharedUsers': sharedUsers,
+          if (addressPool != null) 'addressPool': addressPool.trim(),
+          if (addMacCookie != null) 'addMacCookie': addMacCookie,
+          if (macCookieTimeout != null) 'macCookieTimeout': macCookieTimeout.trim(),
+          if (onLogin != null) 'onLogin': onLogin,
+          if (onLoginMode != null) 'onLoginMode': onLoginMode,
           if (dataLimitMb != null) 'dataLimitMb': dataLimitMb,
           if (dataLimitMb == null && dataLimitGb != null) 'dataLimitGb': dataLimitGb,
           if (dataLimitMb == null && dataLimitGb == null) 'dataLimitGb': null,
@@ -533,9 +562,16 @@ class CachedProfilesNotifier extends Notifier<List<HotspotProfileModel>> {
     String? displayName,
     String? rateLimit,
     String? sessionTimeout,
+    String? idleTimeout,
+    String? keepaliveTimeout,
     String? validity,
     double? price,
     int? sharedUsers,
+    String? addressPool,
+    bool? addMacCookie,
+    String? macCookieTimeout,
+    String? onLogin,
+    String? onLoginMode,
     double? dataLimitGb,
     double? dataLimitMb,
     bool updateDataLimit = false,
@@ -554,10 +590,17 @@ class CachedProfilesNotifier extends Notifier<List<HotspotProfileModel>> {
           'name': name.trim(),
           if (displayName != null) 'displayName': displayName.trim(),
           if (rateLimit != null) 'rateLimit': rateLimit.trim(),
-          'sessionTimeout': sessionTimeout != null && sessionTimeout.isNotEmpty ? sessionTimeout.trim() : null,
+          if (sessionTimeout != null) 'sessionTimeout': sessionTimeout.trim(),
+          if (idleTimeout != null) 'idleTimeout': idleTimeout.trim(),
+          if (keepaliveTimeout != null) 'keepaliveTimeout': keepaliveTimeout.trim(),
           'validity': validity != null && validity.isNotEmpty ? validity.trim() : null,
           if (price != null) 'price': price,
           if (sharedUsers != null) 'sharedUsers': sharedUsers,
+          if (addressPool != null) 'addressPool': addressPool.trim(),
+          if (addMacCookie != null) 'addMacCookie': addMacCookie,
+          if (macCookieTimeout != null) 'macCookieTimeout': macCookieTimeout.trim(),
+          if (onLogin != null) 'onLogin': onLogin,
+          if (onLoginMode != null) 'onLoginMode': onLoginMode,
           if (updateDataLimit) ...{
             if (dataLimitMb != null) 'dataLimitMb': dataLimitMb,
             if (dataLimitMb == null) 'dataLimitGb': dataLimitGb,

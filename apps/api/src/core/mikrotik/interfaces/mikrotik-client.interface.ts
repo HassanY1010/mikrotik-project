@@ -145,6 +145,9 @@ export interface HotspotProfileItem {
   /** Absent when RouterOS omitted `shared-users` — never fabricated as 1. */
   sharedUsers?: number;
   addressPool?: string;
+  addMacCookie?: boolean;
+  macCookieTimeout?: string;
+  onLogin?: string;
   comment?: string;
   /**
    * Attributes returned by RouterOS that are not modelled above, preserved

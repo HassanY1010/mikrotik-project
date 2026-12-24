@@ -422,6 +422,9 @@ export class MikrotikOperationExecutorService {
       keepaliveTimeout?: string;
       sharedUsers?: number;
       addressPool?: string;
+      addMacCookie?: boolean;
+      macCookieTimeout?: string;
+      onLogin?: string;
     },
     persistFn?: (profile: HotspotProfileItem) => Promise<void>,
   ): Promise<OperationResult<HotspotProfileItem>> {
@@ -467,6 +470,14 @@ export class MikrotikOperationExecutorService {
             reasonArabic: `تعذر العثور على البروفايل "${payload.name}" على الراوتر بعد إرسال أمر الإنشاء`,
           };
         }
+        const mismatch = this.compareHotspotProfileAttributes(payload, found);
+        if (mismatch) {
+          return {
+            verified: false,
+            reason: mismatch,
+            reasonArabic: `تم إنشاء البروفايل ولكن بعض الإعدادات لم تتطابق على الراوتر: ${mismatch}`,
+          };
+        }
         return { verified: true, actualItem: found };
       },
 
@@ -495,6 +506,9 @@ export class MikrotikOperationExecutorService {
       keepaliveTimeout?: string;
       sharedUsers?: number;
       addressPool?: string;
+      addMacCookie?: boolean;
+      macCookieTimeout?: string;
+      onLogin?: string;
     },
     persistFn?: (profile: HotspotProfileItem) => Promise<void>,
   ): Promise<OperationResult<HotspotProfileItem>> {
@@ -532,12 +546,12 @@ export class MikrotikOperationExecutorService {
           };
         }
 
-        // Verify updated fields
-        if (payload.rateLimit !== undefined && found.rateLimit !== payload.rateLimit) {
+        const mismatch = this.compareHotspotProfileAttributes(payload, found);
+        if (mismatch) {
           return {
             verified: false,
-            reason: `rateLimit mismatch on router: expected ${payload.rateLimit}, got ${found.rateLimit}`,
-            reasonArabic: `عدم تطابق السرعة (rate-limit) على الراوتر بعد التعديل`,
+            reason: mismatch,
+            reasonArabic: `عدم تطابق الإعدادات على الراوتر بعد التعديل: ${mismatch}`,
           };
         }
         return { verified: true, actualItem: found };
@@ -549,6 +563,41 @@ export class MikrotikOperationExecutorService {
         }
       },
     });
+  }
+
+  private compareHotspotProfileAttributes(
+    expected: Partial<HotspotProfileItem>,
+    actual: HotspotProfileItem,
+  ): string | null {
+    const norm = (v?: string) => (v ?? '').trim();
+    if (expected.rateLimit !== undefined && norm(actual.rateLimit) !== norm(expected.rateLimit)) {
+      return `rateLimit mismatch: expected "${expected.rateLimit}", got "${actual.rateLimit ?? ''}"`;
+    }
+    if (expected.sessionTimeout !== undefined && norm(actual.sessionTimeout) !== norm(expected.sessionTimeout)) {
+      return `sessionTimeout mismatch: expected "${expected.sessionTimeout}", got "${actual.sessionTimeout ?? ''}"`;
+    }
+    if (expected.idleTimeout !== undefined && norm(actual.idleTimeout) !== norm(expected.idleTimeout)) {
+      return `idleTimeout mismatch: expected "${expected.idleTimeout}", got "${actual.idleTimeout ?? ''}"`;
+    }
+    if (expected.keepaliveTimeout !== undefined && norm(actual.keepaliveTimeout) !== norm(expected.keepaliveTimeout)) {
+      return `keepaliveTimeout mismatch: expected "${expected.keepaliveTimeout}", got "${actual.keepaliveTimeout ?? ''}"`;
+    }
+    if (expected.sharedUsers !== undefined && actual.sharedUsers !== expected.sharedUsers) {
+      return `sharedUsers mismatch: expected ${expected.sharedUsers}, got ${actual.sharedUsers}`;
+    }
+    if (expected.addressPool !== undefined && norm(actual.addressPool) !== norm(expected.addressPool)) {
+      return `addressPool mismatch: expected "${expected.addressPool}", got "${actual.addressPool ?? ''}"`;
+    }
+    if (expected.addMacCookie !== undefined && actual.addMacCookie !== expected.addMacCookie) {
+      return `addMacCookie mismatch: expected ${expected.addMacCookie}, got ${actual.addMacCookie}`;
+    }
+    if (expected.macCookieTimeout !== undefined && norm(actual.macCookieTimeout) !== norm(expected.macCookieTimeout)) {
+      return `macCookieTimeout mismatch: expected "${expected.macCookieTimeout}", got "${actual.macCookieTimeout ?? ''}"`;
+    }
+    if (expected.onLogin !== undefined && norm(actual.onLogin) !== norm(expected.onLogin)) {
+      return `onLogin mismatch`;
+    }
+    return null;
   }
 
   /**

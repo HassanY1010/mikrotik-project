@@ -27,17 +27,30 @@ class _CreateHotspotProfileScreenState extends ConsumerState<CreateHotspotProfil
   String _validityUnit = 'd'; // Exactly 3 units: 'm' (Minute), 'h' (Hour), 'd' (Day)
   late TextEditingController _priceController;
   late TextEditingController _sharedUsersController;
+  late TextEditingController _sessionTimeoutController;
+  late TextEditingController _idleTimeoutController;
+  late TextEditingController _keepaliveTimeoutController;
+  late TextEditingController _macCookieTimeoutController;
+  late TextEditingController _onLoginCustomController;
+
+  bool _addMacCookie = false;
+  String? _selectedAddressPool;
+  List<String> _availablePools = [];
+  bool _loadingPools = false;
+  String _onLoginMode = 'NONE'; // 'NONE' | 'RICHMAN' | 'CUSTOM'
 
   String? _selectedDeviceId;
   bool _isSubmitting = false;
 
   final List<String> _rateLimitPresets = [
     '1M/1M',
+    '512K/1M',
+    '1M/2M',
     '2M/2M',
-    '3M/3M',
+    '2M/4M',
     '5M/5M',
     '10M/10M',
-    '20M/20M',
+    'Unlimited',
   ];
 
   bool _isOpenCard = false; // خيار مستقل: كرت مفتوح (بدون حد بيانات أو مدة زمنية)
@@ -98,9 +111,36 @@ class _CreateHotspotProfileScreenState extends ConsumerState<CreateHotspotProfil
     });
 
     _priceController = TextEditingController(text: p != null ? p.price.toStringAsFixed(0) : '500');
-    _sharedUsersController = TextEditingController(text: '1');
+    final existingShared = p?.sharedUsers;
+    _sharedUsersController = TextEditingController(
+      text: (existingShared != null && existingShared > 0) ? existingShared.toString() : '1',
+    );
+    _sessionTimeoutController = TextEditingController(text: p?.sessionTimeout ?? '');
+    _idleTimeoutController = TextEditingController(text: p?.idleTimeout ?? '');
+    _keepaliveTimeoutController = TextEditingController(text: p?.keepaliveTimeout ?? '2m');
+    _addMacCookie = p?.addMacCookie ?? false;
+    _macCookieTimeoutController = TextEditingController(text: p?.macCookieTimeout ?? '3d');
+    _selectedAddressPool = (p?.addressPool != null && p!.addressPool!.isNotEmpty && p.addressPool != 'none')
+        ? p.addressPool
+        : null;
+    _onLoginMode = p?.onLoginMode ?? ((p?.onLogin != null && p!.onLogin!.isNotEmpty) ? 'CUSTOM' : 'NONE');
+    _onLoginCustomController = TextEditingController(text: p?.onLogin ?? '');
 
     _selectedDeviceId = p?.deviceId ?? widget.initialDeviceId;
+    if (_selectedDeviceId != null && _selectedDeviceId!.isNotEmpty) {
+      Future.microtask(() => _loadPools(_selectedDeviceId!));
+    }
+  }
+
+  Future<void> _loadPools(String deviceId) async {
+    if (!mounted) return;
+    setState(() => _loadingPools = true);
+    final pools = await ref.read(profilesProvider.notifier).fetchIpPools(deviceId);
+    if (!mounted) return;
+    setState(() {
+      _availablePools = pools;
+      _loadingPools = false;
+    });
   }
 
   @override
@@ -112,6 +152,11 @@ class _CreateHotspotProfileScreenState extends ConsumerState<CreateHotspotProfil
     _dataAmountController.dispose();
     _priceController.dispose();
     _sharedUsersController.dispose();
+    _sessionTimeoutController.dispose();
+    _idleTimeoutController.dispose();
+    _keepaliveTimeoutController.dispose();
+    _macCookieTimeoutController.dispose();
+    _onLoginCustomController.dispose();
     super.dispose();
   }
 
@@ -155,16 +200,33 @@ class _CreateHotspotProfileScreenState extends ConsumerState<CreateHotspotProfil
       }
     }
 
+    final rawRateLimit = _rateLimitController.text.trim();
+    final effectiveRateLimit = rawRateLimit.toLowerCase() == 'unlimited' ? '' : rawRateLimit;
+    final effectiveSharedUsers = int.tryParse(_sharedUsersController.text.trim()) ?? 1;
+    final effectiveSessionTimeout = _sessionTimeoutController.text.trim();
+    final effectiveIdleTimeout = _idleTimeoutController.text.trim();
+    final effectiveKeepaliveTimeout = _keepaliveTimeoutController.text.trim();
+    final effectiveAddressPool = _selectedAddressPool ?? 'none';
+    final effectiveMacCookieTimeout = _macCookieTimeoutController.text.trim();
+    final effectiveOnLogin = _onLoginMode == 'CUSTOM' ? _onLoginCustomController.text : '';
+
     if (widget.editProfile != null) {
       result = await notifier.updateProfile(
         id: widget.editProfile!.id,
         name: _nameController.text.trim(),
         displayName: _displayNameController.text.trim(),
-        rateLimit: _rateLimitController.text.trim(),
+        rateLimit: effectiveRateLimit,
         validity: validDuration,
-        sessionTimeout: validDuration,
+        sessionTimeout: effectiveSessionTimeout,
+        idleTimeout: effectiveIdleTimeout,
+        keepaliveTimeout: effectiveKeepaliveTimeout,
         price: double.tryParse(_priceController.text.trim()) ?? 0,
-        sharedUsers: int.tryParse(_sharedUsersController.text.trim()) ?? 1,
+        sharedUsers: effectiveSharedUsers,
+        addressPool: effectiveAddressPool,
+        addMacCookie: _addMacCookie,
+        macCookieTimeout: effectiveMacCookieTimeout,
+        onLogin: effectiveOnLogin,
+        onLoginMode: _onLoginMode,
         dataLimitGb: dataLimitGb,
         dataLimitMb: dataLimitMb,
         updateDataLimit: true,
@@ -197,11 +259,18 @@ class _CreateHotspotProfileScreenState extends ConsumerState<CreateHotspotProfil
         name: _nameController.text.trim(),
         deviceId: _selectedDeviceId!,
         displayName: _displayNameController.text.trim(),
-        rateLimit: _rateLimitController.text.trim(),
-        sessionTimeout: validDuration,
+        rateLimit: effectiveRateLimit,
+        sessionTimeout: effectiveSessionTimeout,
+        idleTimeout: effectiveIdleTimeout,
+        keepaliveTimeout: effectiveKeepaliveTimeout,
         validity: validDuration,
         price: double.tryParse(_priceController.text.trim()) ?? 0,
-        sharedUsers: int.tryParse(_sharedUsersController.text.trim()) ?? 1,
+        sharedUsers: effectiveSharedUsers,
+        addressPool: effectiveAddressPool,
+        addMacCookie: _addMacCookie,
+        macCookieTimeout: effectiveMacCookieTimeout,
+        onLogin: effectiveOnLogin,
+        onLoginMode: _onLoginMode,
         dataLimitGb: dataLimitGb,
         dataLimitMb: dataLimitMb,
       );
@@ -888,23 +957,147 @@ class _CreateHotspotProfileScreenState extends ConsumerState<CreateHotspotProfil
                         children: [
                           _buildSectionTitle('المستخدمين المشتركين:', Icons.group_outlined),
                           const SizedBox(height: 8),
-                          TextFormField(
-                            controller: _sharedUsersController,
-                            keyboardType: TextInputType.number,
-                            cursorColor: context.textPrimary,
-                            style: TextStyle(color: context.textPrimary),
-                            decoration: _inputDecoration('Shared Users', '1'),
-                            validator: (v) {
-                              final n = int.tryParse(v ?? '');
-                              if (n == null || n < 1) return 'رقم صحيح (1+)';
-                              return null;
-                            },
+                          Row(
+                            children: [
+                              IconButton(
+                                icon: const Icon(Icons.remove_circle_outline),
+                                onPressed: () {
+                                  final cur = int.tryParse(_sharedUsersController.text) ?? 1;
+                                  if (cur > 1) {
+                                    setState(() => _sharedUsersController.text = '${cur - 1}');
+                                  }
+                                },
+                              ),
+                              Expanded(
+                                child: TextFormField(
+                                  controller: _sharedUsersController,
+                                  keyboardType: TextInputType.number,
+                                  textAlign: TextAlign.center,
+                                  cursorColor: context.textPrimary,
+                                  style: TextStyle(color: context.textPrimary),
+                                  decoration: _inputDecoration('Shared Users', '1'),
+                                  validator: (v) {
+                                    final n = int.tryParse(v ?? '');
+                                    if (n == null || n < 1) return 'رقم صحيح (1+)';
+                                    return null;
+                                  },
+                                ),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.add_circle_outline),
+                                onPressed: () {
+                                  final cur = int.tryParse(_sharedUsersController.text) ?? 1;
+                                  setState(() => _sharedUsersController.text = '${cur + 1}');
+                                },
+                              ),
+                            ],
                           ),
                         ],
                       ),
                     ),
                   ],
                 ),
+                const SizedBox(height: 20),
+
+                // Timeouts Section
+                _buildSectionTitle('إعدادات المهلة (Timeouts):', Icons.timer_outlined),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextFormField(
+                        controller: _sessionTimeoutController,
+                        style: TextStyle(color: context.textPrimary),
+                        decoration: _inputDecoration('Session Timeout', 'فارغ'),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: TextFormField(
+                        controller: _idleTimeoutController,
+                        style: TextStyle(color: context.textPrimary),
+                        decoration: _inputDecoration('Idle Timeout', 'فارغ'),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: TextFormField(
+                        controller: _keepaliveTimeoutController,
+                        style: TextStyle(color: context.textPrimary),
+                        decoration: _inputDecoration('Keepalive', '2m'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 20),
+
+                // MAC Cookie Section
+                _buildSectionTitle('ملف تعريف الارتباط (MAC Cookie):', Icons.cookie_outlined),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text('تفعيل Add MAC Cookie', style: TextStyle(color: context.textPrimary)),
+                  value: _addMacCookie,
+                  onChanged: (v) => setState(() => _addMacCookie = v),
+                ),
+                if (_addMacCookie)
+                  TextFormField(
+                    controller: _macCookieTimeoutController,
+                    style: TextStyle(color: context.textPrimary),
+                    decoration: _inputDecoration('MAC Cookie Timeout', '3d'),
+                  ),
+                const SizedBox(height: 20),
+
+                // Address Pool Section
+                _buildSectionTitle('نطاق العناوين (Address Pool):', Icons.lan_outlined),
+                const SizedBox(height: 8),
+                DropdownButtonFormField<String?>(
+                  initialValue: (_selectedAddressPool == null || _availablePools.contains(_selectedAddressPool))
+                      ? _selectedAddressPool
+                      : null,
+                  decoration: _inputDecoration('Address Pool', 'none'),
+                  dropdownColor: context.bgCard,
+                  items: [
+                    DropdownMenuItem<String?>(
+                      value: null,
+                      child: Text('بدون (None)', style: TextStyle(color: context.textPrimary)),
+                    ),
+                    ..._availablePools.map(
+                      (pool) => DropdownMenuItem<String?>(
+                        value: pool,
+                        child: Text(pool, style: TextStyle(color: context.textPrimary)),
+                      ),
+                    ),
+                  ],
+                  onChanged: (val) => setState(() => _selectedAddressPool = val),
+                ),
+                if (_loadingPools)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 6),
+                    child: LinearProgressIndicator(minHeight: 2),
+                  ),
+                const SizedBox(height: 20),
+
+                // On-Login Script Section
+                _buildSectionTitle('سكربت تسجيل الدخول (On-Login):', Icons.code),
+                const SizedBox(height: 8),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: 'NONE', label: Text('None')),
+                    ButtonSegment(value: 'RICHMAN', label: Text('RichMan')),
+                    ButtonSegment(value: 'CUSTOM', label: Text('Custom')),
+                  ],
+                  selected: {_onLoginMode},
+                  onSelectionChanged: (s) => setState(() => _onLoginMode = s.first),
+                ),
+                if (_onLoginMode == 'CUSTOM') ...[
+                  const SizedBox(height: 10),
+                  TextFormField(
+                    controller: _onLoginCustomController,
+                    maxLines: 5,
+                    style: TextStyle(color: context.textPrimary, fontFamily: 'monospace', fontSize: 13),
+                    decoration: _inputDecoration('RouterOS On-Login Script', ':log info "login";'),
+                  ),
+                ],
                 const SizedBox(height: 32),
 
                 // Submit Button

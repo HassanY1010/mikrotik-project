@@ -8,6 +8,7 @@ import {
   Logger,
   Optional,
 } from '@nestjs/common';
+import { RICHMAN_ON_LOGIN_SCRIPT } from './constants/richman-script';
 import { DeviceStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../../core/database/prisma.service';
 import { MikrotikClientFactory, DeviceConnectionConfig } from '../../core/mikrotik/mikrotik-client.factory';
@@ -639,6 +640,7 @@ export class HotspotService {
     const deviceConfig = this.toDeviceConfig(device);
     let createdProfileRecord: any = null;
 
+    const resolvedOnLogin = this.resolveOnLoginScript(dto.onLoginMode, dto.onLogin);
     const result = await this.executor.executeHotspotProfileCreate(
       deviceConfig,
       {
@@ -649,6 +651,9 @@ export class HotspotService {
         keepaliveTimeout: dto.keepaliveTimeout,
         sharedUsers: dto.sharedUsers ?? 1,
         addressPool: dto.addressPool,
+        addMacCookie: dto.addMacCookie,
+        macCookieTimeout: dto.macCookieTimeout,
+        onLogin: resolvedOnLogin,
       },
       async () => {
         createdProfileRecord = await this.prisma.hotspotProfile.create({
@@ -664,6 +669,10 @@ export class HotspotService {
             keepaliveTimeout: dto.keepaliveTimeout ?? null,
             sharedUsers: dto.sharedUsers ?? 1,
             addressPool: dto.addressPool ?? null,
+            addMacCookie: dto.addMacCookie ?? null,
+            macCookieTimeout: dto.macCookieTimeout ?? null,
+            onLogin: resolvedOnLogin ?? null,
+            onLoginMode: dto.onLoginMode ?? null,
             dataLimitBytes: calculatedDataLimitBytes,
           },
         });
@@ -876,13 +885,20 @@ export class HotspotService {
     const deviceConfig = this.toDeviceConfig(profile.device);
     let updated: any = null;
 
+    const resolvedOnLogin = this.resolveOnLoginScript(dto.onLoginMode, dto.onLogin);
     const result = await this.executor.executeHotspotProfileUpdate(
       deviceConfig,
       profile.name,
       {
         rateLimit: dto.rateLimit,
         sessionTimeout: normalizedValidity,
+        idleTimeout: dto.idleTimeout,
+        keepaliveTimeout: dto.keepaliveTimeout,
         sharedUsers: dto.sharedUsers,
+        addressPool: dto.addressPool,
+        addMacCookie: dto.addMacCookie,
+        macCookieTimeout: dto.macCookieTimeout,
+        onLogin: resolvedOnLogin,
       },
       async () => {
         updated = await this.prisma.hotspotProfile.update({
@@ -893,8 +909,14 @@ export class HotspotService {
             ...(dto.price !== undefined ? { price: dto.price !== null ? dto.price : null } : {}),
             ...(dto.rateLimit !== undefined ? { rateLimit: dto.rateLimit } : {}),
             ...(normalizedValidity !== undefined ? { sessionTimeout: normalizedValidity } : {}),
+            ...(dto.idleTimeout !== undefined ? { idleTimeout: dto.idleTimeout } : {}),
+            ...(dto.keepaliveTimeout !== undefined ? { keepaliveTimeout: dto.keepaliveTimeout } : {}),
             ...(dto.sharedUsers !== undefined ? { sharedUsers: dto.sharedUsers } : {}),
             ...(dto.addressPool !== undefined ? { addressPool: dto.addressPool } : {}),
+            ...(dto.addMacCookie !== undefined ? { addMacCookie: dto.addMacCookie } : {}),
+            ...(dto.macCookieTimeout !== undefined ? { macCookieTimeout: dto.macCookieTimeout } : {}),
+            ...(resolvedOnLogin !== undefined ? { onLogin: resolvedOnLogin } : {}),
+            ...(dto.onLoginMode !== undefined ? { onLoginMode: dto.onLoginMode } : {}),
             ...(newDataLimitBytes !== undefined ? { dataLimitBytes: newDataLimitBytes } : {}),
           },
         });
@@ -1459,5 +1481,40 @@ export class HotspotService {
       code: 'SESSION_NOT_FOUND',
       message: `لم يتم العثور على جلسة نشطة للمستخدم على أجهزة الراوتر المتاحة`,
     });
+  }
+
+  private resolveOnLoginScript(
+    mode?: 'NONE' | 'RICHMAN' | 'CUSTOM',
+    customScript?: string,
+  ): string | undefined {
+    if (mode === 'NONE') return '';
+    if (mode === 'RICHMAN') return RICHMAN_ON_LOGIN_SCRIPT;
+    if (mode === 'CUSTOM') return customScript ?? '';
+    return customScript;
+  }
+
+  async listIpPools(tenantId: string, deviceId: string, currentUser?: RequestUser) {
+    const device = await this.getValidDevice(tenantId, deviceId, currentUser);
+    if (!device.isOnline && device.status !== DeviceStatus.ONLINE) {
+      throw new BadGatewayException({
+        code: 'ROUTER_OFFLINE',
+        message: 'الراوتر غير متصل حالياً (Offline). تعذر جلب قوائم العناوين (IP Pools).',
+      });
+    }
+    const deviceConfig = this.toDeviceConfig(device);
+    const result = await this.executor.executeCustom<any[], unknown>({
+      deviceConfig,
+      operationType: 'UPDATE',
+      resourceType: 'HOTSPOT_PROFILE',
+      resourceIdentifier: deviceId,
+      execute: async (client) => {
+        if (typeof (client as any).listIpPools === 'function') {
+          return (client as any).listIpPools();
+        }
+        return [];
+      },
+      verify: async () => ({ verified: true }),
+    });
+    return result.data ?? [];
   }
 }

@@ -542,6 +542,10 @@ model HotspotProfile {
   keepaliveTimeout String?
   sharedUsers        Int?
   addressPool        String?
+  addMacCookie       Boolean?
+  macCookieTimeout   String?
+  onLogin            String?
+  onLoginMode        String?
   dataLimitBytes     BigInt?
   rosId              String?
   origin             String?

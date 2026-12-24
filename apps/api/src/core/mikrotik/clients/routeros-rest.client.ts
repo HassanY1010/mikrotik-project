@@ -224,12 +224,15 @@ export class RouterOsRestClient implements IMikrotikClient {
     const payload: Record<string, unknown> = {
       name: profile.name,
     };
-    if (profile.rateLimit) payload['rate-limit'] = profile.rateLimit;
-    if (profile.sessionTimeout) payload['session-timeout'] = profile.sessionTimeout;
-    if (profile.idleTimeout) payload['idle-timeout'] = profile.idleTimeout;
-    if (profile.keepaliveTimeout) payload['keepalive-timeout'] = profile.keepaliveTimeout;
+    if (profile.rateLimit !== undefined) payload['rate-limit'] = profile.rateLimit;
+    if (profile.sessionTimeout !== undefined) payload['session-timeout'] = profile.sessionTimeout;
+    if (profile.idleTimeout !== undefined) payload['idle-timeout'] = profile.idleTimeout;
+    if (profile.keepaliveTimeout !== undefined) payload['keepalive-timeout'] = profile.keepaliveTimeout;
     if (profile.sharedUsers !== undefined) payload['shared-users'] = Number(profile.sharedUsers);
-    if (profile.addressPool) payload['address-pool'] = profile.addressPool;
+    if (profile.addressPool !== undefined) payload['address-pool'] = profile.addressPool;
+    if (profile.addMacCookie !== undefined) payload['add-mac-cookie'] = profile.addMacCookie;
+    if (profile.macCookieTimeout !== undefined) payload['mac-cookie-timeout'] = profile.macCookieTimeout;
+    if (profile.onLogin !== undefined) payload['on-login'] = profile.onLogin;
 
     try {
       const res = await this.request<Record<string, string>>('/ip/hotspot/user/profile', {
@@ -276,6 +279,9 @@ export class RouterOsRestClient implements IMikrotikClient {
     if (profile.keepaliveTimeout !== undefined) payload['keepalive-timeout'] = profile.keepaliveTimeout;
     if (profile.sharedUsers !== undefined) payload['shared-users'] = Number(profile.sharedUsers);
     if (profile.addressPool !== undefined) payload['address-pool'] = profile.addressPool;
+    if (profile.addMacCookie !== undefined) payload['add-mac-cookie'] = profile.addMacCookie;
+    if (profile.macCookieTimeout !== undefined) payload['mac-cookie-timeout'] = profile.macCookieTimeout;
+    if (profile.onLogin !== undefined) payload['on-login'] = profile.onLogin;
 
     await this.request(`/ip/hotspot/user/profile/${encodeURIComponent(targetId)}`, {
       method: 'PATCH',

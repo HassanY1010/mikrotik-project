@@ -416,12 +416,15 @@ export class RouterOsApiClient implements IMikrotikClient {
   async createHotspotProfile(profile: HotspotProfileItem): Promise<string> {
     await this.connect();
     const words = ['/ip/hotspot/user/profile/add', `=name=${profile.name}`];
-    if (profile.rateLimit) words.push(`=rate-limit=${profile.rateLimit}`);
-    if (profile.sessionTimeout) words.push(`=session-timeout=${profile.sessionTimeout}`);
-    if (profile.idleTimeout) words.push(`=idle-timeout=${profile.idleTimeout}`);
-    if (profile.keepaliveTimeout) words.push(`=keepalive-timeout=${profile.keepaliveTimeout}`);
+    if (profile.rateLimit !== undefined) words.push(`=rate-limit=${profile.rateLimit}`);
+    if (profile.sessionTimeout !== undefined) words.push(`=session-timeout=${profile.sessionTimeout}`);
+    if (profile.idleTimeout !== undefined) words.push(`=idle-timeout=${profile.idleTimeout}`);
+    if (profile.keepaliveTimeout !== undefined) words.push(`=keepalive-timeout=${profile.keepaliveTimeout}`);
     if (profile.sharedUsers !== undefined) words.push(`=shared-users=${profile.sharedUsers}`);
-    if (profile.addressPool) words.push(`=address-pool=${profile.addressPool}`);
+    if (profile.addressPool !== undefined) words.push(`=address-pool=${profile.addressPool}`);
+    if (profile.addMacCookie !== undefined) words.push(`=add-mac-cookie=${profile.addMacCookie ? 'yes' : 'no'}`);
+    if (profile.macCookieTimeout !== undefined) words.push(`=mac-cookie-timeout=${profile.macCookieTimeout}`);
+    if (profile.onLogin !== undefined) words.push(`=on-login=${profile.onLogin}`);
 
     try {
       const res = await this.executeCommand(words);
@@ -453,6 +456,9 @@ export class RouterOsApiClient implements IMikrotikClient {
       words.push(`=keepalive-timeout=${profile.keepaliveTimeout}`);
     if (profile.sharedUsers !== undefined) words.push(`=shared-users=${profile.sharedUsers}`);
     if (profile.addressPool !== undefined) words.push(`=address-pool=${profile.addressPool}`);
+    if (profile.addMacCookie !== undefined) words.push(`=add-mac-cookie=${profile.addMacCookie ? 'yes' : 'no'}`);
+    if (profile.macCookieTimeout !== undefined) words.push(`=mac-cookie-timeout=${profile.macCookieTimeout}`);
+    if (profile.onLogin !== undefined) words.push(`=on-login=${profile.onLogin}`);
 
     await this.executeCommand(words);
   }

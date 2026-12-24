@@ -147,6 +147,14 @@ class HotspotProfileModel {
   final String? validity;
   final String? sessionTimeout;
   final String? rateLimit;
+  final int? sharedUsers;
+  final String? idleTimeout;
+  final String? keepaliveTimeout;
+  final String? addressPool;
+  final bool? addMacCookie;
+  final String? macCookieTimeout;
+  final String? onLogin;
+  final String? onLoginMode;
   final int availableCards;
   final int? dataLimitBytes;
   final double? dataLimitGb;
@@ -201,6 +209,14 @@ class HotspotProfileModel {
     this.validity,
     this.sessionTimeout,
     this.rateLimit,
+    this.sharedUsers,
+    this.idleTimeout,
+    this.keepaliveTimeout,
+    this.addressPool,
+    this.addMacCookie,
+    this.macCookieTimeout,
+    this.onLogin,
+    this.onLoginMode,
     this.availableCards = 0,
     this.dataLimitBytes,
     this.dataLimitGb,
@@ -229,6 +245,14 @@ class HotspotProfileModel {
       validity: json['validity'] as String? ?? json['sessionTimeout'] as String?,
       sessionTimeout: json['sessionTimeout'] as String? ?? json['validity'] as String?,
       rateLimit: json['rateLimit'] as String?,
+      sharedUsers: (json['sharedUsers'] as num?)?.toInt(),
+      idleTimeout: json['idleTimeout'] as String?,
+      keepaliveTimeout: json['keepaliveTimeout'] as String?,
+      addressPool: json['addressPool'] as String?,
+      addMacCookie: json['addMacCookie'] as bool?,
+      macCookieTimeout: json['macCookieTimeout'] as String?,
+      onLogin: json['onLogin'] as String?,
+      onLoginMode: json['onLoginMode'] as String?,
       availableCards: (json['availableCards'] as num?)?.toInt() ?? 0,
       dataLimitBytes: rawBytes,
       dataLimitGb: rawGb,

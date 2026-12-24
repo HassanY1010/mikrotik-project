@@ -26,7 +26,10 @@ class MockNotifier extends CachedProfilesNotifier {
   List<HotspotProfileModel> build() => [];
 
   @override
-  Future<void> fetchProfiles() async {}
+  Future<void> fetchProfiles({String? deviceId}) async {}
+
+  @override
+  Future<List<String>> fetchIpPools(String deviceId) async => [];
 
   @override
   Future<Map<String, dynamic>> createProfile({
@@ -35,9 +38,16 @@ class MockNotifier extends CachedProfilesNotifier {
     String? displayName,
     String? rateLimit,
     String? sessionTimeout,
+    String? idleTimeout,
+    String? keepaliveTimeout,
     String? validity,
     double? price,
     int? sharedUsers,
+    String? addressPool,
+    bool? addMacCookie,
+    String? macCookieTimeout,
+    String? onLogin,
+    String? onLoginMode,
     double? dataLimitGb,
     double? dataLimitMb,
   }) async {
@@ -48,9 +58,16 @@ class MockNotifier extends CachedProfilesNotifier {
       'displayName': displayName,
       'rateLimit': rateLimit,
       'sessionTimeout': sessionTimeout,
+      'idleTimeout': idleTimeout,
+      'keepaliveTimeout': keepaliveTimeout,
       'validity': validity,
       'price': price,
       'sharedUsers': sharedUsers,
+      'addressPool': addressPool,
+      'addMacCookie': addMacCookie,
+      'macCookieTimeout': macCookieTimeout,
+      'onLogin': onLogin,
+      'onLoginMode': onLoginMode,
       'dataLimitGb': dataLimitGb,
       'dataLimitMb': dataLimitMb,
     };
@@ -113,6 +130,7 @@ void main() {
         name: 'MikroTik Main Gateway',
         host: '192.168.88.1',
         isOnline: true,
+        cloudStatus: 'ONLINE',
       ),
     ];
 
@@ -162,8 +180,13 @@ void main() {
       // Submit
       final submitBtn = find.text('إنشاء الباقة والمزامنة الآن');
       expect(submitBtn, findsOneWidget);
+      await tester.drag(find.byType(ListView), const Offset(0, -800));
+      await tester.pump();
+      await tester.ensureVisible(submitBtn);
+      await tester.pump(const Duration(milliseconds: 500));
       await tester.tap(submitBtn);
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
 
       // Verify payload
       expect(mockNotifier.callCount, 1);
@@ -209,8 +232,13 @@ void main() {
       await tester.enterText(nameField, 'daily-2m');
 
       final submitBtn = find.text('إنشاء الباقة والمزامنة الآن');
+      await tester.drag(find.byType(ListView), const Offset(0, -800));
+      await tester.pump();
+      await tester.ensureVisible(submitBtn);
+      await tester.pump(const Duration(milliseconds: 500));
       await tester.tap(submitBtn);
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
 
       expect(mockNotifier.callCount, 1);
       expect(mockNotifier.lastCreatedPayload!['name'], 'daily-2m');
@@ -246,8 +274,13 @@ void main() {
 
       // Try empty name
       final submitBtn = find.text('إنشاء الباقة والمزامنة الآن');
+      await tester.drag(find.byType(ListView), const Offset(0, -800));
+      await tester.pump();
+      await tester.ensureVisible(submitBtn);
+      await tester.pump(const Duration(milliseconds: 500));
       await tester.tap(submitBtn);
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
 
       expect(find.text('الرجاء إدخال اسم الباقة'), findsOneWidget);
       expect(mockNotifier.callCount, 0);
@@ -255,8 +288,13 @@ void main() {
       // Try name with spaces
       final nameField = find.byKey(const Key('profile_name_input'));
       await tester.enterText(nameField, 'name with spaces');
+      await tester.drag(find.byType(ListView), const Offset(0, -800));
+      await tester.pump();
+      await tester.ensureVisible(submitBtn);
+      await tester.pump(const Duration(milliseconds: 500));
       await tester.tap(submitBtn);
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
 
       expect(find.text('يجب ألا يحتوي الاسم على مسافات'), findsOneWidget);
       expect(mockNotifier.callCount, 0);

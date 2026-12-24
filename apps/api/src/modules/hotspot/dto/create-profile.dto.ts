@@ -7,7 +7,6 @@ import {
   IsPositive,
   IsString,
   Matches,
-  Max,
   Min,
   ValidateIf,
 } from 'class-validator';
@@ -28,12 +27,9 @@ export class CreateProfileDto {
   @IsOptional()
   rateLimit?: string;
 
-  @ApiPropertyOptional({ description: 'Session timeout (e.g. 1m, 1h, 1d)', example: '1h' })
+  @ApiPropertyOptional({ description: 'Session timeout (e.g. 1m, 1h, 1d, or empty/none)', example: '1h' })
   @IsString()
   @IsOptional()
-  @Matches(VALIDITY_DURATION_REGEX, {
-    message: 'مدة الصلاحية / الجلسة يجب أن تكون رقماً صحيحاً موجباً متبوعاً بوحدة m (دقيقة) أو h (ساعة) أو d (يوم)، مثل 1m أو 1h أو 1d',
-  })
   sessionTimeout?: string;
 
   @ApiPropertyOptional({ description: 'Idle timeout (e.g. 5m)', example: '5m' })
@@ -47,15 +43,34 @@ export class CreateProfileDto {
   keepaliveTimeout?: string;
 
   @ApiPropertyOptional({
-    description: 'Number of shared users allowed simultaneously',
+    description: 'Number of shared users allowed simultaneously (integer >= 1)',
     example: 1,
     default: 1,
   })
   @IsInt()
   @Min(1)
-  @Max(100)
   @IsOptional()
   sharedUsers?: number;
+
+  @ApiPropertyOptional({ description: 'Enable MAC cookie', example: true })
+  @IsBoolean()
+  @IsOptional()
+  addMacCookie?: boolean;
+
+  @ApiPropertyOptional({ description: 'MAC cookie timeout (e.g. 3d)', example: '3d' })
+  @IsString()
+  @IsOptional()
+  macCookieTimeout?: string;
+
+  @ApiPropertyOptional({ description: 'On-login script content' })
+  @IsString()
+  @IsOptional()
+  onLogin?: string;
+
+  @ApiPropertyOptional({ description: 'On-login mode: NONE | RICHMAN | CUSTOM', example: 'NONE' })
+  @IsString()
+  @IsOptional()
+  onLoginMode?: 'NONE' | 'RICHMAN' | 'CUSTOM';
 
   @ApiPropertyOptional({ description: 'RouterOS IP pool name', example: 'hs-pool-1' })
   @IsString()

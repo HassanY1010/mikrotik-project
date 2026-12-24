@@ -124,6 +124,13 @@ export function mapHotspotUserProfileRows(
           // Absent `shared-users` stays undefined — never fabricated as 1.
           sharedUsers: optional<number>(fields['sharedUsers']),
           addressPool: optional<string>(fields['addressPool']),
+          addMacCookie:
+            optional<string | boolean>(fields['addMacCookie']) !== undefined
+              ? String(optional<string | boolean>(fields['addMacCookie'])).toLowerCase() === 'yes' ||
+                String(optional<string | boolean>(fields['addMacCookie'])).toLowerCase() === 'true'
+              : undefined,
+          macCookieTimeout: optional<string>(fields['macCookieTimeout']),
+          onLogin: optional<string>(fields['onLogin']),
           comment: optional<string>(fields['comment']),
           extra,
         },

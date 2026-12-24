@@ -485,6 +485,9 @@ export const HOTSPOT_USER_PROFILE_ATTRS: Readonly<Record<string, string>> = {
   'keepalive-timeout': 'keepaliveTimeout',
   'shared-users': 'sharedUsers',
   'address-pool': 'addressPool',
+  'add-mac-cookie': 'addMacCookie',
+  'mac-cookie-timeout': 'macCookieTimeout',
+  'on-login': 'onLogin',
   comment: 'comment',
 };
 

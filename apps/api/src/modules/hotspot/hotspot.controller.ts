@@ -31,6 +31,18 @@ import { RoleName } from '@mikrotik-saas/shared-types';
 export class HotspotController {
   constructor(private readonly hotspotService: HotspotService) {}
 
+  @Get('pools')
+  @Roles(RoleName.TENANT_ADMIN, RoleName.MANAGER, RoleName.CASHIER)
+  @ApiOperation({ summary: 'List IP pools from the connected MikroTik router' })
+  @ApiResponse({ status: 200, description: 'List of IP pools' })
+  async listIpPools(
+    @TenantId() tenantId: string,
+    @Param('deviceId') deviceId: string,
+    @CurrentUser() currentUser: RequestUser,
+  ) {
+    return this.hotspotService.listIpPools(tenantId, deviceId, currentUser);
+  }
+
   @Get('profiles')
   @Roles(RoleName.TENANT_ADMIN, RoleName.MANAGER, RoleName.CASHIER)
   @ApiOperation({ summary: 'List all Hotspot user profiles for this router' })
@@ -149,6 +161,18 @@ export class HotspotController {
 @Controller('hotspot')
 export class TenantHotspotController {
   constructor(private readonly hotspotService: HotspotService) {}
+
+  @Get('pools')
+  @Roles(RoleName.TENANT_ADMIN, RoleName.MANAGER, RoleName.CASHIER)
+  @ApiOperation({ summary: 'List IP pools from the connected MikroTik router' })
+  @ApiResponse({ status: 200, description: 'List of IP pools' })
+  async listIpPools(
+    @TenantId() tenantId: string,
+    @Param('deviceId') deviceId: string,
+    @CurrentUser() currentUser: RequestUser,
+  ) {
+    return this.hotspotService.listIpPools(tenantId, deviceId, currentUser);
+  }
 
   @Get('profiles')
   @Roles(
