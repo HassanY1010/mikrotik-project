@@ -544,8 +544,8 @@ model HotspotProfile {
   addressPool        String?
   dataLimitBytes     BigInt?
   rosId              String?
-  origin             String   @default("IMPORTED")
-  verificationStatus String   @default("VERIFIED")
+  origin             String?
+  verificationStatus String   @default("UNVERIFIED")
   lastSyncedAt       DateTime?
   syncVersion        Int      @default(1)
   snapshotId         String?
@@ -945,8 +945,8 @@ model PppoeProfile {
   price              Decimal? @default(0) @db.Decimal(10, 2)
   description        String?
   rosId              String?
-  origin             String   @default("IMPORTED")
-  verificationStatus String   @default("VERIFIED")
+  origin             String?
+  verificationStatus String   @default("UNVERIFIED")
   lastSyncedAt       DateTime?
   syncVersion        Int      @default(1)
   snapshotId         String?
