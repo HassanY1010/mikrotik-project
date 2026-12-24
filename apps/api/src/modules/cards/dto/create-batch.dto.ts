@@ -125,6 +125,25 @@ export class CreateBatchDto {
   timeLimit?: string;
 
   @ApiPropertyOptional({
+    description: 'Explicit duration mode: MINUTE, HOUR, DAY, or OPEN',
+    enum: ['MINUTE', 'HOUR', 'DAY', 'OPEN'],
+  })
+  @IsIn(['MINUTE', 'HOUR', 'DAY', 'OPEN'])
+  @IsOptional()
+  durationMode?: 'MINUTE' | 'HOUR' | 'DAY' | 'OPEN';
+
+  @ApiPropertyOptional({
+    description: 'Positive integer duration value for MINUTE, HOUR, or DAY modes',
+    example: 10,
+  })
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(36500)
+  @IsOptional()
+  durationValue?: number;
+
+  @ApiPropertyOptional({
     description: 'Data limit quota in Megabytes (e.g. 1024 for 1GB)',
     example: 1024,
   })
@@ -133,6 +152,25 @@ export class CreateBatchDto {
   @Min(1)
   @IsOptional()
   dataLimitMb?: number;
+
+  @ApiPropertyOptional({
+    description: 'Explicit data quota mode: MB, GB, or OPEN',
+    enum: ['MB', 'GB', 'OPEN'],
+  })
+  @IsIn(['MB', 'GB', 'OPEN'])
+  @IsOptional()
+  quotaMode?: 'MB' | 'GB' | 'OPEN';
+
+  @ApiPropertyOptional({
+    description: 'Positive integer data quota value for MB or GB modes',
+    example: 500,
+  })
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(1048576)
+  @IsOptional()
+  quotaValue?: number;
 
   @ApiPropertyOptional({
     description:

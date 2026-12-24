@@ -516,14 +516,31 @@ export class RouterOsApiClient implements IMikrotikClient {
     if (user.profile) words.push(`=profile=${user.profile}`);
     if (user.limitUptime) words.push(`=limit-uptime=${user.limitUptime}`);
     if (user.comment) words.push(`=comment=${user.comment}`);
-    if (user.limitBytesTotal !== undefined) {
-      words.push(`=limit-bytes-total=${user.limitBytesTotal || 0}`);
+    if (user.limitBytesTotal !== undefined && user.limitBytesTotal !== null) {
+      words.push(`=limit-bytes-total=${user.limitBytesTotal}`);
     }
     if (user.disabled !== undefined) {
       words.push(`=disabled=${user.disabled ? 'yes' : 'no'}`);
     }
 
-    await this.executeCommand(words);
+    if (words.length > 2) {
+      await this.executeCommand(words);
+    }
+
+    if (user.limitUptime === null) {
+      await this.executeCommand([
+        '/ip/hotspot/user/unset',
+        `=.id=${target.id}`,
+        '=value-name=limit-uptime',
+      ]);
+    }
+    if (user.limitBytesTotal === null) {
+      await this.executeCommand([
+        '/ip/hotspot/user/unset',
+        `=.id=${target.id}`,
+        '=value-name=limit-bytes-total',
+      ]);
+    }
   }
 
   async disableHotspotUser(name: string): Promise<void> {

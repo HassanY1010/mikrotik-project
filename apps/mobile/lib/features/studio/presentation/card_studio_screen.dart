@@ -58,13 +58,13 @@ class _CardStudioScreenState extends ConsumerState<CardStudioScreen> with Single
   bool _enableSerialNumbers = true;
 
   // 2. Multi-Constraint Limits & Validity Settings
-  bool _limitUptimeEnabled = false;
+  String _durationMode = 'OPEN'; // MINUTE, HOUR, DAY, OPEN
   int _limitUptimeValue = 4;
-  String _limitUptimeUnit = 'h'; // m, h, d
 
-  bool _limitDataQuotaEnabled = false;
+  String _quotaMode = 'OPEN'; // MB, GB, OPEN
   int _limitDataQuotaValue = 2;
-  String _limitDataQuotaUnit = 'GB'; // GB, MB
+
+  final TextEditingController _priceController = TextEditingController(text: '0');
 
   bool _validityDaysEnabled = false;
   int _validityDaysValue = 30;
@@ -823,11 +823,11 @@ class _CardStudioScreenState extends ConsumerState<CardStudioScreen> with Single
                     const Divider(color: Color(0xFF334155), height: 16),
                     _buildReviewRow(
                       'مدة الاتصال (Session/Uptime)',
-                      _limitUptimeEnabled ? '$_limitUptimeValue ${_limitUptimeUnit == "h" ? "ساعات" : (_limitUptimeUnit == "m" ? "دقائق" : "أيام")}' : 'وفق باقة الراوتر (${selectedProfile.sessionTimeout ?? "افتراضي"})',
+                      _durationMode != 'OPEN' ? '$_limitUptimeValue $_durationMode' : 'مفتوح (∞)',
                     ),
                     _buildReviewRow(
                       'حد استهلاك البيانات',
-                      _limitDataQuotaEnabled ? '$_limitDataQuotaValue $_limitDataQuotaUnit' : 'وفق الباقة (${selectedProfile.formattedDataLimit})',
+                      _quotaMode != 'OPEN' ? '$_limitDataQuotaValue $_quotaMode' : 'مفتوح (∞)',
                     ),
                     _buildReviewRow(
                       'صلاحية الحساب',
@@ -1024,14 +1024,18 @@ class _CardStudioScreenState extends ConsumerState<CardStudioScreen> with Single
         payload['passwordPattern'] = _passwordPattern;
       }
 
-      if (_limitUptimeEnabled) {
-        payload['timeLimit'] = '$_limitUptimeValue$_limitUptimeUnit';
+      payload['durationMode'] = _durationMode;
+      if (_durationMode != 'OPEN') {
+        payload['durationValue'] = _limitUptimeValue;
       }
 
-      if (_limitDataQuotaEnabled) {
-        final mb = _limitDataQuotaUnit == 'GB' ? _limitDataQuotaValue * 1024 : _limitDataQuotaValue;
-        payload['dataLimitMb'] = mb;
+      payload['quotaMode'] = _quotaMode;
+      if (_quotaMode != 'OPEN') {
+        payload['quotaValue'] = _limitDataQuotaValue;
       }
+
+      final parsedPrice = double.tryParse(_priceController.text.trim()) ?? 0.0;
+      payload['price'] = parsedPrice < 0 ? 0.0 : parsedPrice;
 
       if (_validityDaysEnabled) {
         payload['validityDays'] = _validityDaysValue;
@@ -2878,54 +2882,40 @@ class _CardStudioScreenState extends ConsumerState<CardStudioScreen> with Single
                         ),
                       ],
                     ),
-                    Switch(
-                      value: _limitUptimeEnabled,
-                      activeThumbColor: context.skyColor,
-                      onChanged: (v) => setState(() => _limitUptimeEnabled = v),
-                    ),
                   ],
                 ),
-                if (_limitUptimeEnabled) ...[
-                  Divider(color: context.borderColor, height: 16),
-                  Row(
-                    children: [
-                      Expanded(
-                        flex: 2,
-                        child: TextFormField(
-                          initialValue: '$_limitUptimeValue',
-                          keyboardType: TextInputType.number,
-                          style: TextStyle(color: context.textPrimary, fontSize: 14),
-                          decoration: const InputDecoration(
-                            labelText: 'المدة الرقمية',
-                            contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                          ),
-                          onChanged: (v) {
-                            final n = int.tryParse(v);
-                            if (n != null && n > 0) _limitUptimeValue = n;
-                          },
-                        ),
+                Divider(color: context.borderColor, height: 16),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final opt in const [
+                      ('MINUTE', 'دقيقة (M)'),
+                      ('HOUR', 'ساعة (H)'),
+                      ('DAY', 'يوم (D)'),
+                      ('OPEN', 'مفتوح (∞)'),
+                    ])
+                      ChoiceChip(
+                        label: Text(opt.$2),
+                        selected: _durationMode == opt.$1,
+                        onSelected: (_) => setState(() => _durationMode = opt.$1),
                       ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        flex: 3,
-                        child: DropdownButtonFormField<String>(
-                          initialValue: _limitUptimeUnit,
-                          dropdownColor: context.bgCard,
-                          decoration: const InputDecoration(
-                            labelText: 'الوحدة',
-                            contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                          ),
-                          items: const [
-                            DropdownMenuItem(value: 'm', child: Text('دقائق (Minutes)')),
-                            DropdownMenuItem(value: 'h', child: Text('ساعات (Hours)')),
-                            DropdownMenuItem(value: 'd', child: Text('أيام (Days)')),
-                          ],
-                          onChanged: (v) {
-                            if (v != null) setState(() => _limitUptimeUnit = v);
-                          },
-                        ),
-                      ),
-                    ],
+                  ],
+                ),
+                if (_durationMode != 'OPEN') ...[
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    initialValue: '$_limitUptimeValue',
+                    keyboardType: TextInputType.number,
+                    style: TextStyle(color: context.textPrimary, fontSize: 14),
+                    decoration: const InputDecoration(
+                      labelText: 'المدة الرقمية',
+                      contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    ),
+                    onChanged: (v) {
+                      final n = int.tryParse(v);
+                      if (n != null && n > 0) _limitUptimeValue = n;
+                    },
                   ),
                 ],
               ],
@@ -2961,55 +2951,72 @@ class _CardStudioScreenState extends ConsumerState<CardStudioScreen> with Single
                         ),
                       ],
                     ),
-                    Switch(
-                      value: _limitDataQuotaEnabled,
-                      activeThumbColor: context.skyColor,
-                      onChanged: (v) => setState(() => _limitDataQuotaEnabled = v),
-                    ),
                   ],
                 ),
-                if (_limitDataQuotaEnabled) ...[
-                  Divider(color: context.borderColor, height: 16),
-                  Row(
-                    children: [
-                      Expanded(
-                        flex: 2,
-                        child: TextFormField(
-                          initialValue: '$_limitDataQuotaValue',
-                          keyboardType: TextInputType.number,
-                          style: TextStyle(color: context.textPrimary, fontSize: 14),
-                          decoration: const InputDecoration(
-                            labelText: 'الحجم',
-                            contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                          ),
-                          onChanged: (v) {
-                            final n = int.tryParse(v);
-                            if (n != null && n > 0) _limitDataQuotaValue = n;
-                          },
-                        ),
+                Divider(color: context.borderColor, height: 16),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final opt in const [
+                      ('MB', 'ميجابايت (MB)'),
+                      ('GB', 'جيجابايت (GB)'),
+                      ('OPEN', 'مفتوح (∞)'),
+                    ])
+                      ChoiceChip(
+                        label: Text(opt.$2),
+                        selected: _quotaMode == opt.$1,
+                        onSelected: (_) => setState(() => _quotaMode = opt.$1),
                       ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        flex: 3,
-                        child: DropdownButtonFormField<String>(
-                          initialValue: _limitDataQuotaUnit,
-                          dropdownColor: context.bgCard,
-                          decoration: const InputDecoration(
-                            labelText: 'وحدة السعة',
-                            contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                          ),
-                          items: const [
-                            DropdownMenuItem(value: 'GB', child: Text('جيجابايت (GB)')),
-                            DropdownMenuItem(value: 'MB', child: Text('ميجابايت (MB)')),
-                          ],
-                          onChanged: (v) {
-                            if (v != null) setState(() => _limitDataQuotaUnit = v);
-                          },
-                        ),
-                      ),
-                    ],
+                  ],
+                ),
+                if (_quotaMode != 'OPEN') ...[
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    initialValue: '$_limitDataQuotaValue',
+                    keyboardType: TextInputType.number,
+                    style: TextStyle(color: context.textPrimary, fontSize: 14),
+                    decoration: const InputDecoration(
+                      labelText: 'الحجم',
+                      contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    ),
+                    onChanged: (v) {
+                      final n = int.tryParse(v);
+                      if (n != null && n > 0) _limitDataQuotaValue = n;
+                    },
                   ),
                 ],
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 16),
+
+          // 3. Price (SDG)
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: context.bgCard,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: context.borderColor),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'السعر (SDG)',
+                  style: TextStyle(color: context.textPrimary, fontWeight: FontWeight.bold, fontSize: 13),
+                ),
+                const SizedBox(height: 8),
+                TextFormField(
+                  controller: _priceController,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  style: TextStyle(color: context.textPrimary, fontSize: 14),
+                  decoration: const InputDecoration(
+                    labelText: 'سعر الكرت بالجنيه السوداني (SDG)',
+                    contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  ),
+                ),
               ],
             ),
           ),
@@ -4589,7 +4596,7 @@ class _CardStudioScreenState extends ConsumerState<CardStudioScreen> with Single
     final priceText = profile != null ? '${profile.price.toStringAsFixed(0)} SDG' : '--- SDG';
     final validityText = _validityDaysEnabled ? '$_validityDaysValue يوم' : formatValidityArabic(profile?.validity);
     final speedText = profile?.rateLimit ?? '4M/2M';
-    final quotaText = _limitDataQuotaEnabled ? '$_limitDataQuotaValue $_limitDataQuotaUnit' : (profile?.formattedDataLimit ?? "مفتوح");
+    final quotaText = _quotaMode != 'OPEN' ? '$_limitDataQuotaValue $_quotaMode' : 'مفتوح (∞)';
 
     Uint8List? bgImgBytes = _pickedImageBytes;
     if (bgImgBytes == null && _selectedCustomTemplate?.backgroundImageBase64 != null) {

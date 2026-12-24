@@ -463,7 +463,7 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
 
     const effectiveTotalCards = dto.totalCards || dto.quantity || 100;
     const effectiveLength = dto.length || dto.codeLength || 8;
-    const effectivePrice = dto.price !== undefined ? dto.price : (Number((profile as any)?.price) || 500);
+    const effectivePrice = dto.price !== undefined && dto.price !== null ? dto.price : 0;
 
     // Resolve template if passed
     const effectiveTemplateId = (dto.templateId || dto.cardTemplateId || '').trim();
@@ -488,10 +488,57 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
     const resolvedThemePreset = matchedTemplate?.themePreset || dto.themePreset || 'FOOTBALL';
 
     const batchNumber = this.codeGenerator.generateBatchNumber();
-    const rawTimeLimit = dto.timeLimit ?? profile.sessionTimeout ?? null;
-    const timeLimit = rawTimeLimit ? normalizeValidityDuration(rawTimeLimit) : null;
-    const profileDataLimitBytes = (profile as any)?.dataLimitBytes != null ? BigInt((profile as any).dataLimitBytes) : null;
-    const dataLimitBytes = dto.dataLimitMb ? BigInt(dto.dataLimitMb) * BigInt(1024 * 1024) : profileDataLimitBytes;
+
+    let timeLimit: string | null = null;
+    if (dto.durationMode === 'OPEN') {
+      if (dto.durationValue !== undefined && dto.durationValue !== null) {
+        throw new BadRequestException({
+          code: 'INVALID_DURATION_CONFIGURATION',
+          message: 'durationValue must not be provided when durationMode is OPEN',
+        });
+      }
+      timeLimit = null;
+    } else if (dto.durationMode === 'MINUTE' || dto.durationMode === 'HOUR' || dto.durationMode === 'DAY') {
+      if (dto.durationValue === undefined || dto.durationValue === null || !Number.isInteger(dto.durationValue) || dto.durationValue < 1) {
+        throw new BadRequestException({
+          code: 'INVALID_DURATION_VALUE',
+          message: 'durationValue must be a positive integer for MINUTE, HOUR, or DAY mode',
+        });
+      }
+      const unitMap = { MINUTE: 'm', HOUR: 'h', DAY: 'd' } as const;
+      timeLimit = `${dto.durationValue}${unitMap[dto.durationMode]}`;
+    } else {
+      timeLimit = dto.timeLimit ? normalizeValidityDuration(dto.timeLimit) : null;
+    }
+
+    let dataLimitBytes: bigint | null = null;
+    if (dto.quotaMode === 'OPEN') {
+      if (dto.quotaValue !== undefined && dto.quotaValue !== null) {
+        throw new BadRequestException({
+          code: 'INVALID_QUOTA_CONFIGURATION',
+          message: 'quotaValue must not be provided when quotaMode is OPEN',
+        });
+      }
+      dataLimitBytes = null;
+    } else if (dto.quotaMode === 'MB') {
+      if (dto.quotaValue === undefined || dto.quotaValue === null || !Number.isInteger(dto.quotaValue) || dto.quotaValue < 1) {
+        throw new BadRequestException({
+          code: 'INVALID_QUOTA_VALUE',
+          message: 'quotaValue must be a positive integer for MB mode',
+        });
+      }
+      dataLimitBytes = BigInt(dto.quotaValue) * BigInt(1048576);
+    } else if (dto.quotaMode === 'GB') {
+      if (dto.quotaValue === undefined || dto.quotaValue === null || !Number.isInteger(dto.quotaValue) || dto.quotaValue < 1) {
+        throw new BadRequestException({
+          code: 'INVALID_QUOTA_VALUE',
+          message: 'quotaValue must be a positive integer for GB mode',
+        });
+      }
+      dataLimitBytes = BigInt(dto.quotaValue) * BigInt(1073741824);
+    } else {
+      dataLimitBytes = dto.dataLimitMb ? BigInt(dto.dataLimitMb) * BigInt(1048576) : null;
+    }
 
     // 4. Atomic transaction: Lock subscription quota, create batch and cards in DB
     const { quotaInfo, batch, cardDataToInsert, plainCredentials } = await this.prisma.$transaction(
@@ -1532,8 +1579,8 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
       const parsedRates = parseRateLimit(rawRateLimit);
       const profileDataLimit = c.profile?.dataLimitBytes ? Number(c.profile.dataLimitBytes) : null;
       const cardDataLimit = c.dataLimitBytes ? Number(c.dataLimitBytes) : null;
-      const effectiveDataLimitBytes = cardDataLimit ?? profileDataLimit ?? null;
-      const effectiveTimeLimit = c.timeLimit ?? c.profile?.sessionTimeout ?? null;
+      const effectiveDataLimitBytes = cardDataLimit;
+      const effectiveTimeLimit = c.timeLimit ?? null;
       const isCustomQuota = Boolean(
         cardDataLimit != null && profileDataLimit != null && cardDataLimit !== profileDataLimit,
       );

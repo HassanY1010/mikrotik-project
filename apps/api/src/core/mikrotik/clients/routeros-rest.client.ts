@@ -378,19 +378,36 @@ export class RouterOsRestClient implements IMikrotikClient {
     const payload: Record<string, unknown> = {};
     if (user.password !== undefined) payload['password'] = user.password;
     if (user.profile !== undefined) payload['profile'] = user.profile;
-    if (user.limitUptime !== undefined) payload['limit-uptime'] = user.limitUptime;
+    if (user.limitUptime !== undefined && user.limitUptime !== null) {
+      payload['limit-uptime'] = user.limitUptime;
+    }
     if (user.comment !== undefined) payload['comment'] = user.comment;
-    if (user.limitBytesTotal !== undefined) {
-      payload['limit-bytes-total'] = user.limitBytesTotal ? String(user.limitBytesTotal) : '0';
+    if (user.limitBytesTotal !== undefined && user.limitBytesTotal !== null) {
+      payload['limit-bytes-total'] = String(user.limitBytesTotal);
     }
     if (user.disabled !== undefined) {
       payload['disabled'] = user.disabled ? 'true' : 'false';
     }
 
-    await this.request(`/ip/hotspot/user/${encodeURIComponent(targetId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    });
+    if (Object.keys(payload).length > 0) {
+      await this.request(`/ip/hotspot/user/${encodeURIComponent(targetId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+    }
+
+    if (user.limitUptime === null) {
+      await this.request('/ip/hotspot/user/unset', {
+        method: 'POST',
+        body: JSON.stringify({ '.id': targetId, 'value-name': 'limit-uptime' }),
+      });
+    }
+    if (user.limitBytesTotal === null) {
+      await this.request('/ip/hotspot/user/unset', {
+        method: 'POST',
+        body: JSON.stringify({ '.id': targetId, 'value-name': 'limit-bytes-total' }),
+      });
+    }
   }
 
   async disableHotspotUser(name: string): Promise<void> {
