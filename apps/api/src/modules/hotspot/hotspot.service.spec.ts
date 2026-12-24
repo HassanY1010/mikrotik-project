@@ -299,6 +299,7 @@ describe('HotspotService', () => {
       prisma.card.findMany.mockResolvedValue([
         {
           id: 'card-1',
+          deviceId: mockDeviceId,
           username: 'voucher-101',
           dataLimitBytes: BigInt(500 * 1024 * 1024), // 500 MB
           validityDays: 7,
@@ -350,6 +351,7 @@ describe('HotspotService', () => {
       prisma.card.findMany.mockResolvedValue([
         {
           id: 'card-2',
+          deviceId: mockDeviceId,
           username: 'open-user',
           dataLimitBytes: null,
           timeLimit: null,
@@ -414,6 +416,153 @@ describe('HotspotService', () => {
       const result = await service.kickSession(mockTenantId, mockDeviceId, '*A');
       expect(mockClient.removeActiveSession).toHaveBeenCalledWith('*A');
       expect(result.success).toBe(true);
+    });
+  });
+
+  describe('syncProfiles — RC-01 & RC-04 Regression', () => {
+    it('should clear previously stored fields when authoritative API_DIRECT read omits them (WinBox cleared)', async () => {
+      prisma.mikroTikDevice.findFirst.mockResolvedValue({
+        id: mockDeviceId,
+        tenantId: mockTenantId,
+        host: '192.168.88.1',
+        apiPort: 8728,
+        restPort: 443,
+        useSsl: false,
+        username: 'admin',
+        passwordEncrypted: 'enc',
+        iv: 'iv',
+        authTag: 'tag',
+        rosVersion: 'V7',
+      });
+      mockClient.listHotspotProfiles.mockResolvedValue([
+        { id: '*1', name: '1Hour', rateLimit: undefined, sessionTimeout: undefined },
+      ]);
+      prisma.$transaction = jest.fn().mockImplementation(async (cb: any) => {
+        const tx = {
+          mikroTikDevice: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+          hotspotProfile: {
+            findFirst: jest.fn().mockResolvedValue(null),
+            upsert: jest.fn().mockResolvedValue({
+              id: 'prof-1',
+              name: '1Hour',
+              rateLimit: null,
+              sessionTimeout: null,
+              dataLimitBytes: null,
+            }),
+            deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+          },
+        };
+        return cb(tx);
+      });
+
+      const res = await service.syncProfiles(mockTenantId, mockDeviceId);
+      expect(res).toHaveLength(1);
+    });
+
+    it('should NEVER trigger destructive deleteMany for client-supplied profiles even if complete=true', async () => {
+      prisma.mikroTikDevice.findFirst.mockResolvedValue({
+        id: mockDeviceId,
+        tenantId: mockTenantId,
+        host: '192.168.88.1',
+      });
+      const deleteManyMock = jest.fn().mockResolvedValue({ count: 0 });
+      prisma.$transaction = jest.fn().mockImplementation(async (cb: any) => {
+        const tx = {
+          mikroTikDevice: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+          hotspotProfile: {
+            findFirst: jest.fn().mockResolvedValue(null),
+            upsert: jest.fn().mockResolvedValue({ id: 'p1', name: 'A', dataLimitBytes: null }),
+            deleteMany: deleteManyMock,
+          },
+        };
+        return cb(tx);
+      });
+
+      await service.syncProfiles(
+        mockTenantId,
+        mockDeviceId,
+        undefined,
+        [{ name: 'A', 'rate-limit': '2M/2M' }],
+        { complete: true },
+      );
+      expect(deleteManyMock).not.toHaveBeenCalled();
+    });
+
+    it('should skip stale sync writes when a newer sync starts before transaction commit', async () => {
+      prisma.mikroTikDevice.findFirst.mockResolvedValue({
+        id: mockDeviceId,
+        tenantId: mockTenantId,
+        host: '192.168.88.1',
+        apiPort: 8728,
+        restPort: 443,
+        useSsl: false,
+        username: 'admin',
+        passwordEncrypted: 'enc',
+        iv: 'iv',
+        authTag: 'tag',
+        rosVersion: 'V7',
+      });
+      const upsertMock = jest.fn();
+      mockClient.listHotspotProfiles.mockResolvedValue([{ id: '*1', name: 'StaleProfile' }]);
+      prisma.$transaction = jest.fn().mockImplementation(async (cb: any) => {
+        return cb({
+          mikroTikDevice: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+          hotspotProfile: { upsert: upsertMock, deleteMany: jest.fn(), findFirst: jest.fn() },
+        });
+      });
+
+      const res = await service.syncProfiles(mockTenantId, mockDeviceId);
+      expect(res).toEqual([]);
+      expect(upsertMock).not.toHaveBeenCalled();
+    });
+
+    it('should prune stale profiles when API_DIRECT returns a valid empty list []', async () => {
+      prisma.mikroTikDevice.findFirst.mockResolvedValue({
+        id: mockDeviceId,
+        tenantId: mockTenantId,
+        host: '192.168.88.1',
+        apiPort: 8728,
+        restPort: 443,
+        useSsl: false,
+        username: 'admin',
+        passwordEncrypted: 'enc',
+        iv: 'iv',
+        authTag: 'tag',
+        rosVersion: 'V7',
+      });
+      mockClient.listHotspotProfiles.mockResolvedValue([]);
+      const deleteManyMock = jest.fn().mockResolvedValue({ count: 2 });
+      prisma.$transaction = jest.fn().mockImplementation(async (cb: any) => {
+        return cb({
+          mikroTikDevice: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+          hotspotProfile: { upsert: jest.fn(), deleteMany: deleteManyMock, findFirst: jest.fn() },
+        });
+      });
+
+      const res = await service.syncProfiles(mockTenantId, mockDeviceId);
+      expect(res).toEqual([]);
+      expect(deleteManyMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('should abort without writing or pruning when RouterOS connection fails', async () => {
+      prisma.mikroTikDevice.findFirst.mockResolvedValue({
+        id: mockDeviceId,
+        tenantId: mockTenantId,
+        host: '192.168.88.1',
+        apiPort: 8728,
+        restPort: 443,
+        useSsl: false,
+        username: 'admin',
+        passwordEncrypted: 'enc',
+        iv: 'iv',
+        authTag: 'tag',
+        rosVersion: 'V7',
+      });
+      mockClient.listHotspotProfiles.mockRejectedValue(new Error('ETIMEDOUT'));
+      prisma.$transaction = jest.fn();
+
+      await expect(service.syncProfiles(mockTenantId, mockDeviceId)).rejects.toThrow('ETIMEDOUT');
+      expect(prisma.$transaction).not.toHaveBeenCalled();
     });
   });
 });

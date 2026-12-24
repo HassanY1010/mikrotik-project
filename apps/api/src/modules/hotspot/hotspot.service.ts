@@ -24,10 +24,9 @@ import {
   HotspotUserItem,
 } from '../../core/mikrotik/interfaces/mikrotik-client.interface';
 import {
-  formatValidityDurationArabic,
   normalizeValidityDuration,
 } from '../../common/utils/validity-duration.util';
-import { RoleName } from '@mikrotik-saas/shared-types';
+import { RoleName, ProfileValueOrigin } from '@mikrotik-saas/shared-types';
 import type { RequestUser } from '../../core/decorators/current-user.decorator';
 import {
   parseRateLimit,
@@ -196,17 +195,16 @@ export class HotspotService {
   async listAllProfiles(tenantId?: string | null, currentUser?: RequestUser) {
     let resolvedTenantId = tenantId;
     if (!resolvedTenantId) {
-      const first = await this.prisma.tenant.findFirst({
-        where: { deletedAt: null },
-        orderBy: { createdAt: 'asc' },
+      // RC-17 / S-01: a missing tenant identity is a validation error, never a
+      // silent "serve the first tenant in the database" fallback. Without this
+      // guard an unscoped caller received another tenant's whole profile list.
+      throw new BadRequestException({
+        code: 'TENANT_REQUIRED',
+        message: 'tenantId is required to list hotspot profiles',
       });
-      if (first) resolvedTenantId = first.id;
     }
 
-    const where: Prisma.HotspotProfileWhereInput = {};
-    if (resolvedTenantId) {
-      where.tenantId = resolvedTenantId;
-    }
+    const where: Prisma.HotspotProfileWhereInput = { tenantId: resolvedTenantId };
 
     if (
       currentUser &&
@@ -247,27 +245,22 @@ export class HotspotService {
     });
 
     return profiles.map((p) => {
-      const price = p.price
-        ? Number(p.price)
-        : p.cardBatches[0]?.price
-          ? Number(p.cardBatches[0].price)
-          : 500;
+      // RC-01 / F-02: no fabricated price. `price` is SudaFi business metadata
+      // (see profile-contract `ProfileBusinessMetadata`) and is null when it was
+      // never set. The card batch price is a real stored commercial value and is
+      // still reported, but the previous hard-coded `500` is gone: it made an
+      // imported profile (price 0) display as if the router had said 500.
+      const batchPrice = p.cardBatches[0]?.price;
+      const price = p.price ? Number(p.price) : batchPrice ? Number(batchPrice) : null;
       const rawVal =
         p.sessionTimeout ||
         (p.cardBatches[0]?.validityDays ? `${p.cardBatches[0].validityDays}d` : null);
       const validity = rawVal ? normalizeValidityDuration(rawVal) : null;
-      let displayName = p.displayName || p.name;
-      const lower = p.name.toLowerCase();
-      if (lower === '1hour-unlimited') displayName = 'باقة 1 ساعة (إنترنت مفتوح)';
-      else if (lower === '3hours-unlimited') displayName = 'باقة 3 ساعات (إنترنت مفتوح)';
-      else if (lower === '1day-unlimited') displayName = 'باقة 1 يوم (إنترنت مفتوح)';
-      else if (lower === '1week-unlimited') displayName = 'باقة 1 أسبوع (إنترنت مفتوح)';
-      else if (lower === '1month-unlimited') displayName = 'باقة 1 شهر (إنترنت مفتوح)';
-      else if (lower.includes('-unlimited')) {
-        displayName = p.name.replace(/-unlimited/gi, ' (إنترنت مفتوح)');
-      } else if (p.sessionTimeout) {
-        displayName = `${p.name} (${formatValidityDurationArabic(p.sessionTimeout)})`;
-      }
+      // RC-01 / F-03: no hardcoded Arabic rewrite. `displayName` is SudaFi
+      // business metadata; when unset we report the router's own `name` rather
+      // than inventing a commercial title and presenting it as the real name.
+      const displayName = p.displayName || p.name;
+      const rateLimit = p.rateLimit ?? null;
 
       const dataLimitBytesNum = p.dataLimitBytes ? Number(p.dataLimitBytes) : null;
       const dataLimitGb = dataLimitBytesNum ? Number((dataLimitBytesNum / (1024 * 1024 * 1024)).toFixed(2)) : null;
@@ -279,13 +272,25 @@ export class HotspotService {
         price,
         validity,
         sessionTimeout: p.sessionTimeout,
-        rateLimit: p.rateLimit || '2M/5M',
+        // RC-01 / F-04: `null` means "router did not report a rate limit".
+        // The previous `|| '2M/5M'` invented a technical property.
+        rateLimit,
         sharedUsers: p.sharedUsers,
         deviceId: p.deviceId,
         device: p.device,
         availableCards: p._count.cards,
         dataLimitBytes: dataLimitBytesNum,
         dataLimitGb,
+        // Provenance so a client can tell router data from SudaFi data.
+        provenance: {
+          name: ProfileValueOrigin.ROUTEROS,
+          rateLimit: ProfileValueOrigin.ROUTEROS,
+          sessionTimeout: ProfileValueOrigin.ROUTEROS,
+          sharedUsers: ProfileValueOrigin.ROUTEROS,
+          addressPool: ProfileValueOrigin.ROUTEROS,
+          price: ProfileValueOrigin.SUDAFI,
+          displayName: ProfileValueOrigin.SUDAFI,
+        },
       };
     });
   }
@@ -295,30 +300,53 @@ export class HotspotService {
     deviceId: string,
     currentUser?: RequestUser,
     clientProfiles?: any[],
+    options: { complete?: boolean } = {},
   ) {
     const device = await this.getValidDevice(tenantId, deviceId, currentUser);
+    const syncStartedAt = new Date();
 
-    let routerProfiles: Array<{
+    type RouterProfile = {
+      id?: string | null;
       name: string;
       rateLimit?: string | null;
       sessionTimeout?: string | null;
       idleTimeout?: string | null;
       keepaliveTimeout?: string | null;
-      sharedUsers?: number;
+      sharedUsers?: number | null;
       addressPool?: string | null;
-    }> = [];
+      extra?: Record<string, string> | null;
+    };
 
-    if (Array.isArray(clientProfiles) && clientProfiles.length > 0) {
-      // Profiles fetched directly by mobile client over local LAN
+    let routerProfiles: RouterProfile[] = [];
+    /**
+     * RC-04: deletion requires proof that the read was COMPLETE for THIS
+     * device and THIS profile type. A client-supplied list whose completeness
+     * is unknown must never authorise a deleteMany — a 1-row partial LAN
+     * response previously passed `activeNames.length > 0` and wiped every
+     * other profile for the router.
+     */
+    let readComplete = false;
+    let readSource: 'CLIENT_LAN' | 'API_DIRECT' = 'API_DIRECT';
+
+    if (Array.isArray(clientProfiles)) {
+      readSource = 'CLIENT_LAN';
+      // Explicit completeness flag from the caller. Absent/false means unknown.
+      readComplete = options.complete === true;
       routerProfiles = clientProfiles
         .map((p) => ({
           name: (p.name || p['name'] || '').toString().trim(),
-          rateLimit: p['rate-limit'] || p.rateLimit || null,
-          sessionTimeout: p['session-timeout'] || p.sessionTimeout || null,
-          idleTimeout: p['idle-timeout'] || p.idleTimeout || null,
-          keepaliveTimeout: p['keepalive-timeout'] || p.keepaliveTimeout || null,
-          sharedUsers: Number(p['shared-users'] ?? p.sharedUsers ?? 1) || 1,
-          addressPool: p['address-pool'] || p.addressPool || null,
+          rateLimit: p['rate-limit'] ?? p.rateLimit ?? null,
+          sessionTimeout: p['session-timeout'] ?? p.sessionTimeout ?? null,
+          idleTimeout: p['idle-timeout'] ?? p.idleTimeout ?? null,
+          keepaliveTimeout: p['keepalive-timeout'] ?? p.keepaliveTimeout ?? null,
+          // Absent `shared-users` stays null — never fabricated as 1.
+          sharedUsers:
+            p['shared-users'] !== undefined && p['shared-users'] !== null && p['shared-users'] !== ''
+              ? Number(p['shared-users'])
+              : p.sharedUsers !== undefined && p.sharedUsers !== null && p.sharedUsers !== ''
+                ? Number(p.sharedUsers)
+                : null,
+          addressPool: p['address-pool'] ?? p.addressPool ?? null,
         }))
         .filter((p) => p.name.length > 0);
     } else {
@@ -336,74 +364,188 @@ export class HotspotService {
         rosVersion: device.rosVersion,
       });
 
+      // A thrown read is a FAILED read: it propagates and nothing is written,
+      // so a transport failure can never be mistaken for "router is empty".
       const fetched = await client.listHotspotProfiles();
       routerProfiles = fetched.map((rp) => ({
+        id: rp.id ?? null,
         name: rp.name,
         rateLimit: rp.rateLimit ?? null,
         sessionTimeout: rp.sessionTimeout ?? null,
         idleTimeout: rp.idleTimeout ?? null,
         keepaliveTimeout: rp.keepaliveTimeout ?? null,
-        sharedUsers: rp.sharedUsers ?? 1,
+        sharedUsers: rp.sharedUsers ?? null,
         addressPool: rp.addressPool ?? null,
+        extra: rp.extra ?? null,
       }));
+      // The read reached the router directly and returned without throwing,
+      // so it is authoritative for this device.
+      readComplete = true;
     }
 
-    this.logger.log(`Syncing ${routerProfiles.length} profiles for router ${device.host}`);
+    this.logger.log(
+      `Syncing ${routerProfiles.length} profiles for router ${device.host} ` +
+        `(source=${readSource}, complete=${readComplete})`,
+    );
 
-    const synced = [];
     const activeNames: string[] = [];
-
     for (const rp of routerProfiles) {
-      if (!rp.name) continue;
-      activeNames.push(rp.name);
+      if (rp.name) activeNames.push(rp.name);
+    }
 
-      const profile = await this.prisma.hotspotProfile.upsert({
+    /**
+     * RC-05 / 6.4: absent fields must NOT be written as `null` over a
+     * previously stored value. RouterOS omits attributes that hold their
+     * default, and a partial client read omits fields it never fetched —
+     * treating either as "the router cleared this" destroyed valid data.
+     *
+     * Policy: a field is updated only when the read actually reported it.
+     * `null` in the incoming payload therefore means "not reported" (skip),
+     * while an explicitly supplied value means "router says this".
+     */
+    const snapshotId = `sync_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const syncedAt = new Date();
+
+    const buildUpdateFields = (rp: RouterProfile) => {
+      if (readComplete) {
+        // Authoritative complete snapshot: absent RouterOS fields were cleared
+        // on the router and must be cleared in DB as well.
+        return {
+          ...(rp.id ? { rosId: rp.id } : {}),
+          rateLimit: rp.rateLimit ?? null,
+          sessionTimeout: rp.sessionTimeout ?? null,
+          idleTimeout: rp.idleTimeout ?? null,
+          keepaliveTimeout: rp.keepaliveTimeout ?? null,
+          sharedUsers: rp.sharedUsers ?? null,
+          addressPool: rp.addressPool ?? null,
+          ...(rp.extra ? { rawAttributes: rp.extra } : {}),
+          verificationStatus: 'VERIFIED',
+          lastSyncedAt: syncedAt,
+          snapshotId,
+          syncVersion: { increment: 1 },
+        };
+      }
+      // Partial read: only update fields that were actually reported.
+      const update: Record<string, unknown> = {
+        lastSyncedAt: syncedAt,
+        snapshotId,
+      };
+      if (rp.id) update.rosId = rp.id;
+      if (rp.rateLimit !== null && rp.rateLimit !== undefined) update.rateLimit = rp.rateLimit;
+      if (rp.sessionTimeout !== null && rp.sessionTimeout !== undefined)
+        update.sessionTimeout = rp.sessionTimeout;
+      if (rp.idleTimeout !== null && rp.idleTimeout !== undefined) update.idleTimeout = rp.idleTimeout;
+      if (rp.keepaliveTimeout !== null && rp.keepaliveTimeout !== undefined)
+        update.keepaliveTimeout = rp.keepaliveTimeout;
+      if (rp.sharedUsers !== null && rp.sharedUsers !== undefined)
+        update.sharedUsers = rp.sharedUsers;
+      if (rp.addressPool !== null && rp.addressPool !== undefined) update.addressPool = rp.addressPool;
+      if (rp.extra) update.rawAttributes = rp.extra;
+      return update;
+    };
+
+    // RC-06 / 6.3: upserts and the conditional prune run in ONE transaction so
+    // a mid-loop failure cannot leave the table half-written.
+    const synced = await this.prisma.$transaction(async (tx) => {
+      // DB-backed atomic concurrency guard (works across multiple API instances):
+      // only proceed if no newer sync has already committed a later lastSyncAt.
+      const guard = await tx.mikroTikDevice.updateMany({
         where: {
-          tenantId_deviceId_name: {
+          id: deviceId,
+          tenantId,
+          OR: [{ lastSyncAt: null }, { lastSyncAt: { lt: syncStartedAt } }],
+        },
+        data: { lastSyncAt: syncStartedAt },
+      });
+      if (guard.count === 0) {
+        this.logger.warn(`Skipping stale Hotspot sync for device ${deviceId} (superseded by newer DB snapshot)`);
+        return [];
+      }
+      const results: any[] = [];
+
+      for (const rp of routerProfiles) {
+        if (!rp.name) continue;
+        const fields = buildUpdateFields(rp);
+
+        // If the profile was renamed in WinBox, match by (tenantId, deviceId, rosId)
+        // first so we update the existing record rather than creating a duplicate.
+        let profile: any = null;
+        if (rp.id) {
+          const existingByRosId = await tx.hotspotProfile.findFirst({
+            where: { tenantId, deviceId, rosId: rp.id },
+          });
+          if (existingByRosId && existingByRosId.name !== rp.name) {
+            profile = await tx.hotspotProfile.update({
+              where: { id: existingByRosId.id },
+              data: { name: rp.name, ...fields },
+            });
+          }
+        }
+
+        if (!profile) {
+          profile = await tx.hotspotProfile.upsert({
+            where: {
+              tenantId_deviceId_name: {
+                tenantId,
+                deviceId,
+                name: rp.name,
+              },
+            },
+            create: {
+              tenantId,
+              deviceId,
+              name: rp.name,
+              rosId: rp.id ?? null,
+              origin: 'IMPORTED',
+              verificationStatus: 'VERIFIED',
+              lastSyncedAt: syncedAt,
+              snapshotId,
+              rateLimit: rp.rateLimit ?? null,
+              sessionTimeout: rp.sessionTimeout ?? null,
+              idleTimeout: rp.idleTimeout ?? null,
+              keepaliveTimeout: rp.keepaliveTimeout ?? null,
+              sharedUsers: rp.sharedUsers ?? null,
+              addressPool: rp.addressPool ?? null,
+              ...(rp.extra ? { rawAttributes: rp.extra } : {}),
+            },
+            update: fields,
+          });
+        }
+
+        results.push({
+          ...profile,
+          dataLimitBytes: profile.dataLimitBytes ? Number(profile.dataLimitBytes) : null,
+          dataLimitGb: profile.dataLimitBytes
+            ? Number((Number(profile.dataLimitBytes) / (1024 * 1024 * 1024)).toFixed(2))
+            : null,
+        });
+      }
+
+      // RC-04 / 6.2: prune ONLY on an authoritative server-side complete read
+      // (`API_DIRECT`). Never trust client-provided `complete: true` alone for
+      // destructive deletion.
+      if (readComplete && readSource === 'API_DIRECT') {
+        const deleted = await tx.hotspotProfile.deleteMany({
+          where: {
             tenantId,
             deviceId,
-            name: rp.name,
+            name: { notIn: activeNames },
           },
-        },
-        create: {
-          tenantId,
-          deviceId,
-          name: rp.name,
-          rateLimit: rp.rateLimit ?? null,
-          sessionTimeout: rp.sessionTimeout ?? null,
-          idleTimeout: rp.idleTimeout ?? null,
-          keepaliveTimeout: rp.keepaliveTimeout ?? null,
-          sharedUsers: rp.sharedUsers ?? 1,
-          addressPool: rp.addressPool ?? null,
-        },
-        update: {
-          rateLimit: rp.rateLimit ?? null,
-          sessionTimeout: rp.sessionTimeout ?? null,
-          idleTimeout: rp.idleTimeout ?? null,
-          keepaliveTimeout: rp.keepaliveTimeout ?? null,
-          sharedUsers: rp.sharedUsers ?? 1,
-          addressPool: rp.addressPool ?? null,
-        },
-      });
-      synced.push({
-        ...profile,
-        dataLimitBytes: profile.dataLimitBytes ? Number(profile.dataLimitBytes) : null,
-        dataLimitGb: profile.dataLimitBytes
-          ? Number((Number(profile.dataLimitBytes) / (1024 * 1024 * 1024)).toFixed(2))
-          : null,
-      });
-    }
+        });
+        if (deleted.count > 0) {
+          this.logger.log(
+            `Pruned ${deleted.count} profile(s) for device ${deviceId} after an authoritative read`,
+          );
+        }
+      } else if (routerProfiles.length > 0 || Array.isArray(clientProfiles)) {
+        this.logger.warn(
+          `Sync for device ${deviceId} provided no completeness proof — ` +
+            `skipping prune (0 rows deleted). Partial or unverified reads must never delete.`,
+        );
+      }
 
-    // Two-Way Sync Pruning: Remove any profiles in the database for this device that were deleted from the router
-    if (activeNames.length > 0) {
-      await this.prisma.hotspotProfile.deleteMany({
-        where: {
-          tenantId,
-          deviceId,
-          name: { notIn: activeNames },
-        },
-      });
-    }
+      return results;
+    });
 
     return synced;
   }
@@ -547,20 +689,15 @@ export class HotspotService {
     dto: CreateProfileDto,
     currentUser?: RequestUser,
   ) {
-    let deviceId = dto.deviceId;
+    const deviceId = dto.deviceId;
     if (!deviceId) {
-      const where: any = { deletedAt: null };
-      if (tenantId) where.tenantId = tenantId;
-      const firstDevice = await this.prisma.mikroTikDevice.findFirst({
-        where,
+      // RC-17 / F-05: no silent first-device fallback. Creating a profile
+      // requires an explicit target router; guessing `findFirst` attached
+      // packages to an arbitrary router.
+      throw new BadRequestException({
+        code: 'DEVICE_ID_REQUIRED',
+        message: 'يجب تحديد الراوتر المخصص للباقة قبل إنشائها',
       });
-      if (!firstDevice) {
-        throw new NotFoundException({
-          code: 'DEVICE_NOT_FOUND',
-          message: 'يجب إضافة راوتر ميكروتيك أولاً قبل إنشاء باقات الهوتسبوت',
-        });
-      }
-      deviceId = firstDevice.id;
     }
     return this.createProfile(tenantId || '', deviceId, dto, currentUser);
   }
@@ -628,26 +765,49 @@ export class HotspotService {
     };
   }
 
-  async deleteTenantProfile(tenantId: string, profileId: string, syncToRouter: boolean = true) {
-    const profile = await this.prisma.hotspotProfile.findFirst({
-      where: { id: profileId, tenantId },
-    });
+  async deleteTenantProfile(
+    tenantId: string,
+    profileId: string,
+    syncToRouter: boolean = true,
+    deviceId?: string,
+  ) {
+    const where: Prisma.HotspotProfileWhereInput = { id: profileId, tenantId };
+    // RC-18: when the caller states which router the operation targets, the
+    // profile must belong to it. An id-only lookup let a profile picked from
+    // a merged multi-router list be deleted while the UI showed another router.
+    if (deviceId) where.deviceId = deviceId;
+
+    const profile = await this.prisma.hotspotProfile.findFirst({ where });
     if (!profile) {
       throw new NotFoundException({
         code: 'PROFILE_NOT_FOUND',
         message: 'الباقة غير موجودة',
       });
     }
+    if (deviceId && profile.deviceId !== deviceId) {
+      throw new NotFoundException({
+        code: 'PROFILE_NOT_FOUND',
+        message: 'الباقة غير موجودة على هذا الراوتر',
+      });
+    }
     return this.deleteProfile(tenantId, profile.deviceId, profileId, undefined, syncToRouter);
   }
 
-  async updateTenantProfile(tenantId: string, profileId: string, dto: UpdateProfileDto) {
+  async updateTenantProfile(
+    tenantId: string,
+    profileId: string,
+    dto: UpdateProfileDto,
+    deviceId?: string,
+  ) {
+    const where: Prisma.HotspotProfileWhereInput = { id: profileId, tenantId };
+    if (deviceId) where.deviceId = deviceId;
+
     const profile = await this.prisma.hotspotProfile.findFirst({
-      where: { id: profileId, tenantId },
+      where,
       include: { device: true },
     });
 
-    if (!profile) {
+    if (!profile || (deviceId && profile.deviceId !== deviceId)) {
       throw new NotFoundException({
         code: 'PROFILE_NOT_FOUND',
         message: 'الباقة غير موجودة',
@@ -1049,14 +1209,21 @@ export class HotspotService {
       }
     }
 
-    // Batch query linked cards and profiles in DB for this tenant
+    // Batch query linked cards and profiles in DB for this tenant.
+    // RC-07: BOTH maps are keyed by (deviceId, key). The tenant-wide
+    // `@@unique([tenantId, deviceId, username])` allows the SAME username (and
+    // the SAME profile name) to exist on two routers with different values, so
+    // keying by name/username alone let Router B's session resolve Router A's
+    // rate limit, data cap and validity.
     const usernamesList = Array.from(allUsernames);
+    const polledDeviceIds = rawDeviceSessions.map((r) => r.device.id);
     const [cards, tenantProfiles] = await Promise.all([
       usernamesList.length > 0
         ? this.prisma.card.findMany({
             where: {
               tenantId: resolvedTenantId,
               username: { in: usernamesList },
+              ...(polledDeviceIds.length > 0 ? { deviceId: { in: polledDeviceIds } } : {}),
             },
             include: {
               profile: true,
@@ -1065,29 +1232,38 @@ export class HotspotService {
           })
         : [],
       this.prisma.hotspotProfile.findMany({
-        where: { tenantId: resolvedTenantId },
+        where: {
+          tenantId: resolvedTenantId,
+          ...(polledDeviceIds.length > 0 ? { deviceId: { in: polledDeviceIds } } : {}),
+        },
       }),
     ]);
 
+    const scopedKey = (deviceId: string, key: string) => deviceId + '::' + key;
+
     const cardMap = new Map<string, (typeof cards)[0]>();
     for (const card of cards) {
-      cardMap.set(card.username, card);
+      cardMap.set(scopedKey(card.deviceId, card.username), card);
     }
 
     const profileMapByName = new Map<string, (typeof tenantProfiles)[0]>();
     for (const p of tenantProfiles) {
-      profileMapByName.set(p.name, p);
+      profileMapByName.set(scopedKey(p.deviceId, p.name), p);
     }
 
     const results: EnrichedHotspotSessionDto[] = [];
     const nowIso = new Date().toISOString();
 
     for (const { device, client, session: s, routerUser } of rawDeviceSessions) {
-      const card = cardMap.get(s.user);
+      // Every lookup is scoped to the router this session actually came from.
+      const card = cardMap.get(scopedKey(device.id, s.user));
+      const cardProfileName = card?.profile?.name;
       const matchedProfile =
         card?.profile ||
-        profileMapByName.get(card?.profile?.name || '') ||
-        profileMapByName.get('default');
+        (cardProfileName
+          ? profileMapByName.get(scopedKey(device.id, cardProfileName))
+          : undefined) ||
+        profileMapByName.get(scopedKey(device.id, 'default'));
 
       const profileName = card?.profile?.name || matchedProfile?.name || 'default';
       const rawRateLimit = card?.profile?.rateLimit || matchedProfile?.rateLimit || null;

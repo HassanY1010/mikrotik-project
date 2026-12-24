@@ -22,6 +22,7 @@ import {
 } from '@prisma/client';
 import { AgentCommandType } from '../agent/dto/command.dto';
 import { MikrotikOperationExecutorService } from '../../core/mikrotik/services/mikrotik-operation-executor.service';
+import { MikrotikClientFactory } from '../../core/mikrotik/mikrotik-client.factory';
 import { OperationExecutionStatus } from '../../core/mikrotik/interfaces/mikrotik-operation.interface';
 import {
   CreatePppoeProfileDto,
@@ -44,6 +45,7 @@ export class PppoeService {
     private readonly encryptionService: EncryptionService,
     private readonly agentService: AgentService,
     @Optional() private readonly executor?: MikrotikOperationExecutorService,
+    @Optional() private readonly mikrotikClientFactory?: MikrotikClientFactory,
   ) {}
 
   private canDirectConnect(device: any): boolean {
@@ -251,29 +253,150 @@ export class PppoeService {
   ): Promise<PppoeProfileResponseDto[]> {
     const device = await this.assertDeviceOwnership(tenantId, deviceId);
 
-    try {
-      const profiles = await this.prisma.pppoeProfile.findMany({
+    const profiles = await this.prisma.pppoeProfile.findMany({
+      where: {
+        deviceId: device.id,
+        tenantId: device.tenantId,
+      },
+      include: {
+        _count: {
+          select: { accounts: true },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return profiles.map((p) => this.mapProfileToDto(p, p._count?.accounts));
+  }
+
+  /**
+   * Authoritative sync of `/ppp/profile` from the selected MikroTik router.
+   */
+  async syncProfilesFromRouter(
+    tenantId: string | undefined,
+    deviceId: string,
+  ): Promise<{ synced: number; pruned: number; snapshotId: string }> {
+    const device = await this.assertDeviceOwnership(tenantId, deviceId);
+    const syncStartedAt = new Date();
+    if (!this.mikrotikClientFactory) {
+      throw new BadRequestException('MikroTik client factory is not available for PPPoE sync');
+    }
+    const client = await this.mikrotikClientFactory.getClient(this.buildDeviceConfig(device));
+    if (!client.listPppProfiles) {
+      throw new BadRequestException('Router client does not support listing PPPoE profiles');
+    }
+    const routerProfiles = await client.listPppProfiles();
+
+    const snapshotId = `ppp_sync_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const syncedAt = new Date();
+    const activeNames = routerProfiles
+      .map((p: any) => p.name as string)
+      .filter((n: string) => Boolean(n && n.trim().length > 0));
+
+    const result = await this.prisma.$transaction(async (tx) => {
+      // Acquire 64-bit transaction-scoped PostgreSQL advisory lock per (tenantId, deviceId, subsystem)
+      // before checking freshness or writing, preventing concurrent READ COMMITTED races.
+      const lockKey = `pppoe_sync:${device.tenantId}:${device.id}`;
+      if (typeof (tx as any).$executeRaw === 'function') {
+        await (tx as any).$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+      }
+
+      // Independent PPPoE freshness guard on MikroTikDevice.pppoeLastSyncAt:
+      // records successful sync even for empty [] snapshots without touching Hotspot's lastSyncAt.
+      const guard = await tx.mikroTikDevice.updateMany({
         where: {
-          deviceId: device.id,
+          id: device.id,
           tenantId: device.tenantId,
+          OR: [{ pppoeLastSyncAt: null }, { pppoeLastSyncAt: { lt: syncStartedAt } }],
         },
-        include: {
-          _count: {
-            select: { accounts: true },
-          },
+        data: { pppoeLastSyncAt: syncStartedAt },
+      });
+      if (guard.count === 0) {
+        this.logger.warn(`Skipping stale PPPoE sync for device ${device.id} (superseded by newer PPPoE snapshot)`);
+        return { synced: 0, pruned: 0, snapshotId };
+      }
+      let syncedCount = 0;
+
+      for (const rp of routerProfiles) {
+        if (!rp.name || !rp.name.trim()) continue;
+        const normalizedOnlyOne =
+          typeof rp.onlyOne === 'boolean'
+            ? rp.onlyOne
+            : rp.onlyOne === 'yes'
+              ? true
+              : rp.onlyOne === 'no'
+                ? false
+                : null;
+        const fields = {
+          ...(rp.id ? { rosId: rp.id } : {}),
+          rateLimit: rp.rateLimit ?? null,
+          localAddress: rp.localAddress ?? null,
+          remoteAddress: rp.remoteAddress ?? null,
+          dnsServers: rp.dnsServer ?? null,
+          onlyOne: normalizedOnlyOne,
+          ...(rp.extra ? { rawAttributes: rp.extra } : {}),
+          verificationStatus: 'VERIFIED',
+          lastSyncedAt: syncedAt,
+          snapshotId,
+          syncVersion: { increment: 1 },
+        };
+
+        let existingByRosId: any = null;
+        if (rp.id) {
+          existingByRosId = await tx.pppoeProfile.findFirst({
+            where: { tenantId: device.tenantId, deviceId: device.id, rosId: rp.id },
+          });
+        }
+
+        if (existingByRosId && existingByRosId.name !== rp.name) {
+          await tx.pppoeProfile.update({
+            where: { id: existingByRosId.id },
+            data: { name: rp.name, ...fields },
+          });
+        } else {
+          await tx.pppoeProfile.upsert({
+            where: {
+              tenantId_deviceId_name: {
+                tenantId: device.tenantId,
+                deviceId: device.id,
+                name: rp.name,
+              },
+            },
+            create: {
+              tenantId: device.tenantId,
+              deviceId: device.id,
+              name: rp.name,
+              rosId: rp.id ?? null,
+              origin: 'IMPORTED',
+              verificationStatus: 'VERIFIED',
+              lastSyncedAt: syncedAt,
+              snapshotId,
+              rateLimit: rp.rateLimit ?? null,
+              localAddress: rp.localAddress ?? null,
+              remoteAddress: rp.remoteAddress ?? null,
+              dnsServers: rp.dnsServer ?? null,
+              onlyOne: normalizedOnlyOne,
+              ...(rp.extra ? { rawAttributes: rp.extra } : {}),
+            },
+            update: fields,
+          });
+        }
+        syncedCount++;
+      }
+
+      const deleted = await tx.pppoeProfile.deleteMany({
+        where: {
+          tenantId: device.tenantId,
+          deviceId: device.id,
+          origin: 'IMPORTED',
+          ...(activeNames.length > 0 ? { name: { notIn: activeNames } } : {}),
         },
-        orderBy: { createdAt: 'desc' },
       });
 
-      return profiles.map((p) => this.mapProfileToDto(p, p._count?.accounts));
-    } catch (err: any) {
-      if (this.isTableMissingError(err)) {
-        this.logger.warn(`pppoeProfile table missing; returning resilient in-memory profiles for device ${deviceId}`);
-        const mem = this.getOrInitMemoryProfiles(device.tenantId, device.id);
-        return mem.map((p) => this.mapProfileToDto(p, p._count?.accounts ?? 0));
-      }
-      throw err;
-    }
+      return { synced: syncedCount, pruned: deleted.count, snapshotId };
+    });
+
+    return result;
   }
 
   /**
@@ -286,36 +409,24 @@ export class PppoeService {
   ): Promise<PppoeProfileResponseDto> {
     const device = await this.assertDeviceOwnership(tenantId, deviceId);
 
-    try {
-      const profile = await this.prisma.pppoeProfile.findFirst({
-        where: {
-          id: profileId,
-          deviceId: device.id,
-          tenantId: device.tenantId,
+    const profile = await this.prisma.pppoeProfile.findFirst({
+      where: {
+        id: profileId,
+        deviceId: device.id,
+        tenantId: device.tenantId,
+      },
+      include: {
+        _count: {
+          select: { accounts: true },
         },
-        include: {
-          _count: {
-            select: { accounts: true },
-          },
-        },
-      });
+      },
+    });
 
-      if (!profile) {
-        throw new NotFoundException(`PPPoE profile [${profileId}] not found on router [${deviceId}]`);
-      }
-
-      return this.mapProfileToDto(profile, profile._count?.accounts);
-    } catch (err: any) {
-      if (this.isTableMissingError(err)) {
-        const mem = this.getOrInitMemoryProfiles(device.tenantId, device.id);
-        const p = mem.find((x) => x.id === profileId);
-        if (!p) {
-          throw new NotFoundException(`PPPoE profile [${profileId}] not found on router [${deviceId}]`);
-        }
-        return this.mapProfileToDto(p, p._count?.accounts ?? 0);
-      }
-      throw err;
+    if (!profile) {
+      throw new NotFoundException(`PPPoE profile [${profileId}] not found on router [${deviceId}]`);
     }
+
+    return this.mapProfileToDto(profile, profile._count?.accounts);
   }
 
   /**

@@ -142,8 +142,15 @@ export interface HotspotProfileItem {
   sessionTimeout?: string;
   idleTimeout?: string;
   keepaliveTimeout?: string;
+  /** Absent when RouterOS omitted `shared-users` — never fabricated as 1. */
   sharedUsers?: number;
   addressPool?: string;
+  comment?: string;
+  /**
+   * Attributes returned by RouterOS that are not modelled above, preserved
+   * verbatim so a read never silently loses router data.
+   */
+  extra?: Record<string, string>;
 }
 
 export interface HotspotUserItem {
@@ -294,8 +301,15 @@ export interface RouterPppProfileItem {
   remoteAddress?: string;
   rateLimit?: string;
   dnsServer?: string;
+  /**
+   * `only-one`. `undefined` means RouterOS did not return the attribute —
+   * RouterOS omits booleans holding their default, so absence must NOT be
+   * coerced to `false` (binary/REST used to) or `true` (Flutter used to).
+   */
   onlyOne?: boolean | string;
   comment?: string;
+  /** Unmodelled RouterOS attributes, preserved verbatim. */
+  extra?: Record<string, string>;
 }
 
 export interface RouterPppSecretItem {

@@ -207,7 +207,7 @@ class HotspotProfileModel {
   });
 
   factory HotspotProfileModel.fromJson(Map<String, dynamic> json) {
-    final rawName = json['name'] as String? ?? 'باقة هوتسبوت';
+    final rawName = json['name'] as String? ?? '';
     String friendlyName = json['displayName'] as String? ?? rawName;
     double rawPrice = (json['price'] != null) ? double.tryParse(json['price'].toString()) ?? 0.0 : 0.0;
 
@@ -2822,8 +2822,8 @@ class PppoeProfileModel {
   final String? localAddress;
   final String? remoteAddress;
   final String? dnsServers;
-  final bool onlyOne;
-  final double price;
+  final bool? onlyOne;
+  final double? price;
   final String? description;
   final int accountsCount;
   final String? queuedCommandId;
@@ -2839,8 +2839,8 @@ class PppoeProfileModel {
     this.localAddress,
     this.remoteAddress,
     this.dnsServers,
-    this.onlyOne = true,
-    this.price = 0.0,
+    this.onlyOne,
+    this.price,
     this.description,
     this.accountsCount = 0,
     this.queuedCommandId,
@@ -2858,8 +2858,8 @@ class PppoeProfileModel {
       localAddress: json['localAddress'] as String?,
       remoteAddress: json['remoteAddress'] as String?,
       dnsServers: json['dnsServers'] as String?,
-      onlyOne: json['onlyOne'] as bool? ?? true,
-      price: double.tryParse(json['price']?.toString() ?? '0') ?? 0.0,
+      onlyOne: json['onlyOne'] as bool?,
+      price: json['price'] != null ? double.tryParse(json['price'].toString()) : null,
       description: json['description'] as String?,
       accountsCount: (json['accountsCount'] as num?)?.toInt() ?? 0,
       queuedCommandId: json['queuedCommandId'] as String?,

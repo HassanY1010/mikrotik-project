@@ -3,6 +3,13 @@ import * as tls from 'tls';
 import * as crypto from 'crypto';
 import { RouterOsSocketProtocol } from '../protocols/routeros-socket-protocol';
 import { downloadRouterFileOverHttp } from '../utils/router-file-transfer.util';
+import {
+  mapHotspotUserProfileRows,
+  mapPppProfileRows,
+  buildHotspotUserProfileRead,
+  buildPppProfileRead,
+} from '../routeros-profile-mapper';
+import type { RouterosReadResult } from '@mikrotik-saas/shared-types';
 import type {
   IMikrotikClient,
   RouterResource,
@@ -43,6 +50,12 @@ import type {
 } from '../interfaces/mikrotik-client.interface';
 
 export interface RouterOsApiConfig {
+  /**
+   * Device identity of the router this client talks to. Used to attribute read
+   * results to the right router so a profile row can never be presented as
+   * belonging to a different device.
+   */
+  deviceId?: string;
   host: string;
   port: number;
   username: string;
@@ -374,18 +387,26 @@ export class RouterOsApiClient implements IMikrotikClient {
   async listHotspotProfiles(): Promise<HotspotProfileItem[]> {
     await this.connect();
     const responses = await this.executeCommand(['/ip/hotspot/user/profile/print']);
-    return responses
-      .filter((r) => r.type === '!re')
-      .map((r) => ({
-        id: r.attributes['.id'],
-        name: r.attributes['name'] ?? '',
-        rateLimit: r.attributes['rate-limit'],
-        sessionTimeout: r.attributes['session-timeout'],
-        idleTimeout: r.attributes['idle-timeout'],
-        keepaliveTimeout: r.attributes['keepalive-timeout'],
-        sharedUsers: r.attributes['shared-users'] ? parseInt(r.attributes['shared-users'], 10) : 1,
-        addressPool: r.attributes['address-pool'],
-      }));
+    return mapHotspotUserProfileRows(responses);
+  }
+
+  /**
+   * Read `/ip/hotspot/user/profile` with an explicit completeness verdict.
+   *
+   * Guarantees (see shared-types `profile-contract.ts`):
+   *  - a `!trap`/`!fatal` rejects the promise (never an empty success);
+   *  - rows without a usable `name` are REJECTED with a reason, never returned
+   *    as a valid profile with `name: ''`;
+   *  - attributes the router did not send stay `undefined` (absent) — they are
+   *    never coerced to `1`, `false` or `''`;
+   *  - attributes that are not modelled are preserved in `extra`, not dropped.
+   */
+  async readHotspotUserProfileProfiles(): Promise<
+    RouterosReadResult<HotspotProfileItem>
+  > {
+    await this.connect();
+    const responses = await this.executeCommand(['/ip/hotspot/user/profile/print']);
+    return buildHotspotUserProfileRead(this.config.deviceId ?? '', responses);
   }
 
   async createHotspotProfile(profile: HotspotProfileItem): Promise<string> {
@@ -1628,18 +1649,22 @@ export class RouterOsApiClient implements IMikrotikClient {
   async listPppProfiles(): Promise<RouterPppProfileItem[]> {
     await this.connect();
     const res = await this.executeCommand(['/ppp/profile/print']);
-    return res
-      .filter((r) => r.type === '!re')
-      .map((r) => ({
-        id: r.attributes['.id'],
-        name: r.attributes['name'] ?? '',
-        localAddress: r.attributes['local-address'],
-        remoteAddress: r.attributes['remote-address'],
-        rateLimit: r.attributes['rate-limit'],
-        dnsServer: r.attributes['dns-server'],
-        onlyOne: r.attributes['only-one'] === 'yes',
-        comment: r.attributes['comment'],
-      }));
+    return mapPppProfileRows(res);
+  }
+
+  /**
+   * Read `/ppp/profile` with an explicit completeness verdict.
+   *
+   * `only-one` is a boolean that RouterOS OMITS when it holds the default.
+   * `=== 'yes'` therefore turned every omitted value into `false`, while the
+   * Flutter model defaulted the same absence to `true` — two contradictory
+   * answers for one row. The mapper now leaves an omitted `only-one` as
+   * `undefined` (absent) so neither side invents a value.
+   */
+  async readPppProfiles(): Promise<RouterosReadResult<RouterPppProfileItem>> {
+    await this.connect();
+    const res = await this.executeCommand(['/ppp/profile/print']);
+    return buildPppProfileRead(this.config.deviceId ?? '', res);
   }
 
   async createPppProfile(profile: RouterPppProfileItem): Promise<string> {

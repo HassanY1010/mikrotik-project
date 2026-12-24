@@ -143,6 +143,16 @@ export class PppoeController {
     return this.pppoeService.deleteProfile(tenantId, deviceId, profileId, userId);
   }
 
+  @Post('devices/:deviceId/profiles/sync')
+  @Roles(RoleName.OWNER, RoleName.MANAGER)
+  @ApiOperation({ summary: 'Sync all PPPoE profiles from the router (/ppp/profile)' })
+  async syncProfilesFromRouter(
+    @CurrentUser('tenantId') tenantId: string,
+    @Param('deviceId') deviceId: string,
+  ) {
+    return this.pppoeService.syncProfilesFromRouter(tenantId, deviceId);
+  }
+
   @Post('devices/:deviceId/profiles/:id/sync')
   @HttpCode(HttpStatus.OK)
   @Roles(

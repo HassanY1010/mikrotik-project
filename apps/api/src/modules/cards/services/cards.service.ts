@@ -410,7 +410,11 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
         where: { id: effectiveDeviceId, tenantId: resolvedTenantId, deletedAt: null },
       }),
       this.prisma.hotspotProfile.findFirst({
-        where: { id: dto.profileId, tenantId: resolvedTenantId },
+        where: {
+          id: dto.profileId,
+          tenantId: resolvedTenantId,
+          deviceId: effectiveDeviceId,
+        },
       }),
     ]);
 

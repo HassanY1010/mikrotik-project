@@ -250,4 +250,23 @@ describe('SalesService', () => {
       expect(summary.paymentMethodBreakdown[PaymentMethod.CASH].total).toBe(1500);
     });
   });
+
+  describe('Cross-Router Sale-Profile Isolation', () => {
+    it('should reject creating a sale for Router A using Router B profile', async () => {
+      prisma.hotspotProfile.findFirst.mockResolvedValue(null);
+
+      await expect(
+        service.checkout(
+          'tenant-1',
+          'user-1',
+          {
+            deviceId: 'router-A',
+            profileId: 'prof-B',
+            quantity: 1,
+            paymentMethod: PaymentMethod.CASH,
+          } as any,
+        ),
+      ).rejects.toThrow();
+    });
+  });
 });

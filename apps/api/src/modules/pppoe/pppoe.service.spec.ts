@@ -848,4 +848,288 @@ describe('PppoeService (Task 4.3)', () => {
       );
     });
   });
+
+  describe('PPPoE Sync & No Memory Fallback (RC-05)', () => {
+    it('should propagate database errors in listProfiles instead of returning fabricated memoryProfiles', async () => {
+      (prisma as any).mikroTikDevice = {
+        findUnique: jest.fn().mockResolvedValue({
+          id: mockDeviceId,
+          tenantId: mockTenantId,
+          deletedAt: null,
+        }),
+      };
+      (prisma.pppoeProfile.findMany as jest.Mock).mockRejectedValue(
+        new Error('relation "pppoe_profiles" does not exist'),
+      );
+
+      await expect(service.listProfiles(mockTenantId, mockDeviceId)).rejects.toThrow(
+        'relation "pppoe_profiles" does not exist',
+      );
+    });
+
+    it('should import /ppp/profile records and prune deleted profiles in syncProfilesFromRouter', async () => {
+      (prisma as any).mikroTikDevice = {
+        findUnique: jest.fn().mockResolvedValue({
+          id: mockDeviceId,
+          tenantId: mockTenantId,
+          deletedAt: null,
+          host: '192.168.88.1',
+          passwordEncrypted: 'enc',
+          iv: 'iv',
+          authTag: 'tag',
+        }),
+      };
+      const mockPppClient = {
+        listPppProfiles: jest.fn().mockResolvedValue([
+          { id: '*1', name: 'Home-4M', rateLimit: '4M/4M', onlyOne: undefined },
+        ]),
+      };
+      (service as any).mikrotikClientFactory = {
+        getClient: jest.fn().mockResolvedValue(mockPppClient),
+      };
+      const upsertMock = jest.fn().mockResolvedValue({ id: 'ppp-1', name: 'Home-4M' });
+      const deleteManyMock = jest.fn().mockResolvedValue({ count: 1 });
+      const executeRawMock = jest.fn().mockResolvedValue(1);
+      (prisma as any).$transaction = jest.fn().mockImplementation(async (cb: any) => {
+        return cb({
+          $executeRaw: executeRawMock,
+          mikroTikDevice: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+          pppoeProfile: {
+            findFirst: jest.fn().mockResolvedValue(null),
+            upsert: upsertMock,
+            deleteMany: deleteManyMock,
+          },
+        });
+      });
+
+      const res = await service.syncProfilesFromRouter(mockTenantId, mockDeviceId);
+      expect(executeRawMock).toHaveBeenCalledTimes(1);
+      expect(res.synced).toBe(1);
+      expect(res.pruned).toBe(1);
+      expect(upsertMock).toHaveBeenCalledTimes(1);
+      expect(deleteManyMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('should abort without writing or pruning when /ppp/profile read fails', async () => {
+      (prisma as any).mikroTikDevice = {
+        findUnique: jest.fn().mockResolvedValue({
+          id: mockDeviceId,
+          tenantId: mockTenantId,
+          deletedAt: null,
+          host: '192.168.88.1',
+          passwordEncrypted: 'enc',
+          iv: 'iv',
+          authTag: 'tag',
+        }),
+      };
+      (service as any).mikrotikClientFactory = {
+        getClient: jest.fn().mockResolvedValue({
+          listPppProfiles: jest.fn().mockRejectedValue(new Error('ETIMEDOUT')),
+        }),
+      };
+      (prisma as any).$transaction = jest.fn();
+
+      await expect(service.syncProfilesFromRouter(mockTenantId, mockDeviceId)).rejects.toThrow('ETIMEDOUT');
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('should skip stale PPPoE sync when DB guard returns count 0', async () => {
+      (prisma as any).mikroTikDevice = {
+        findUnique: jest.fn().mockResolvedValue({
+          id: mockDeviceId,
+          tenantId: mockTenantId,
+          deletedAt: null,
+          host: '192.168.88.1',
+          passwordEncrypted: 'enc',
+          iv: 'iv',
+          authTag: 'tag',
+        }),
+      };
+      (service as any).mikrotikClientFactory = {
+        getClient: jest.fn().mockResolvedValue({
+          listPppProfiles: jest.fn().mockResolvedValue([{ id: '*1', name: 'Stale' }]),
+        }),
+      };
+      const upsertMock = jest.fn();
+      (prisma as any).$transaction = jest.fn().mockImplementation(async (cb: any) => {
+        return cb({
+          mikroTikDevice: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+          pppoeProfile: {
+            findFirst: jest.fn().mockResolvedValue(null),
+            upsert: upsertMock,
+            deleteMany: jest.fn(),
+          },
+        });
+      });
+
+      const res = await service.syncProfilesFromRouter(mockTenantId, mockDeviceId);
+      expect(res.synced).toBe(0);
+      expect(res.pruned).toBe(0);
+      expect(upsertMock).not.toHaveBeenCalled();
+    });
+
+    it('should keep APP_CREATED profile as PENDING on creation and only mark VERIFIED after matching read-back', async () => {
+      (prisma as any).mikroTikDevice = {
+        findUnique: jest.fn().mockResolvedValue({
+          id: mockDeviceId,
+          tenantId: mockTenantId,
+          deletedAt: null,
+          host: '192.168.88.1',
+          passwordEncrypted: 'enc',
+          iv: 'iv',
+          authTag: 'tag',
+        }),
+      };
+      const upsertMock = jest.fn().mockResolvedValue({
+        id: 'ppp-app-1',
+        name: 'App-Profile',
+        origin: 'APP_CREATED',
+        verificationStatus: 'VERIFIED',
+      });
+      (service as any).mikrotikClientFactory = {
+        getClient: jest.fn().mockResolvedValue({
+          listPppProfiles: jest.fn().mockResolvedValue([{ id: '*9', name: 'App-Profile' }]),
+        }),
+      };
+      (prisma as any).$transaction = jest.fn().mockImplementation(async (cb: any) => {
+        return cb({
+          mikroTikDevice: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+          pppoeProfile: {
+            findFirst: jest.fn().mockResolvedValue(null),
+            upsert: upsertMock,
+            deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+          },
+        });
+      });
+
+      const res = await service.syncProfilesFromRouter(mockTenantId, mockDeviceId);
+      expect(res.synced).toBe(1);
+      expect(upsertMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          update: expect.objectContaining({ verificationStatus: 'VERIFIED' }),
+        }),
+      );
+    });
+
+    it('should NOT mark App-Profile VERIFIED when read-back returns a different profile name', async () => {
+      (prisma as any).mikroTikDevice = {
+        findUnique: jest.fn().mockResolvedValue({
+          id: mockDeviceId,
+          tenantId: mockTenantId,
+          deletedAt: null,
+          host: '192.168.88.1',
+          passwordEncrypted: 'enc',
+          iv: 'iv',
+          authTag: 'tag',
+        }),
+      };
+      const upsertMock = jest.fn().mockResolvedValue({ id: 'ppp-other', name: 'Other-Profile' });
+      (service as any).mikrotikClientFactory = {
+        getClient: jest.fn().mockResolvedValue({
+          listPppProfiles: jest.fn().mockResolvedValue([{ id: '*10', name: 'Other-Profile' }]),
+        }),
+      };
+      (prisma as any).$transaction = jest.fn().mockImplementation(async (cb: any) => {
+        return cb({
+          mikroTikDevice: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+          pppoeProfile: {
+            findFirst: jest.fn().mockResolvedValue(null),
+            upsert: upsertMock,
+            deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+          },
+        });
+      });
+
+      await service.syncProfilesFromRouter(mockTenantId, mockDeviceId);
+      expect(upsertMock).not.toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            tenantId_deviceId_name: {
+              tenantId: mockTenantId,
+              deviceId: mockDeviceId,
+              name: 'App-Profile',
+            },
+          },
+        }),
+      );
+    });
+
+    it('should advance pppoeLastSyncAt and prune on a valid empty [] PPPoE snapshot', async () => {
+      (prisma as any).mikroTikDevice = {
+        findUnique: jest.fn().mockResolvedValue({
+          id: mockDeviceId,
+          tenantId: mockTenantId,
+          deletedAt: null,
+          host: '192.168.88.1',
+          passwordEncrypted: 'enc',
+          iv: 'iv',
+          authTag: 'tag',
+        }),
+      };
+      (service as any).mikrotikClientFactory = {
+        getClient: jest.fn().mockResolvedValue({
+          listPppProfiles: jest.fn().mockResolvedValue([]),
+        }),
+      };
+      const updateManyMock = jest.fn().mockResolvedValue({ count: 1 });
+      const deleteManyMock = jest.fn().mockResolvedValue({ count: 2 });
+      (prisma as any).$transaction = jest.fn().mockImplementation(async (cb: any) => {
+        return cb({
+          $executeRaw: jest.fn().mockResolvedValue(1),
+          mikroTikDevice: { updateMany: updateManyMock },
+          pppoeProfile: { upsert: jest.fn(), deleteMany: deleteManyMock, findFirst: jest.fn() },
+        });
+      });
+
+      const res = await service.syncProfilesFromRouter(mockTenantId, mockDeviceId);
+      expect(res.synced).toBe(0);
+      expect(res.pruned).toBe(2);
+      expect(updateManyMock).toHaveBeenCalledTimes(1);
+      expect(deleteManyMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('should abort stale sync after an empty snapshot and acquire advisory lock before freshness check', async () => {
+      (prisma as any).mikroTikDevice = {
+        findUnique: jest.fn().mockResolvedValue({
+          id: mockDeviceId,
+          tenantId: mockTenantId,
+          deletedAt: null,
+          host: '192.168.88.1',
+          passwordEncrypted: 'enc',
+          iv: 'iv',
+          authTag: 'tag',
+        }),
+      };
+      (service as any).mikrotikClientFactory = {
+        getClient: jest.fn().mockResolvedValue({
+          listPppProfiles: jest.fn().mockResolvedValue([{ id: '*1', name: 'Old-Profile' }]),
+        }),
+      };
+      const callOrder: string[] = [];
+      const executeRawMock = jest.fn().mockImplementation(async () => {
+        callOrder.push('lock');
+        return 1;
+      });
+      const updateManyMock = jest.fn().mockImplementation(async () => {
+        callOrder.push('freshness_guard');
+        return { count: 0 };
+      });
+      const upsertMock = jest.fn();
+      const deleteManyMock = jest.fn();
+      (prisma as any).$transaction = jest.fn().mockImplementation(async (cb: any) => {
+        return cb({
+          $executeRaw: executeRawMock,
+          mikroTikDevice: { updateMany: updateManyMock },
+          pppoeProfile: { upsert: upsertMock, deleteMany: deleteManyMock, findFirst: jest.fn() },
+        });
+      });
+
+      const res = await service.syncProfilesFromRouter(mockTenantId, mockDeviceId);
+      expect(res.synced).toBe(0);
+      expect(res.pruned).toBe(0);
+      expect(callOrder).toEqual(['lock', 'freshness_guard']);
+      expect(upsertMock).not.toHaveBeenCalled();
+      expect(deleteManyMock).not.toHaveBeenCalled();
+    });
+  });
 });

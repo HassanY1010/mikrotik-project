@@ -713,6 +713,11 @@ export * from './hotspot-captive-verification';
 export * from './hotspot-ownership';
 export * from './hotspot-reconciliation';
 
+// ---------- Canonical profile contract (identity, field states, reads) -----
+// Single source of truth for /ip/hotspot/user/profile, /ip/hotspot/profile
+// and /ppp/profile across API, adapters, agent, admin and (mirrored) Flutter.
+export * from './profile-contract';
+
 // ---------- RouterOS resource parameter compatibility contract ----------
 // Per-resource, per-operation parameter support with explicit evidence
 // levels. Every planner lints its commands through this before transport.

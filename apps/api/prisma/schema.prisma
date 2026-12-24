@@ -489,6 +489,7 @@ model MikroTikDevice {
   isOnline          Boolean         @default(false)
   status            DeviceStatus    @default(OFFLINE)
   lastSyncAt        DateTime?
+  pppoeLastSyncAt   DateTime?
   lastError         String?
   cpuLoad           Int?
   memoryFree        BigInt?
@@ -539,10 +540,17 @@ model HotspotProfile {
   sessionTimeout   String?  // e.g. "1h"
   idleTimeout      String?  // e.g. "5m"
   keepaliveTimeout String?
-  sharedUsers      Int      @default(1)
-  addressPool      String?
-  dataLimitBytes   BigInt?
-  createdAt        DateTime @default(now())
+  sharedUsers        Int?
+  addressPool        String?
+  dataLimitBytes     BigInt?
+  rosId              String?
+  origin             String   @default("IMPORTED")
+  verificationStatus String   @default("VERIFIED")
+  lastSyncedAt       DateTime?
+  syncVersion        Int      @default(1)
+  snapshotId         String?
+  rawAttributes      Json?
+  createdAt          DateTime @default(now())
   updatedAt        DateTime @updatedAt
 
   tenant      Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -921,11 +929,18 @@ model PppoeProfile {
   rateLimit     String?  // e.g. "4M/8M" (rx/tx limit in MikroTik format)
   localAddress  String?  // Gateway IP or pool name
   remoteAddress String?  // Client IP pool name (e.g. "pppoe-pool")
-  dnsServers    String?  // e.g. "8.8.8.8,1.1.1.1"
-  onlyOne       Boolean  @default(true) // maps to only-one=yes
-  price         Decimal  @default(0) @db.Decimal(10, 2)
-  description   String?
-  createdAt     DateTime @default(now())
+  dnsServers         String?  // e.g. "8.8.8.8,1.1.1.1"
+  onlyOne            Boolean? // maps to only-one; null when absent from RouterOS
+  price              Decimal? @default(0) @db.Decimal(10, 2)
+  description        String?
+  rosId              String?
+  origin             String   @default("IMPORTED")
+  verificationStatus String   @default("VERIFIED")
+  lastSyncedAt       DateTime?
+  syncVersion        Int      @default(1)
+  snapshotId         String?
+  rawAttributes      Json?
+  createdAt          DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
   tenant   Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)

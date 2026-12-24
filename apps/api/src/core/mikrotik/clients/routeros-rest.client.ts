@@ -38,6 +38,31 @@ import type {
 } from '../interfaces/mikrotik-client.interface';
 import { isValidRouterOsId } from '../../security/snapshot-integrity.util';
 import { downloadRouterFileOverHttp } from '../utils/router-file-transfer.util';
+import {
+  mapHotspotUserProfileRows,
+  mapPppProfileRows,
+} from '../routeros-profile-mapper';
+import type { ParsedRouterosSentence } from '../routeros-profile-mapper';
+
+/**
+ * Normalise a REST collection reply into the same sentence shape the binary
+ * client produces, so ONE mapper serves both transports (RC-09 parity).
+ *
+ * REST returns either an array of attribute bags or a single bag; a REST error
+ * body never reaches here because `request()` throws first — so a failed read
+ * still rejects instead of becoming an empty list.
+ */
+function toSentences(list: unknown): ParsedRouterosSentence[] {
+  const items = Array.isArray(list)
+    ? list
+    : list && typeof list === 'object'
+      ? [list as Record<string, string>]
+      : [];
+  return items.map((item) => ({
+    type: '!re' as const,
+    attributes: (item ?? {}) as Record<string, string>,
+  }));
+}
 
 export interface RouterOsRestConfig {
   host: string;
@@ -190,16 +215,8 @@ export class RouterOsRestClient implements IMikrotikClient {
       method: 'GET',
     });
 
-    return this.toArray<Record<string, string>>(list).map((item) => ({
-      id: item['.id'],
-      name: item['name'],
-      rateLimit: item['rate-limit'],
-      sessionTimeout: item['session-timeout'],
-      idleTimeout: item['idle-timeout'],
-      keepaliveTimeout: item['keepalive-timeout'],
-      sharedUsers: item['shared-users'] ? parseInt(item['shared-users'], 10) : 1,
-      addressPool: item['address-pool'],
-    }));
+    // Same mapper as the binary API client — the two transports cannot drift.
+    return mapHotspotUserProfileRows(toSentences(list));
   }
 
   async createHotspotProfile(profile: HotspotProfileItem): Promise<string> {
@@ -1570,16 +1587,8 @@ export class RouterOsRestClient implements IMikrotikClient {
   async listPppProfiles(): Promise<RouterPppProfileItem[]> {
     await this.connect();
     const list = await this.request<any>('/ppp/profile', { method: 'GET' });
-    return this.toArray<Record<string, string>>(list).map((item) => ({
-      id: item['.id'],
-      name: item['name'] ?? '',
-      localAddress: item['local-address'],
-      remoteAddress: item['remote-address'],
-      rateLimit: item['rate-limit'],
-      dnsServer: item['dns-server'],
-      onlyOne: item['only-one'] === 'yes',
-      comment: item['comment'],
-    }));
+    // Same mapper as the binary API client — `only-one` absence stays absent.
+    return mapPppProfileRows(toSentences(list));
   }
 
   async createPppProfile(profile: RouterPppProfileItem): Promise<string> {

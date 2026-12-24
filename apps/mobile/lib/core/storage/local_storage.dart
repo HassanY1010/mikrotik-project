@@ -84,6 +84,7 @@ class LocalStorage {
     await _prefs.remove(_refreshTokenKey);
     await _prefs.remove(_userKey);
     await clearRoutersCache();
+    await clearCachedProfiles();
     await clearTenantQuota();
   }
 
@@ -177,17 +178,43 @@ class LocalStorage {
     await saveMutations(current);
   }
 
-  // --- Cached Profiles ---
-  List<HotspotProfileModel> getCachedProfiles() {
-    final raw = _prefs.getStringList(_profilesKey) ?? [];
+  // --- Cached Profiles (Tenant + Router Isolated) ---
+  String _getProfilesKey({String? tenantId, String? deviceId}) {
+    final effectiveTenant = tenantId ?? getUser()?.tenantId ?? 'anon';
+    final effectiveDevice = (deviceId != null && deviceId.isNotEmpty) ? deviceId : 'all';
+    return '${_profilesKey}_${effectiveTenant}_$effectiveDevice';
+  }
+
+  List<HotspotProfileModel> getCachedProfiles({String? tenantId, String? deviceId}) {
+    final key = _getProfilesKey(tenantId: tenantId, deviceId: deviceId);
+    final raw = _prefs.getStringList(key) ?? [];
     return raw
         .map((str) => HotspotProfileModel.fromJson(jsonDecode(str) as Map<String, dynamic>))
         .toList();
   }
 
-  Future<void> saveCachedProfiles(List<HotspotProfileModel> profiles) async {
+  Future<void> saveCachedProfiles(
+    List<HotspotProfileModel> profiles, {
+    String? tenantId,
+    String? deviceId,
+  }) async {
+    final key = _getProfilesKey(tenantId: tenantId, deviceId: deviceId);
     final raw = profiles.map((p) => jsonEncode(p.toJson())).toList();
-    await _prefs.setStringList(_profilesKey, raw);
+    await _prefs.setStringList(key, raw);
+  }
+
+  Future<void> clearCachedProfiles({String? tenantId, String? deviceId}) async {
+    if (deviceId != null) {
+      await _prefs.remove(_getProfilesKey(tenantId: tenantId, deviceId: deviceId));
+      return;
+    }
+    final keysToRemove = _prefs
+        .getKeys()
+        .where((k) => k == _profilesKey || k.startsWith('${_profilesKey}_'))
+        .toList();
+    for (final k in keysToRemove) {
+      await _prefs.remove(k);
+    }
   }
 
   // --- Cached Routers & Active Selection (Tenant-Isolated) ---

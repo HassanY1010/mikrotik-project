@@ -384,19 +384,32 @@ final pendingMutationsProvider = NotifierProvider<PendingMutationsNotifier, List
   PendingMutationsNotifier.new,
 );
 
-// Cached profiles list state notifier
+// Cached profiles list state notifier (router-isolated + stale-response guarded)
 class CachedProfilesNotifier extends Notifier<List<HotspotProfileModel>> {
+  int _activeRequestId = 0;
+
   @override
   List<HotspotProfileModel> build() {
     final storage = ref.watch(localStorageProvider);
-    return storage.getCachedProfiles();
+    final selectedId = ref.watch(selectedRouterIdProvider);
+    return storage.getCachedProfiles(deviceId: selectedId);
   }
 
-  Future<void> fetchProfiles() async {
+  Future<void> fetchProfiles({String? deviceId}) async {
     final apiClient = ref.read(apiClientProvider);
     final storage = ref.read(localStorageProvider);
+    final targetDeviceId = deviceId ?? ref.read(selectedRouterIdProvider);
+    final reqId = ++_activeRequestId;
+
     try {
-      final response = await apiClient.get(ApiEndpoints.hotspotProfiles);
+      final endpoint = (targetDeviceId != null && targetDeviceId.isNotEmpty)
+          ? '/devices/$targetDeviceId/hotspot/profiles'
+          : ApiEndpoints.hotspotProfiles;
+      final response = await apiClient.get(endpoint);
+      if (reqId != _activeRequestId ||
+          (deviceId == null && ref.read(selectedRouterIdProvider) != targetDeviceId)) {
+        return;
+      }
       final raw = response.data;
       final payload = (raw is Map && raw['data'] != null) ? raw['data'] : raw;
       List list = [];
@@ -406,42 +419,27 @@ class CachedProfilesNotifier extends Notifier<List<HotspotProfileModel>> {
         list = raw;
       }
 
-      if (list.isNotEmpty) {
-        final profiles = list.map((p) => HotspotProfileModel.fromJson(p as Map<String, dynamic>)).toList();
-        await storage.saveCachedProfiles(profiles);
+      final profiles = list
+          .map((p) => HotspotProfileModel.fromJson(p as Map<String, dynamic>))
+          .where((p) => targetDeviceId == null || p.deviceId == targetDeviceId)
+          .toList();
+      await storage.saveCachedProfiles(profiles, deviceId: targetDeviceId);
+      if (reqId == _activeRequestId &&
+          (deviceId != null || ref.read(selectedRouterIdProvider) == targetDeviceId)) {
         state = profiles;
-        return;
       }
+      return;
     } catch (_) {}
 
-    try {
-      final response = await apiClient.get(ApiEndpoints.syncPull);
-      final raw = response.data;
-      final payload = (raw is Map && raw['data'] != null) ? raw['data'] : raw;
-      List list = [];
-      if (payload is Map && payload['profiles'] is List) {
-        list = payload['profiles'] as List;
-      } else if (raw is List) {
-        list = raw;
-      }
-
-      if (list.isNotEmpty) {
-        final profiles = list.map((p) => HotspotProfileModel.fromJson(p as Map<String, dynamic>)).toList();
-        await storage.saveCachedProfiles(profiles);
-        state = profiles;
-        return;
-      }
-    } catch (_) {}
-
-    final cached = storage.getCachedProfiles();
-    if (cached.isNotEmpty) {
-      state = cached;
+    if (reqId == _activeRequestId) {
+      state = storage.getCachedProfiles(deviceId: targetDeviceId);
     }
   }
 
   void refreshFromStorage() {
     final storage = ref.read(localStorageProvider);
-    state = storage.getCachedProfiles();
+    final selectedId = ref.read(selectedRouterIdProvider);
+    state = storage.getCachedProfiles(deviceId: selectedId);
   }
 
   Future<Map<String, dynamic>> createProfile({
@@ -774,9 +772,9 @@ class CachedProfilesNotifier extends Notifier<List<HotspotProfileModel>> {
 
       final res = await apiClient.post(
         '/devices/$deviceId/hotspot/profiles/sync',
-        data: localProfiles != null ? {'profiles': localProfiles} : null,
+        data: localProfiles != null ? {'profiles': localProfiles, 'complete': true} : null,
       );
-      await fetchProfiles();
+      await fetchProfiles(deviceId: deviceId);
       final raw = res.data;
       if (raw is Map<String, dynamic>) return {'success': true, ...raw};
       return {'success': true, 'message': 'تمت مزامنة البروفايلات مع الراوتر بنجاح في الاتجاهين'};

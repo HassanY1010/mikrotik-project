@@ -1924,4 +1924,41 @@ describe('CardsService', () => {
       expect(res.success).toBe(false);
     });
   });
+
+  describe('Cross-Router Profile Isolation', () => {
+    it('should reject creating a batch when deviceId is missing', async () => {
+      await expect(
+        service.createBatch(
+          'tenant-1',
+          'user-1',
+          {
+            profileId: 'prof-A',
+            quantity: 5,
+          } as any,
+        ),
+      ).rejects.toThrow('يجب إضافة راوتر ميكروتيك أولاً قبل توليد الكروت');
+    });
+
+    it('should reject creating a batch for Router A using Router B profile (same tenant, same name)', async () => {
+      prisma.mikroTikDevice.findFirst.mockResolvedValue({
+        id: 'router-A',
+        tenantId: 'tenant-1',
+        deletedAt: null,
+      });
+      // Profile belongs to router-B, so querying with { id: 'prof-B', tenantId: 'tenant-1', deviceId: 'router-A' } returns null
+      prisma.hotspotProfile.findFirst.mockResolvedValue(null);
+
+      await expect(
+        service.createBatch(
+          'tenant-1',
+          'user-1',
+          {
+            deviceId: 'router-A',
+            profileId: 'prof-B',
+            quantity: 5,
+          } as any,
+        ),
+      ).rejects.toThrow();
+    });
+  });
 });

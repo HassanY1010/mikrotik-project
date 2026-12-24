@@ -26,7 +26,7 @@ export class PppoeProfileResponseDto {
   dnsServers?: string | null;
 
   @ApiProperty({ description: 'Only one session allowed', example: true })
-  onlyOne!: boolean;
+  onlyOne!: boolean | null;
 
   @ApiProperty({ description: 'Package price', example: 5000 })
   price!: number;

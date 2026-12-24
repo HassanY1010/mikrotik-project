@@ -172,9 +172,12 @@ export class SalesService {
     }
 
     let profile = initialProfile;
-    if (!profile && dto.deviceId) {
-      profile = await this.prisma.hotspotProfile.findFirst({
-        where: { id: dto.profileId, tenantId },
+    if (!profile) {
+      throw new NotFoundException({
+        code: 'PROFILE_NOT_FOUND',
+        message: dto.deviceId
+          ? `Hotspot profile [${dto.profileId}] not found on router [${dto.deviceId}]`
+          : `Hotspot profile [${dto.profileId}] not found`,
       });
     }
 
