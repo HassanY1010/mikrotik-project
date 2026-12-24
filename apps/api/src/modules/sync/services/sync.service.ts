@@ -30,7 +30,7 @@ export interface SyncPullResponse {
     id: string;
     batchNumber: string;
     deviceId: string;
-    profileId: string;
+    profileId: string | null;
     totalCards: number;
     price: number;
     createdAt: Date;
@@ -50,7 +50,7 @@ export interface ReservedCardPayload {
   pinCode: string;
   price: number;
   currency: string;
-  profileId: string;
+  profileId: string | null;
   profileName: string;
   deviceId: string;
   status: string;

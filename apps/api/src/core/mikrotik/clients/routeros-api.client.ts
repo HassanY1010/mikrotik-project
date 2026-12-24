@@ -9,6 +9,10 @@ import {
   buildHotspotUserProfileRead,
   buildPppProfileRead,
 } from '../routeros-profile-mapper';
+import {
+  mapHotspotUserRow,
+  mapHotspotUserSentences,
+} from '../routeros-user-mapper';
 import type { RouterosReadResult } from '@mikrotik-saas/shared-types';
 import type {
   IMikrotikClient,
@@ -465,22 +469,7 @@ export class RouterOsApiClient implements IMikrotikClient {
   async listHotspotUsers(): Promise<HotspotUserItem[]> {
     await this.connect();
     const responses = await this.executeCommand(['/ip/hotspot/user/print']);
-    return responses
-      .filter((r) => r.type === '!re')
-      .map((r) => ({
-        id: r.attributes['.id'],
-        name: r.attributes['name'] ?? '',
-        profile: r.attributes['profile'],
-        limitUptime: r.attributes['limit-uptime'],
-        limitBytesTotal: r.attributes['limit-bytes-total']
-          ? parseInt(r.attributes['limit-bytes-total'], 10)
-          : undefined,
-        comment: r.attributes['comment'],
-        disabled: r.attributes['disabled'] === 'true',
-        uptime: r.attributes['uptime'],
-        bytesIn: r.attributes['bytes-in'] ? parseInt(r.attributes['bytes-in'], 10) : 0,
-        bytesOut: r.attributes['bytes-out'] ? parseInt(r.attributes['bytes-out'], 10) : 0,
-      }));
+    return mapHotspotUserSentences(responses);
   }
 
   async getHotspotUser(nameOrId: string): Promise<HotspotUserItem | null> {
@@ -489,20 +478,7 @@ export class RouterOsApiClient implements IMikrotikClient {
     const responses = await this.executeCommand(['/ip/hotspot/user/print', query]);
     const r = responses.find((resp) => resp.type === '!re');
     if (!r) return null;
-    return {
-      id: r.attributes['.id'],
-      name: r.attributes['name'] ?? '',
-      profile: r.attributes['profile'],
-      limitUptime: r.attributes['limit-uptime'],
-      limitBytesTotal: r.attributes['limit-bytes-total']
-        ? parseInt(r.attributes['limit-bytes-total'], 10)
-        : undefined,
-      comment: r.attributes['comment'],
-      disabled: r.attributes['disabled'] === 'true',
-      uptime: r.attributes['uptime'],
-      bytesIn: r.attributes['bytes-in'] ? parseInt(r.attributes['bytes-in'], 10) : 0,
-      bytesOut: r.attributes['bytes-out'] ? parseInt(r.attributes['bytes-out'], 10) : 0,
-    };
+    return mapHotspotUserRow(r.attributes ?? {});
   }
 
   async createHotspotUser(user: HotspotUserItem): Promise<string> {
@@ -510,6 +486,8 @@ export class RouterOsApiClient implements IMikrotikClient {
     const words = ['/ip/hotspot/user/add', `=name=${user.name}`];
     if (user.password) words.push(`=password=${user.password}`);
     if (user.profile) words.push(`=profile=${user.profile}`);
+    if (user.server) words.push(`=server=${user.server}`);
+    if (user.macAddress) words.push(`=mac-address=${user.macAddress}`);
     if (user.limitUptime) words.push(`=limit-uptime=${user.limitUptime}`);
     if (user.limitBytesTotal !== undefined)
       words.push(`=limit-bytes-total=${user.limitBytesTotal}`);

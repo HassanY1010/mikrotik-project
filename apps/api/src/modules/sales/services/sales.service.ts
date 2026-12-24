@@ -515,7 +515,7 @@ export class SalesService {
       tenantPhone: tx.tenant.phone,
       cashierName: tx.cashier.fullName,
       deviceName: tx.device.name,
-      profileName: tx.card.profile.name,
+      profileName: tx.card.profile?.name ?? tx.card.routerProfileName ?? '',
       serialNumber: tx.card.serialNumber,
       username: tx.card.username,
       password,
@@ -698,7 +698,7 @@ export class SalesService {
       cardSerialNumber: t.card.serialNumber,
       cardUsername: t.card.username,
       cardStatus: t.card.status,
-      profileName: t.card.profile.name,
+      profileName: t.card.profile?.name ?? '',
       printedCount: t.printedCount,
       lastPrintedAt: t.lastPrintedAt,
       createdAt: t.createdAt,
@@ -783,7 +783,7 @@ export class SalesService {
       }
 
       // Profile tally
-      const profileName = t.card.profile.name;
+      const profileName = t.card.profile?.name ?? t.card.routerProfileName ?? 'غير محدد';
       const current = profileMap.get(profileName) ?? { count: 0, total: 0 };
       current.count++;
       current.total += amount;
@@ -924,10 +924,10 @@ export class SalesService {
       cashierMap.set(t.cashierId, cash);
 
       // Profile aggregation
-      const prof = profileMap.get(t.card.profile.name) ?? { count: 0, total: 0 };
+      const prof = profileMap.get(t.card.profile?.name ?? t.card.routerProfileName ?? 'غير محدد') ?? { count: 0, total: 0 };
       prof.count++;
       prof.total += amount;
-      profileMap.set(t.card.profile.name, prof);
+      profileMap.set(t.card.profile?.name ?? t.card.routerProfileName ?? 'غير محدد', prof);
     }
 
     return {

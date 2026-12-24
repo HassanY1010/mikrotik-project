@@ -158,6 +158,8 @@ export interface HotspotUserItem {
   name: string;
   password?: string;
   profile?: string;
+  server?: string;
+  macAddress?: string;
   limitUptime?: string;
   limitBytesTotal?: number;
   comment?: string;
@@ -165,6 +167,7 @@ export interface HotspotUserItem {
   uptime?: string;
   bytesIn?: number;
   bytesOut?: number;
+  extra?: Record<string, string>;
 }
 
 export interface HotspotActiveSessionItem {

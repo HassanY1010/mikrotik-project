@@ -274,6 +274,29 @@ export class CardsController {
     return this.cardsService.bulkDeleteCards(effectiveTenantId, dto);
   }
 
+  @Post('devices/:deviceId/sync')
+  @RequirePermissions('cards:create')
+  @Roles(
+    RoleName.SUPER_ADMIN,
+    RoleName.OWNER,
+    RoleName.TENANT_ADMIN,
+    RoleName.ADMIN,
+    RoleName.MANAGER,
+  )
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Synchronize Hotspot users from a MikroTik router into SudaFi cards',
+  })
+  @ApiResponse({ status: 200, description: 'Cards synchronization summary' })
+  async syncCardsFromRouter(
+    @CurrentUser('tenantId') userTenantId: string,
+    @TenantId() headerTenantId: string,
+    @Param('deviceId') deviceId: string,
+  ) {
+    const effectiveTenantId = userTenantId || headerTenantId || '';
+    return this.cardsService.syncCardsFromRouter(effectiveTenantId, deviceId);
+  }
+
   @Post('bulk-activate')
   @RequirePermissions('cards:disable')
   @Roles(

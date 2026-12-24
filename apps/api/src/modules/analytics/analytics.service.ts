@@ -493,7 +493,7 @@ export class AnalyticsService {
       timeSeriesMap.set(dayKey, tsEntry);
 
       // Profile
-      const profName = t.card.profile.name;
+      const profName = t.card.profile?.name ?? 'غير محدد';
       const pEntry = profileMap.get(profName) ?? { count: 0, total: 0 };
       pEntry.count++;
       pEntry.total += amount;

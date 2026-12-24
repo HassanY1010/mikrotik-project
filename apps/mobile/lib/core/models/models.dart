@@ -208,25 +208,10 @@ class HotspotProfileModel {
 
   factory HotspotProfileModel.fromJson(Map<String, dynamic> json) {
     final rawName = json['name'] as String? ?? '';
-    String friendlyName = json['displayName'] as String? ?? rawName;
-    double rawPrice = (json['price'] != null) ? double.tryParse(json['price'].toString()) ?? 0.0 : 0.0;
-
-    // Friendly Arabic naming for standard profiles if english slug is used
-    if (friendlyName == rawName) {
-      if (rawName.contains('1hour') || rawName.contains('1h')) {
-        friendlyName = 'باقة 1 ساعة';
-        if (rawPrice == 0) rawPrice = 200;
-      } else if (rawName.contains('3hour') || rawName.contains('3h')) {
-        friendlyName = 'باقة 3 ساعات';
-        if (rawPrice == 0) rawPrice = 500;
-      } else if (rawName.contains('1day') || rawName.contains('day')) {
-        friendlyName = 'باقة 1 يوم';
-        if (rawPrice == 0) rawPrice = 1200;
-      } else if (rawName.contains('1week') || rawName.contains('week')) {
-        friendlyName = 'باقة أسبوعية';
-        if (rawPrice == 0) rawPrice = 5000;
-      }
-    }
+    final String? displayName = json['displayName'] as String?;
+    final double rawPrice = (json['price'] != null)
+        ? (double.tryParse(json['price'].toString()) ?? 0.0)
+        : 0.0;
 
     final rawBytes = (json['dataLimitBytes'] as num?)?.toInt();
     final rawGb = (json['dataLimitGb'] as num?)?.toDouble() ??
@@ -237,10 +222,10 @@ class HotspotProfileModel {
     return HotspotProfileModel(
       id: json['id'] as String,
       name: rawName,
-      displayName: friendlyName,
+      displayName: displayName,
       deviceId: json['deviceId'] as String? ?? '',
       deviceName: json['device']?['name'] as String?,
-      price: rawPrice > 0 ? rawPrice : 200.0,
+      price: rawPrice,
       validity: json['validity'] as String? ?? json['sessionTimeout'] as String?,
       sessionTimeout: json['sessionTimeout'] as String? ?? json['validity'] as String?,
       rateLimit: json['rateLimit'] as String?,
@@ -451,8 +436,9 @@ class CardModel {
       profileId: profile?['id'] as String? ?? json['profileId'] as String?,
       profileName: profile?['displayName'] as String? ??
           profile?['name'] as String? ??
+          json['routerProfileName'] as String? ??
           json['profileName'] as String? ??
-          'باقة هوتسبوت',
+          '',
       deviceName: device?['name'] as String? ?? json['deviceName'] as String?,
       batchNumber: json['batchNumber'] as String?,
       invoiceNumber: json['invoiceNumber'] as String?,

@@ -611,9 +611,11 @@ export class HotspotService {
           rateLimit: dto.rateLimit ?? null,
           idleTimeout: dto.idleTimeout ?? null,
           keepaliveTimeout: dto.keepaliveTimeout ?? null,
-          sharedUsers: dto.sharedUsers ?? 1,
+          sharedUsers: dto.sharedUsers ?? null,
           addressPool: dto.addressPool ?? null,
           dataLimitBytes: calculatedDataLimitBytes,
+          origin: 'LOCAL_CREATED',
+          verificationStatus: 'UNVERIFIED',
         },
       });
       return {

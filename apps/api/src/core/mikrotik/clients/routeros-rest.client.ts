@@ -1,3 +1,4 @@
+import { mapHotspotUserRow } from '../routeros-user-mapper';
 import type {
   IMikrotikClient,
   RouterResource,
@@ -298,43 +299,20 @@ export class RouterOsRestClient implements IMikrotikClient {
       method: 'GET',
     });
 
-    return this.toArray<Record<string, string>>(list).map((item) => ({
-      id: item['.id'],
-      name: item['name'],
-      profile: item['profile'],
-      limitUptime: item['limit-uptime'],
-      limitBytesTotal: item['limit-bytes-total']
-        ? parseInt(item['limit-bytes-total'], 10)
-        : undefined,
-      comment: item['comment'],
-      disabled: item['disabled'] === 'true',
-      uptime: item['uptime'],
-      bytesIn: item['bytes-in'] ? parseInt(item['bytes-in'], 10) : 0,
-      bytesOut: item['bytes-out'] ? parseInt(item['bytes-out'], 10) : 0,
-    }));
+    return this.toArray<Record<string, unknown>>(list)
+      .map((item) => mapHotspotUserRow(item))
+      .filter((item): item is HotspotUserItem => item !== null);
   }
 
   async getHotspotUser(nameOrId: string): Promise<HotspotUserItem | null> {
     try {
       if (nameOrId.startsWith('*')) {
-        const item = await this.request<Record<string, string>>(`/ip/hotspot/user/${encodeURIComponent(nameOrId)}`, {
-          method: 'GET',
-        });
-        if (!item || !item['name']) return null;
-        return {
-          id: item['.id'],
-          name: item['name'],
-          profile: item['profile'],
-          limitUptime: item['limit-uptime'],
-          limitBytesTotal: item['limit-bytes-total']
-            ? parseInt(item['limit-bytes-total'], 10)
-            : undefined,
-          comment: item['comment'],
-          disabled: item['disabled'] === 'true' || (item['disabled'] as any) === true,
-          uptime: item['uptime'],
-          bytesIn: item['bytes-in'] ? parseInt(item['bytes-in'], 10) : 0,
-          bytesOut: item['bytes-out'] ? parseInt(item['bytes-out'], 10) : 0,
-        };
+        const item = await this.request<Record<string, unknown>>(
+          `/ip/hotspot/user/${encodeURIComponent(nameOrId)}`,
+          { method: 'GET' },
+        );
+        if (!item) return null;
+        return mapHotspotUserRow(item);
       } else {
         const list = await this.request<any>(`/ip/hotspot/user?name=${encodeURIComponent(nameOrId)}`, {
           method: 'GET',

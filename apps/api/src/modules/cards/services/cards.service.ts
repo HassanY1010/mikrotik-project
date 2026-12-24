@@ -68,7 +68,7 @@ export interface BulkDisableResult {
 
 export interface CardDetailResponse {
   id: string;
-  batchId: string;
+  batchId: string | null;
   batchNumber: string | null;
   serialNumber: string;
   username: string;
@@ -79,7 +79,7 @@ export interface CardDetailResponse {
   lifecycleStatus: 'NEW' | 'USED' | 'EXPIRED' | 'DISABLED' | 'SOLD';
   syncStatus: SyncStatus;
 
-  profileId: string;
+  profileId: string | null;
   profileName: string;
   profileSessionTimeout: string | null;
   profileDataLimitBytes: number | null;
@@ -137,7 +137,7 @@ export interface CardBatchSummary {
   tenantId: string;
   deviceId: string;
   deviceName: string;
-  profileId: string;
+  profileId: string | null;
   profileName: string;
   batchNumber: string;
   totalCards: number;
@@ -153,7 +153,7 @@ export interface CardBatchSummary {
 
 export interface CardItemResponse {
   id: string;
-  batchId: string;
+  batchId: string | null;
   serialNumber: string;
   username: string;
   pinCode: string | null;
@@ -829,6 +829,7 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
 
     const countsMap = new Map<string, Record<string, number>>();
     for (const sc of statusCounts) {
+      if (!sc.batchId) continue;
       if (!countsMap.has(sc.batchId)) {
         countsMap.set(sc.batchId, {});
       }
@@ -1152,54 +1153,110 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
         const isAlreadyDisabledOrExpired =
           card.status === CardStatus.EXPIRED || card.status === CardStatus.DISABLED;
 
-        await client.createHotspotUser({
-          name: card.username,
-          password,
-          profile: batch.profile.name,
-          limitUptime: card.timeLimit ?? undefined,
-          limitBytesTotal: card.dataLimitBytes ? Number(card.dataLimitBytes) : undefined,
-          comment: batch.batchNumber,
-          disabled: isAlreadyDisabledOrExpired,
-        });
-
-        syncedCount++;
-        syncedCardIds.push(card.id);
-      } catch (err: any) {
-        const msg = err instanceof Error ? err.message : String(err);
-        // Idempotent retry: if user already exists on router, ensure latest quota and validity are set
-        if (msg.includes('already have') || msg.includes('already exists')) {
-          try {
+        try {
+          await client.createHotspotUser({
+            name: card.username,
+            password,
+            profile: batch.profile.name,
+            server: card.server ?? undefined,
+            limitUptime: card.timeLimit ?? undefined,
+            limitBytesTotal: card.dataLimitBytes ? Number(card.dataLimitBytes) : undefined,
+            comment: batch.batchNumber,
+            disabled: isAlreadyDisabledOrExpired,
+          });
+        } catch (createErr: any) {
+          const msg = createErr instanceof Error ? createErr.message : String(createErr);
+          if (msg.includes('already have') || msg.includes('already exists')) {
             await client.updateHotspotUser(card.username, {
-              limitBytesTotal: card.dataLimitBytes ? Number(card.dataLimitBytes) : 0,
+              profile: batch.profile.name,
+              server: card.server ?? undefined,
+              limitBytesTotal: card.dataLimitBytes ? Number(card.dataLimitBytes) : undefined,
               limitUptime: card.timeLimit ?? undefined,
             });
-          } catch (_) {
-            // Non-fatal if update on existing user is rejected by router
+          } else {
+            throw createErr;
           }
+        }
+
+        // Read-back verification: confirm the user exists on RouterOS with expected attributes
+        if (typeof client.getHotspotUser === 'function') {
+          const verified = await client.getHotspotUser(card.username);
+          if (!verified) {
+            throw new Error(`Read-back verification failed: user ${card.username} not found on RouterOS`);
+          }
+          if (verified.profile && verified.profile !== batch.profile.name) {
+            throw new Error(
+              `Read-back verification mismatch: expected profile "${batch.profile.name}", got "${verified.profile}"`,
+            );
+          }
+          if (card.server && verified.server !== card.server) {
+            throw new Error(
+              `Read-back verification mismatch: expected server "${card.server}", got "${verified.server ?? 'none'}"`,
+            );
+          }
+          if (card.timeLimit && verified.limitUptime !== card.timeLimit) {
+            throw new Error(
+              `Read-back verification mismatch: expected limit-uptime "${card.timeLimit}", got "${verified.limitUptime ?? 'none'}"`,
+            );
+          }
+          if (
+            card.dataLimitBytes !== null &&
+            card.dataLimitBytes !== undefined &&
+            verified.limitBytesTotal !== Number(card.dataLimitBytes)
+          ) {
+            throw new Error(
+              `Read-back verification mismatch: expected limit-bytes-total "${Number(card.dataLimitBytes)}", got "${verified.limitBytesTotal ?? 'none'}"`,
+            );
+          }
+
+          let passwordVerified = false;
+          if (verified.password !== undefined) {
+            if (verified.password !== password) {
+              throw new Error('Read-back verification mismatch: password does not match RouterOS');
+            }
+            passwordVerified = true;
+          }
+
+          await this.prisma.card.update({
+            where: { id: card.id },
+            data: {
+              rosId: verified.id ?? undefined,
+              routerProfileName: verified.profile ?? batch.profile.name,
+              server: verified.server ?? undefined,
+              verificationStatus: passwordVerified ? 'VERIFIED' : 'UNVERIFIED',
+              lastSyncedAt: new Date(),
+              syncStatus: SyncStatus.SYNCED,
+              syncError: passwordVerified
+                ? null
+                : 'Password could not be verified on read-back (unreadable from RouterOS)',
+            },
+          });
           syncedCount++;
           syncedCardIds.push(card.id);
         } else {
-          this.logger.warn(`Could not sync card ${card.username}: ${msg}`);
-          failedCount++;
-          failedCardIds.push(card.id);
+          syncedCount++;
+          syncedCardIds.push(card.id);
         }
+      } catch (err: any) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logger.warn(`Could not sync card ${card.username}: ${msg}`);
+        failedCount++;
+        failedCardIds.push(card.id);
+        await this.prisma.card.update({
+          where: { id: card.id },
+          data: {
+            verificationStatus: 'SYNC_FAILED',
+            syncStatus: SyncStatus.FAILED,
+            syncError: msg.slice(0, 500),
+          },
+        }).catch(() => {});
       }
     }
 
-    if (syncedCardIds.length > 0) {
+    if (syncedCardIds.length > 0 && typeof client.getHotspotUser !== 'function') {
       await this.prisma.card.updateMany({
         where: { id: { in: syncedCardIds } },
         data: { syncStatus: SyncStatus.SYNCED, syncError: null },
-      });
-    }
-
-    if (failedCardIds.length > 0) {
-      await this.prisma.card.updateMany({
-        where: { id: { in: failedCardIds } },
-        data: {
-          syncStatus: SyncStatus.FAILED,
-          syncError: 'Failed to provision on MikroTik HotSpot user list',
-        },
       });
     }
 
@@ -2058,10 +2115,11 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
         isOnline = Boolean(active);
 
         // 2. Query historical closed session bytes from DB to protect against router counter resets / reboots
+        // Strictly scoped to this card's deviceId to prevent cross-router leakage.
         let priorClosedBytesTotal = 0;
         try {
           const dbSessions = await this.prisma.hotspotActiveSession.findMany({
-            where: { tenantId, username: card.username },
+            where: { tenantId, deviceId: card.deviceId, username: card.username },
             select: { bytesIn: true, bytesOut: true },
           });
           for (const s of dbSessions) {
@@ -2393,10 +2451,10 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
                 await client.createHotspotUser({
                   name: card.username,
                   password,
-                  profile: card.profile.name,
+                  profile: card.profile?.name ?? card.routerProfileName ?? undefined,
                   limitUptime: card.timeLimit ?? undefined,
                   limitBytesTotal: card.dataLimitBytes ? Number(card.dataLimitBytes) : undefined,
-                  comment: card.batch.batchNumber,
+                  comment: card.batch?.batchNumber ?? undefined,
                 });
                 userCreatedOnRouter = true;
               }
@@ -2832,6 +2890,198 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
       markedExpiredInDbCount,
       errors,
     };
+  }
+
+  /**
+   * Full snapshot synchronization of `/ip/hotspot/user` from MikroTik into `cards`.
+   * - Preserves router-owned attributes (`rosId`, `server`, `macAddress`, `routerProfileName`, `rawAttributes`).
+   * - Never fabricates missing `profile`, `server`, or `password`.
+   * - Reconciles absent `IMPORTED` cards only after a complete, successful direct read.
+   */
+  async syncCardsFromRouter(tenantId: string, deviceId: string) {
+    const device = await this.prisma.mikroTikDevice.findFirst({
+      where: { id: deviceId, tenantId, deletedAt: null },
+    });
+    if (!device) {
+      throw new NotFoundException({
+        code: 'DEVICE_NOT_FOUND',
+        message: `Device with ID ${deviceId} was not found for this tenant`,
+      });
+    }
+
+    const client = await this.mikrotikClientFactory.getClient({
+      id: device.id,
+      name: device.name,
+      host: device.host,
+      apiPort: device.apiPort,
+      restPort: device.restPort,
+      useSsl: device.useSsl,
+      username: device.username,
+      passwordEncrypted: device.passwordEncrypted,
+      iv: device.iv,
+      authTag: device.authTag,
+      rosVersion: device.rosVersion,
+    });
+
+    // Capture timestamp before network read so stale snapshots cannot overwrite newer ones
+    const syncStartedAt = new Date();
+
+    // A thrown read propagates immediately; no DB writes or reconciliation occur.
+    const routerUsers = await client.listHotspotUsers();
+    const snapshotId = `cards_sync_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const syncedAt = new Date();
+
+    return this.prisma.$transaction(async (tx) => {
+      // Transaction-scoped PostgreSQL advisory lock (auto-released on commit/rollback)
+      if (typeof (tx as any).$executeRaw === 'function') {
+        await (tx as any).$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`cards_sync:${tenantId}:${deviceId}`}))`;
+      }
+
+      // Atomic stale-snapshot guard: skip if a newer sync has already committed
+      if (typeof tx.mikroTikDevice?.updateMany === 'function') {
+        const guard = await tx.mikroTikDevice.updateMany({
+          where: {
+            id: deviceId,
+            tenantId,
+            OR: [{ lastSyncAt: null }, { lastSyncAt: { lt: syncStartedAt } }],
+          },
+          data: { lastSyncAt: syncStartedAt },
+        });
+        if (guard.count === 0) {
+          return {
+            success: false,
+            skippedStale: true,
+            snapshotId,
+            totalOnRouter: routerUsers.length,
+            importedCount: 0,
+            updatedCount: 0,
+            reconciledAbsentCount: 0,
+          };
+        }
+      }
+      const profiles = await tx.hotspotProfile.findMany({
+        where: { tenantId, deviceId },
+        select: { id: true, name: true },
+      });
+      const profileByName = new Map(profiles.map((p) => [p.name, p.id]));
+
+      let importedCount = 0;
+      let updatedCount = 0;
+      const activeUsernames: string[] = [];
+
+      for (const u of routerUsers) {
+        if (!u.name) continue;
+        activeUsernames.push(u.name);
+
+        const matchedProfileId = u.profile ? (profileByName.get(u.profile) ?? null) : null;
+        const encryptedPwd = this.encryptionService.encrypt(u.password ?? '');
+        const routerStatus =
+          u.disabled === true ? CardStatus.DISABLED : CardStatus.AVAILABLE;
+
+        let existing: any = null;
+        if (u.id) {
+          existing = await tx.card.findFirst({
+            where: { tenantId, deviceId, rosId: u.id },
+          });
+        }
+        if (!existing) {
+          existing = await tx.card.findFirst({
+            where: { tenantId, deviceId, username: u.name },
+          });
+        }
+
+        if (existing) {
+          await tx.card.update({
+            where: { id: existing.id },
+            data: {
+              username: u.name,
+              ...(u.id ? { rosId: u.id } : {}),
+              profileId: matchedProfileId ?? existing.profileId,
+              routerProfileName: u.profile ?? null,
+              server: u.server ?? null,
+              macAddress: u.macAddress ?? null,
+              timeLimit: u.limitUptime ?? null,
+              dataLimitBytes:
+                u.limitBytesTotal !== undefined ? BigInt(u.limitBytesTotal) : null,
+              ...(u.password
+                ? {
+                    passwordEncrypted: encryptedPwd.ciphertext,
+                    iv: encryptedPwd.iv,
+                    authTag: encryptedPwd.authTag,
+                  }
+                : {}),
+              ...(u.extra ? { rawAttributes: u.extra } : {}),
+              verificationStatus: 'VERIFIED',
+              syncStatus: SyncStatus.SYNCED,
+              syncError: null,
+              lastSyncedAt: syncedAt,
+              snapshotId,
+              syncVersion: { increment: 1 },
+              ...(u.disabled !== undefined ? { status: routerStatus } : {}),
+            },
+          });
+          updatedCount++;
+        } else {
+          const serialNumber = `IMP-${device.id.slice(0, 6).toUpperCase()}-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+          await tx.card.create({
+            data: {
+              tenantId,
+              deviceId,
+              batchId: null,
+              profileId: matchedProfileId,
+              routerProfileName: u.profile ?? null,
+              rosId: u.id ?? null,
+              origin: 'IMPORTED',
+              verificationStatus: 'VERIFIED',
+              lastSyncedAt: syncedAt,
+              snapshotId,
+              rawAttributes: u.extra ?? undefined,
+              server: u.server ?? null,
+              macAddress: u.macAddress ?? null,
+              username: u.name,
+              passwordEncrypted: encryptedPwd.ciphertext,
+              iv: encryptedPwd.iv,
+              authTag: encryptedPwd.authTag,
+              serialNumber,
+              price: 0,
+              timeLimit: u.limitUptime ?? null,
+              dataLimitBytes:
+                u.limitBytesTotal !== undefined ? BigInt(u.limitBytesTotal) : null,
+              status: routerStatus,
+              syncStatus: SyncStatus.SYNCED,
+            },
+          });
+          importedCount++;
+        }
+      }
+
+      // Reconcile only previously IMPORTED cards for this device that are no longer on the router.
+      const reconciled = await tx.card.updateMany({
+        where: {
+          tenantId,
+          deviceId,
+          origin: 'IMPORTED',
+          username: { notIn: activeUsernames },
+          verificationStatus: { not: 'ABSENT_ON_ROUTER' },
+        },
+        data: {
+          status: CardStatus.DISABLED,
+          verificationStatus: 'ABSENT_ON_ROUTER',
+          syncError: 'Removed from RouterOS',
+          lastSyncedAt: syncedAt,
+          snapshotId,
+        },
+      });
+
+      return {
+        success: true,
+        snapshotId,
+        totalOnRouter: routerUsers.length,
+        importedCount,
+        updatedCount,
+        reconciledAbsentCount: reconciled.count,
+      };
+    });
   }
 }
 

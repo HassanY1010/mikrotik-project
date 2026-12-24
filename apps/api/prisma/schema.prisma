@@ -655,9 +655,19 @@ model CardBatch {
 model Card {
   id                String     @id @default(uuid())
   tenantId          String
-  batchId           String
+  batchId           String?
   deviceId          String
-  profileId         String
+  profileId         String?
+  routerProfileName String?
+  rosId             String?
+  origin            String     @default("LOCAL_CREATED")
+  verificationStatus String    @default("UNVERIFIED")
+  lastSyncedAt      DateTime?
+  syncVersion       Int        @default(1)
+  snapshotId        String?
+  rawAttributes     Json?
+  server            String?
+  macAddress        String?
   username          String
   passwordEncrypted String     // AES-256-GCM encrypted
   iv                String     // Hex IV
@@ -682,9 +692,9 @@ model Card {
   updatedAt         DateTime   @updatedAt
 
   tenant         Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  batch          CardBatch              @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  batch          CardBatch?             @relation(fields: [batchId], references: [id], onDelete: Cascade)
   device         MikroTikDevice         @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-  profile        HotspotProfile         @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  profile        HotspotProfile?        @relation(fields: [profileId], references: [id], onDelete: SetNull)
   soldBy         User?                  @relation("SoldBy", fields: [soldById], references: [id], onDelete: SetNull)
   sales          SaleTransaction[]
   activeSessions HotspotActiveSession[]
@@ -693,6 +703,7 @@ model Card {
   @@index([tenantId])
   @@index([batchId])
   @@index([deviceId])
+  @@index([tenantId, deviceId, rosId])
   @@index([status])
   @@index([isPrinted])
   @@index([syncStatus])
