@@ -34,6 +34,12 @@ import { EncryptionService } from '../../../core/security/encryption.service';
 import { PlanSigningService } from '../../../core/security/signing.service';
 import { resolveSnapshotHotspotServers } from '../../../core/discovery/hotspot-servers-payload.util';
 import {
+  normalizeSnapshotDhcpNetworkRows,
+  normalizeSnapshotDhcpServerRows,
+  normalizeSnapshotHotspotProfileRows,
+  normalizeSnapshotPoolRows,
+} from '../../../core/discovery/snapshot-row-normalization.util';
+import {
   IMikrotikClient,
   RouterResource,
   HotspotProfileItem,
@@ -189,7 +195,11 @@ export class RouterProvisioningService {
       bridgePorts: normalizeArray(raw?.bridgePorts),
       ipAddresses: normalizeArray(raw?.ipAddresses),
       dhcpClients: normalizeArray(raw?.dhcpClients),
-      dhcpServers: normalizeArray(raw?.dhcpServers),
+      // Reception-boundary normalization (shared with the discovery engine):
+      // raw RouterOS kebab-case rows (`address-pool`, `dns-name`, ...) are
+      // mapped additively onto the typed camelCase contract so downstream
+      // decisions never read a spelling difference as a missing value.
+      dhcpServers: normalizeSnapshotDhcpServerRows(normalizeArray(raw?.dhcpServers)),
       natRules: normalizeArray(raw?.natRules),
       routes: normalizeArray(raw?.routes),
       // R1: rows are normalized AND the payload is proven (name + interface on
@@ -201,19 +211,19 @@ export class RouterProvisioningService {
       mangleRules: normalizeArray(raw?.mangleRules),
       filterRules: normalizeArray(raw?.filterRules),
       hotspotUserProfiles: normalizeArray(raw?.hotspotUserProfiles),
-      pools: normalizeArray(raw?.pools ?? raw?.ipPools),
+      pools: normalizeSnapshotPoolRows(normalizeArray(raw?.pools ?? raw?.ipPools)),
       // Explicit PPPoE evidence carried through every snapshot path (live
       // discovery, cached snapshot, client-posted snapshot). A legacy input
       // WITHOUT the field stays NOT_READ in `collectionReads` (resolved from
       // the original input below) — the empty array here is never treated as
       // a proven empty collection because readers consult the read state.
       pppoeClients: normalizeArray(raw?.pppoeClients),
-      dhcpNetworks: normalizeArray(raw?.dhcpNetworks),
+      dhcpNetworks: normalizeSnapshotDhcpNetworkRows(normalizeArray(raw?.dhcpNetworks)),
       // R2: legacy clients send the rows under `hotspotProfiles`; the NEW key
       // wins whenever it carries an array (explicit precedence, never a merge
       // of two possibly contradicting lists).
-      hotspotServerProfiles: normalizeArray(
-        RouterProvisioningService.resolveHotspotServerProfileRows(raw),
+      hotspotServerProfiles: normalizeSnapshotHotspotProfileRows(
+        normalizeArray(RouterProvisioningService.resolveHotspotServerProfileRows(raw)),
       ),
       // R3: `undefined` when the snapshot carries no user rows — "not
       // carried" must never read as "no user references this profile".

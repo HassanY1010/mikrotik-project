@@ -826,10 +826,54 @@ describe('Existence-based planning: unreadable collections never authorize creat
     expect(words.filter((w) => w === '/ip/firewall/mangle/add')).toHaveLength(1);
   });
 
-  it('§4: a same-name DHCP server bound to a DIFFERENT bridge is an explicit conflict — never silently re-bound', () => {
+  it('§4: a same-name DHCP server bound to a DIFFERENT interface keeps its byte-for-byte state — an independent server is created under a deterministic alternate name (never re-bound)', () => {
+    // Approved design (incident 2026-12): name collision on a FOREIGN
+    // interface is NOT a conflict. The old server (`Mikrotik`@ether9) is
+    // never re-bound, renamed, modified or removed; a NEW independent server
+    // is created on the target bridge under a deterministic available name.
     const discovery = discoveryWithReads(
       { dhcpServers: 'OK' },
       { dhcpServers: [{ id: '*d1', name: 'Mikrotik', interface: 'ether9', addressPool: 'HOTSPOT' }] },
+    );
+
+    const plan = planner.buildPlan(matrixConfig(), discovery, 'tenant-x');
+    const cmds = plannedCommands(plan);
+    const addCmd = cmds.find((c) => c.startsWith('/ip/dhcp-server/add'));
+
+    // The plan PROCEEDS: no false conflict for a merely-taken name.
+    expect(
+      plan.resolutionIssues?.some((i) => i.kind === 'CONFLICT' && i.collection === 'dhcpServers'),
+    ).toBe(false);
+    expect(plan.resolutionIssues ?? []).toHaveLength(0);
+    expect(plan.canProceed).toBe(true);
+
+    // A new server IS created — on the TARGET bridge, under the
+    // deterministic alternate name (desired name held elsewhere).
+    expect(addCmd).toBeDefined();
+    expect(addCmd).toContain('=name=DHCP-HOTSPOT');
+    expect(addCmd).toContain('=interface=bridge-hotspot');
+
+    // The old server is NEVER touched: no set, no remove, no re-bind.
+    expect(cmds.some((c) => c.includes('/ip/dhcp-server/set'))).toBe(false);
+    expect(cmds.some((c) => c.startsWith('/ip/dhcp-server/remove'))).toBe(false);
+    expect(cmds.some((c) => c.includes('=.id=*d1'))).toBe(false);
+
+    // The operator sees WHY the alternate name was chosen and that the
+    // current server stays as-is (notices surface as RESOURCE_REUSED INFO).
+    expect(
+      plan.warnings.some(
+        (w) =>
+          w.code === 'RESOURCE_REUSED' &&
+          w.message.includes('DHCP-HOTSPOT') &&
+          w.message.includes('ether9'),
+      ),
+    ).toBe(true);
+  });
+
+  it('§4: a same-name DHCP server ON the target segment (member port) is still an explicit conflict — never a second server on one segment', () => {
+    const discovery = discoveryWithReads(
+      { dhcpServers: 'OK' },
+      { dhcpServers: [{ id: '*d1', name: 'Mikrotik', interface: 'ether2', addressPool: 'HOTSPOT' }] },
     );
 
     const plan = planner.buildPlan(matrixConfig(), discovery, 'tenant-x');
@@ -841,6 +885,8 @@ describe('Existence-based planning: unreadable collections never authorize creat
       plan.resolutionIssues?.some((i) => i.kind === 'CONFLICT' && i.collection === 'dhcpServers'),
     ).toBe(true);
     expect(plan.canProceed).toBe(false);
+    // The member-port server itself is never removed by this plan either.
+    expect(cmds.some((c) => c.startsWith('/ip/dhcp-server/remove'))).toBe(false);
   });
 
   it('§4: a DHCP network with a different gateway is an explicit conflict — no add, no set', () => {

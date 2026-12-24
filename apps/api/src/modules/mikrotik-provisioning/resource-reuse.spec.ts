@@ -298,10 +298,54 @@ describe('Problem 2 — smart path reuses functionally-compatible resources unde
       expect(text.join('\n')).toContain('=address-pool=HOTSPOT');
     });
 
-    it('desired NAME exists with a DIFFERENT range → CONFLICT, never a silent resize/rename/delete', () => {
-      const { issues, text } = runDhcp(
+    it('desired NAME exists with a DIFFERENT, NON-overlapping range → NOT a conflict: create under a deterministic alternate name, old pool untouched (no resize/rename/delete)', () => {
+      const { issues, notices, text } = runDhcp(
         makeDiscovery({
           pools: [{ id: '*p9', name: 'HOTSPOT', ranges: '192.168.50.50-192.168.50.200' }],
+        }),
+      );
+
+      // Name collision alone must never block: the ranges do not overlap.
+      expect(hasIssue(issues, 'CONFLICT', 'pools')).toBe(false);
+      expect(hasIssue(issues, 'DISCOVERY_UNKNOWN', 'pools')).toBe(false);
+      const all = text.join('\n');
+      // The existing pool is NEVER resized, renamed or deleted…
+      expect(all).not.toContain('/ip/pool/set');
+      expect(all).not.toContain('/ip/pool/remove');
+      expect(all).not.toContain('/ip/pool/add =name=HOTSPOT ');
+      // …a NEW pool is created under a deterministic available name and the
+      // DHCP server references that new pool.
+      expect(all).toContain('/ip/pool/add');
+      expect(all).toContain('=name=HOTSPOT-10.5.50');
+      expect(all).toContain('=ranges=10.5.50.10-10.5.50.254');
+      expect(all).toContain('=address-pool=HOTSPOT-10.5.50');
+      // The operator is told WHY and that the current pool stays as-is.
+      expect(notices.some((n) => n.includes('HOTSPOT-10.5.50') && n.includes('192.168.50.50-192.168.50.200'))).toBe(
+        true,
+      );
+    });
+
+    it('REAL overlap (even under a DIFFERENT name) → CONFLICT, no creation under any name', () => {
+      const { issues, notices, text } = runDhcp(
+        makeDiscovery({
+          pools: [{ id: '*p9', name: 'someone-elses', ranges: '10.5.50.100-10.5.50.200' }],
+        }),
+      );
+
+      expect(hasIssue(issues, 'CONFLICT', 'pools')).toBe(true);
+      expect(notices).toHaveLength(0);
+      const all = text.join('\n');
+      expect(all).not.toContain('/ip/pool/add');
+      expect(all).not.toContain('/ip/pool/set');
+      expect(all).not.toContain('/ip/pool/remove');
+      // Dependent DHCP server add is withheld while the pool is blocked.
+      expect(all).not.toContain('/ip/dhcp-server/add');
+    });
+
+    it('REAL overlap under the SAME name → CONFLICT too (overlap is never excused by the name)', () => {
+      const { issues, text } = runDhcp(
+        makeDiscovery({
+          pools: [{ id: '*p9', name: 'HOTSPOT', ranges: '10.5.50.100-10.5.50.200' }],
         }),
       );
 

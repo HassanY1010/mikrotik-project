@@ -17,6 +17,12 @@ import {
   type CollectionReadMap,
 } from '../../../core/discovery/collection-read.util';
 import { resolveSnapshotHotspotServers } from '../../../core/discovery/hotspot-servers-payload.util';
+import {
+  normalizeSnapshotDhcpNetworkRows,
+  normalizeSnapshotDhcpServerRows,
+  normalizeSnapshotHotspotProfileRows,
+  normalizeSnapshotPoolRows,
+} from '../../../core/discovery/snapshot-row-normalization.util';
 import { resolveActiveDefaultRoutesEgress } from '../utils/topology-helpers.util';
 import type {
   DiscoveredDeviceMetadata,
@@ -493,10 +499,16 @@ export class RouterDiscoveryEngineService {
     const wirelessInterfaces = Array.isArray(snapshot.wirelessInterfaces) ? snapshot.wirelessInterfaces : [];
     const wifiInterfaces = Array.isArray(snapshot.wifiInterfaces) ? snapshot.wifiInterfaces : [];
     const ipAddresses = Array.isArray(snapshot.ipAddresses) ? snapshot.ipAddresses : [];
-    const pools = Array.isArray(snapshot.pools) ? snapshot.pools : [];
+    // SNAPSHOT RECEPTION BOUNDARY: producers emit raw RouterOS kebab-case
+    // attributes (`address-pool`, `hotspot-address`, `dns-name`, ...) while
+    // every decision function reads the typed camelCase contract. Normalize
+    // here — ONCE — so a decision can never mistake a spelling difference for
+    // a missing value (the root cause of the false "تعارض صريح" profile blocks).
+    // Additive only: raw kebab keys stay on the rows for legacy consumers.
+    const pools = normalizeSnapshotPoolRows(snapshot.pools);
     const dhcpClients = Array.isArray(snapshot.dhcpClients) ? snapshot.dhcpClients : [];
-    const dhcpServers = Array.isArray(snapshot.dhcpServers) ? snapshot.dhcpServers : [];
-    const dhcpNetworks = Array.isArray(snapshot.dhcpNetworks) ? snapshot.dhcpNetworks : [];
+    const dhcpServers = normalizeSnapshotDhcpServerRows(snapshot.dhcpServers);
+    const dhcpNetworks = normalizeSnapshotDhcpNetworkRows(snapshot.dhcpNetworks);
     const dnsConfig = snapshot.dnsConfig || {};
     const natRules = Array.isArray(snapshot.natRules) ? snapshot.natRules : [];
     const mangleRules = Array.isArray(snapshot.mangleRules) ? snapshot.mangleRules : [];
@@ -518,8 +530,13 @@ export class RouterDiscoveryEngineService {
     const hotspotServerProfilesRaw = Array.isArray(snapshot.hotspotServerProfiles)
       ? snapshot.hotspotServerProfiles
       : snapshot.hotspotProfiles;
+    // Same reception-boundary normalization: `hotspot-address` / `dns-name` /
+    // `html-directory` arrive kebab-case from the mobile producer. The RAW
+    // `hotspotServerProfilesRaw` above stays untouched for the payload-trust
+    // gate and the legacy field-presence inference (they must see exactly what
+    // the client sent); only the REPORT rows are normalized.
     const hotspotServerProfiles = Array.isArray(hotspotServerProfilesRaw)
-      ? hotspotServerProfilesRaw
+      ? normalizeSnapshotHotspotProfileRows(hotspotServerProfilesRaw)
       : [];
     const hotspotUserProfiles = Array.isArray(snapshot.hotspotUserProfiles) ? snapshot.hotspotUserProfiles : [];
     // R3 — global Hotspot users: `undefined` when the snapshot does not carry
