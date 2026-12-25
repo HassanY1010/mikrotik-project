@@ -459,6 +459,87 @@ export class DevicesController {
     return this.devicesService.getRouterHotspotUsers(tenantId, id, currentUser);
   }
 
+  @Get(':id/simple-queues')
+  @Roles(
+    RoleName.SUPER_ADMIN,
+    RoleName.OWNER,
+    RoleName.TENANT_ADMIN,
+    RoleName.ADMIN,
+    RoleName.MANAGER,
+    RoleName.CASHIER,
+  )
+  @ApiOperation({
+    summary: 'List all Simple Queues live from the selected MikroTik router',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'List of Simple Queues from RouterOS (/queue/simple)',
+  })
+  async getSimpleQueues(
+    @TenantId() tenantId: string,
+    @Param('id') id: string,
+    @CurrentUser() currentUser?: RequestUser,
+  ): Promise<any[]> {
+    return this.devicesService.listSimpleQueues(tenantId, id, currentUser);
+  }
+
+  @Get(':id/interfaces')
+  @Roles(
+    RoleName.SUPER_ADMIN,
+    RoleName.OWNER,
+    RoleName.TENANT_ADMIN,
+    RoleName.ADMIN,
+    RoleName.MANAGER,
+    RoleName.CASHIER,
+  )
+  @ApiOperation({ summary: 'List all Interfaces live from the selected MikroTik router' })
+  @ApiResponse({ status: 200, description: 'List of Interfaces from RouterOS' })
+  async getInterfaces(
+    @TenantId() tenantId: string,
+    @Param('id') id: string,
+    @CurrentUser() currentUser?: RequestUser,
+  ): Promise<any[]> {
+    return this.devicesService.listInterfaces(tenantId, id, currentUser);
+  }
+
+  @Get(':id/dhcp')
+  @Roles(
+    RoleName.SUPER_ADMIN,
+    RoleName.OWNER,
+    RoleName.TENANT_ADMIN,
+    RoleName.ADMIN,
+    RoleName.MANAGER,
+    RoleName.CASHIER,
+  )
+  @ApiOperation({ summary: 'List DHCP Servers and Leases live from the selected MikroTik router' })
+  @ApiResponse({ status: 200, description: 'DHCP Servers and Leases from RouterOS' })
+  async getDhcp(
+    @TenantId() tenantId: string,
+    @Param('id') id: string,
+    @CurrentUser() currentUser?: RequestUser,
+  ) {
+    return this.devicesService.listDhcp(tenantId, id, currentUser);
+  }
+
+  @Get(':id/firewall')
+  @Roles(
+    RoleName.SUPER_ADMIN,
+    RoleName.OWNER,
+    RoleName.TENANT_ADMIN,
+    RoleName.ADMIN,
+    RoleName.MANAGER,
+    RoleName.CASHIER,
+  )
+  @ApiOperation({ summary: 'List Firewall NAT, Mangle, and Filter rules live from the selected MikroTik router' })
+  @ApiResponse({ status: 200, description: 'Firewall rules from RouterOS' })
+  async getFirewall(
+    @TenantId() tenantId: string,
+    @Param('id') id: string,
+    @CurrentUser() currentUser?: RequestUser,
+  ) {
+    return this.devicesService.listFirewall(tenantId, id, currentUser);
+  }
+
   @Post(':id/reconcile')
   @Roles(
     RoleName.SUPER_ADMIN,

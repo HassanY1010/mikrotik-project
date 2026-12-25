@@ -344,14 +344,22 @@ describe('Hotspot Validity Duration Integration & MikroTik Provisioning (m, h, d
         },
       ]);
 
+      mockPrisma.mikroTikDevice.findMany = jest.fn().mockResolvedValue([
+        { id: 'd-1', name: 'R1', host: '192.168.88.1', apiPort: 8728, rosVersion: 'V7' },
+      ]);
+      mockMikrotikClient.listHotspotProfiles.mockResolvedValueOnce([
+        { id: '*1', name: '15min-pkg', sessionTimeout: '15m', rateLimit: '2M/2M', sharedUsers: 1 },
+        { id: '*2', name: '1hour-unlimited', sessionTimeout: '1h', rateLimit: '2M/2M', sharedUsers: 1 },
+      ]);
+
       const profiles = await hotspotService.listAllProfiles('tenant-01');
 
       expect(profiles[0].validity).toBe('15m');
       expect(profiles[0].sessionTimeout).toBe('15m');
-      expect(profiles[0].displayName).toContain('15 دقيقة');
+      expect(profiles[0].displayName).toBe('15min-pkg');
       expect(profiles[1].validity).toBe('1h');
       expect(profiles[1].sessionTimeout).toBe('1h');
-      expect(profiles[1].displayName).toBe('باقة 1 ساعة (إنترنت مفتوح)');
+      expect(profiles[1].displayName).toBe('1hour-unlimited');
     });
   });
 

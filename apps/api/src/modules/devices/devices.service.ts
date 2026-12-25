@@ -2741,6 +2741,138 @@ export class DevicesService {
   /**
    * Fetch Hotspot users stored in MikroTik router memory (/ip/hotspot/user/print)
    */
+  private async getRouterClientForRead(tenantId: string, deviceId: string) {
+    const device = await this.prisma.mikroTikDevice.findFirst({
+      where: { id: deviceId, tenantId, deletedAt: null },
+    });
+    if (!device) {
+      throw new NotFoundException({
+        code: 'DEVICE_NOT_FOUND',
+        message: `Device with ID ${deviceId} was not found for this tenant`,
+      });
+    }
+    const client = await this.mikrotikClientFactory.getClient({
+      id: device.id,
+      name: device.name,
+      host: device.host,
+      apiPort: device.apiPort,
+      restPort: device.restPort,
+      useSsl: device.useSsl,
+      username: device.username,
+      passwordEncrypted: device.passwordEncrypted,
+      iv: device.iv,
+      authTag: device.authTag,
+      rosVersion: device.rosVersion,
+    });
+    return { device, client };
+  }
+
+  async listInterfaces(tenantId: string, deviceId: string, _currentUser?: RequestUser) {
+    let deviceName = deviceId;
+    try {
+      const { device, client } = await this.getRouterClientForRead(tenantId, deviceId);
+      deviceName = device.name;
+      if (!client.listInterfaces) {
+        throw new Error('RouterOS client does not support listInterfaces');
+      }
+      return await client.listInterfaces();
+    } catch (err: any) {
+      if (err instanceof NotFoundException) throw err;
+      throw new BadGatewayException({
+        code: 'ROUTER_UNREACHABLE',
+        message: `Failed to fetch live interfaces from router ${deviceName}: ${err?.message || 'Connection error'}`,
+      });
+    }
+  }
+
+  async listDhcp(tenantId: string, deviceId: string, _currentUser?: RequestUser) {
+    let deviceName = deviceId;
+    try {
+      const { device, client } = await this.getRouterClientForRead(tenantId, deviceId);
+      deviceName = device.name;
+      if (!client.listDhcpServers || !client.listDhcpLeases) {
+        throw new Error('RouterOS client does not support DHCP queries');
+      }
+      const [servers, leases] = await Promise.all([
+        client.listDhcpServers(),
+        client.listDhcpLeases(),
+      ]);
+      return { servers, leases };
+    } catch (err: any) {
+      if (err instanceof NotFoundException) throw err;
+      throw new BadGatewayException({
+        code: 'ROUTER_UNREACHABLE',
+        message: `Failed to fetch live DHCP data from router ${deviceName}: ${err?.message || 'Connection error'}`,
+      });
+    }
+  }
+
+  async listFirewall(tenantId: string, deviceId: string, _currentUser?: RequestUser) {
+    let deviceName = deviceId;
+    try {
+      const { device, client } = await this.getRouterClientForRead(tenantId, deviceId);
+      deviceName = device.name;
+      if (!client.listNatRules || !client.listMangleRules || !client.listFilterRules) {
+        throw new Error('RouterOS client does not support Firewall queries');
+      }
+      const [natRules, mangleRules, filterRules] = await Promise.all([
+        client.listNatRules(),
+        client.listMangleRules(),
+        client.listFilterRules(),
+      ]);
+      return { natRules, mangleRules, filterRules };
+    } catch (err: any) {
+      if (err instanceof NotFoundException) throw err;
+      throw new BadGatewayException({
+        code: 'ROUTER_UNREACHABLE',
+        message: `Failed to fetch live Firewall rules from router ${deviceName}: ${err?.message || 'Connection error'}`,
+      });
+    }
+  }
+
+  async listSimpleQueues(
+    tenantId: string,
+    deviceId: string,
+    _currentUser?: RequestUser,
+  ) {
+    const device = await this.prisma.mikroTikDevice.findFirst({
+      where: { id: deviceId, tenantId, deletedAt: null },
+    });
+    if (!device) {
+      throw new NotFoundException({
+        code: 'DEVICE_NOT_FOUND',
+        message: `Device with ID ${deviceId} was not found for this tenant`,
+      });
+    }
+
+    try {
+      const client = await this.mikrotikClientFactory.getClient({
+        id: device.id,
+        name: device.name,
+        host: device.host,
+        apiPort: device.apiPort,
+        restPort: device.restPort,
+        useSsl: device.useSsl,
+        username: device.username,
+        passwordEncrypted: device.passwordEncrypted,
+        iv: device.iv,
+        authTag: device.authTag,
+        rosVersion: device.rosVersion,
+      });
+
+      if (!client.listSimpleQueues) {
+        throw new Error('RouterOS client does not support listSimpleQueues');
+      }
+
+      return await client.listSimpleQueues();
+    } catch (err: any) {
+      throw new BadGatewayException({
+        code: 'ROUTER_UNREACHABLE',
+        message: `Failed to fetch live simple queues from router ${device.name}: ${err?.message || 'Connection error'}`,
+      });
+    }
+  }
+
   async getRouterHotspotUsers(
     tenantId: string | undefined | null,
     id: string,

@@ -425,6 +425,22 @@ export interface ConnectedDeviceItem {
   sources: Array<'DHCP' | 'ARP' | 'NEIGHBOR'>;
 }
 
+export interface RouterSimpleQueueItem {
+  id?: string;
+  name: string;
+  target?: string;
+  maxLimit?: string;
+  limitAt?: string;
+  burstLimit?: string;
+  burstThreshold?: string;
+  burstTime?: string;
+  bytes?: string;
+  packets?: string;
+  rate?: string;
+  disabled?: boolean;
+  comment?: string;
+}
+
 export interface IMikrotikClient {
   connect(): Promise<void>;
   disconnect(): Promise<void>;
@@ -487,6 +503,7 @@ export interface IMikrotikClient {
   getDnsConfig?(): Promise<RouterDnsConfigItem>;
   listHotspotServerProfiles?(): Promise<RouterHotspotServerProfileItem[]>;
   listQueueTypes?(): Promise<RouterQueueTypeItem[]>;
+  listSimpleQueues?(): Promise<RouterSimpleQueueItem[]>;
   listSchedulers?(): Promise<RouterSchedulerItem[]>;
   /** ROS7 only: reads /system/ntp/client/servers. Throws when the table cannot be read. */
   listNtpServers?(): Promise<RouterNtpServerItem[]>;

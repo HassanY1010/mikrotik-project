@@ -27,7 +27,7 @@ import {
 import {
   normalizeValidityDuration,
 } from '../../common/utils/validity-duration.util';
-import { RoleName, ProfileValueOrigin } from '@mikrotik-saas/shared-types';
+import { RoleName } from '@mikrotik-saas/shared-types';
 import type { RequestUser } from '../../core/decorators/current-user.decorator';
 import {
   parseRateLimit,
@@ -175,22 +175,60 @@ export class HotspotService {
   }
 
   async listProfiles(tenantId: string, deviceId: string, currentUser?: RequestUser) {
-    await this.getValidDevice(tenantId, deviceId, currentUser);
+    const device = await this.getValidDevice(tenantId, deviceId, currentUser);
 
-    const profiles = await this.prisma.hotspotProfile.findMany({
+    let routerProfiles: any[] = [];
+    try {
+      const client = await this.mikrotikClientFactory.getClient({
+        id: device.id,
+        name: device.name,
+        host: device.host,
+        apiPort: device.apiPort,
+        restPort: device.restPort,
+        useSsl: device.useSsl,
+        username: device.username,
+        passwordEncrypted: device.passwordEncrypted,
+        iv: device.iv,
+        authTag: device.authTag,
+        rosVersion: device.rosVersion,
+      });
+      routerProfiles = await client.listHotspotProfiles();
+    } catch (err: any) {
+      throw new BadGatewayException({
+        code: 'ROUTER_UNREACHABLE',
+        message: `Failed to fetch live hotspot profiles from router ${device.name}: ${err?.message || 'Connection error'}`,
+      });
+    }
+
+    const dbProfiles = await this.prisma.hotspotProfile.findMany({
       where: { tenantId, deviceId },
-      orderBy: { name: 'asc' },
     });
+    const dbByName = new Map(dbProfiles.map((p) => [p.name, p]));
 
-    return profiles.map((p) => ({
-      ...p,
-      price: p.price ? Number(p.price) : 0,
-      displayName: p.displayName || p.name,
-      dataLimitBytes: p.dataLimitBytes ? Number(p.dataLimitBytes) : null,
-      dataLimitGb: p.dataLimitBytes
-        ? Number((Number(p.dataLimitBytes) / (1024 * 1024 * 1024)).toFixed(2))
-        : null,
-    }));
+    return routerProfiles
+      .map((rp) => {
+        const name = (rp.name || '').toString();
+        const dbp = dbByName.get(name);
+        const dataLimitBytes = dbp?.dataLimitBytes ? Number(dbp.dataLimitBytes) : null;
+        return {
+          id: dbp?.id ?? `router:${rp.id ?? name}`,
+          routerId: rp.id ?? null,
+          tenantId,
+          deviceId,
+          name,
+          displayName: dbp?.displayName || name,
+          rateLimit: rp.rateLimit ?? rp['rate-limit'] ?? dbp?.rateLimit ?? null,
+          sessionTimeout: rp.sessionTimeout ?? rp['session-timeout'] ?? dbp?.sessionTimeout ?? null,
+          sharedUsers: rp.sharedUsers ?? rp['shared-users'] ?? dbp?.sharedUsers ?? 1,
+          price: dbp?.price ? Number(dbp.price) : 0,
+          dataLimitBytes,
+          dataLimitGb: dataLimitBytes
+            ? Number((dataLimitBytes / (1024 * 1024 * 1024)).toFixed(2))
+            : null,
+          source: dbp ? 'ROUTER_AND_DB' : 'ROUTER_ONLY',
+        };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
   }
 
   async listAllProfiles(tenantId?: string | null, currentUser?: RequestUser) {
@@ -205,7 +243,10 @@ export class HotspotService {
       });
     }
 
-    const where: Prisma.HotspotProfileWhereInput = { tenantId: resolvedTenantId };
+    const deviceWhere: Prisma.MikroTikDeviceWhereInput = {
+      tenantId: resolvedTenantId,
+      deletedAt: null,
+    };
 
     if (
       currentUser &&
@@ -222,78 +263,104 @@ export class HotspotService {
       if (assignedIds.length === 0) {
         return [];
       }
-      where.deviceId = { in: assignedIds };
+      deviceWhere.id = { in: assignedIds };
     }
 
-    const profiles = await this.prisma.hotspotProfile.findMany({
-      where,
-      include: {
-        device: { select: { id: true, name: true } },
-        cardBatches: {
-          select: { price: true, validityDays: true },
-          take: 1,
-          orderBy: { createdAt: 'desc' },
-        },
-        _count: {
-          select: {
-            cards: {
-              where: { status: 'AVAILABLE' },
+    const devices = await this.prisma.mikroTikDevice.findMany({
+      where: deviceWhere,
+      orderBy: { createdAt: 'asc' },
+    });
+
+    if (devices.length === 0) {
+      return [];
+    }
+
+    const allResults: any[] = [];
+    let reachableCount = 0;
+
+    for (const device of devices) {
+      let routerProfiles: any[] = [];
+      try {
+        const client = await this.mikrotikClientFactory.getClient({
+          id: device.id,
+          name: device.name,
+          host: device.host,
+          apiPort: device.apiPort,
+          restPort: device.restPort,
+          useSsl: device.useSsl,
+          username: device.username,
+          passwordEncrypted: device.passwordEncrypted,
+          iv: device.iv,
+          authTag: device.authTag,
+          rosVersion: device.rosVersion,
+        });
+        routerProfiles = await client.listHotspotProfiles();
+        reachableCount++;
+      } catch {
+        continue;
+      }
+
+      const dbProfiles = await this.prisma.hotspotProfile.findMany({
+        where: { tenantId: resolvedTenantId, deviceId: device.id },
+        include: {
+          cardBatches: {
+            select: { price: true, validityDays: true },
+            take: 1,
+            orderBy: { createdAt: 'desc' },
+          },
+          _count: {
+            select: {
+              cards: { where: { status: 'AVAILABLE' } },
             },
           },
         },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+      });
+      const dbByName = new Map(dbProfiles.map((p) => [p.name, p]));
 
-    return profiles.map((p) => {
-      // RC-01 / F-02: no fabricated price. `price` is SudaFi business metadata
-      // (see profile-contract `ProfileBusinessMetadata`) and is null when it was
-      // never set. The card batch price is a real stored commercial value and is
-      // still reported, but the previous hard-coded `500` is gone: it made an
-      // imported profile (price 0) display as if the router had said 500.
-      const batchPrice = p.cardBatches[0]?.price;
-      const price = p.price ? Number(p.price) : batchPrice ? Number(batchPrice) : null;
-      const rawVal =
-        p.sessionTimeout ||
-        (p.cardBatches[0]?.validityDays ? `${p.cardBatches[0].validityDays}d` : null);
-      const validity = rawVal ? normalizeValidityDuration(rawVal) : null;
-      // RC-01 / F-03: no hardcoded Arabic rewrite. `displayName` is SudaFi
-      // business metadata; when unset we report the router's own `name` rather
-      // than inventing a commercial title and presenting it as the real name.
-      const displayName = p.displayName || p.name;
-      const rateLimit = p.rateLimit ?? null;
+      for (const rp of routerProfiles) {
+        const name = (rp.name || '').toString();
+        const dbp = dbByName.get(name);
+        const batchPrice = dbp?.cardBatches[0]?.price;
+        const price = dbp?.price ? Number(dbp.price) : batchPrice ? Number(batchPrice) : null;
+        const rawVal =
+          rp.sessionTimeout ??
+          rp['session-timeout'] ??
+          dbp?.sessionTimeout ??
+          (dbp?.cardBatches[0]?.validityDays ? `${dbp.cardBatches[0].validityDays}d` : null);
+        const validity = rawVal ? normalizeValidityDuration(rawVal) : null;
+        const dataLimitBytes = dbp?.dataLimitBytes ? Number(dbp.dataLimitBytes) : null;
 
-      const dataLimitBytesNum = p.dataLimitBytes ? Number(p.dataLimitBytes) : null;
-      const dataLimitGb = dataLimitBytesNum ? Number((dataLimitBytesNum / (1024 * 1024 * 1024)).toFixed(2)) : null;
+        allResults.push({
+          id: dbp?.id ?? `router:${device.id}:${rp.id ?? name}`,
+          routerId: rp.id ?? null,
+          tenantId: resolvedTenantId,
+          deviceId: device.id,
+          device: { id: device.id, name: device.name },
+          name,
+          displayName: dbp?.displayName || name,
+          rateLimit: rp.rateLimit ?? rp['rate-limit'] ?? dbp?.rateLimit ?? null,
+          sessionTimeout: rp.sessionTimeout ?? rp['session-timeout'] ?? dbp?.sessionTimeout ?? null,
+          validity,
+          sharedUsers: rp.sharedUsers ?? rp['shared-users'] ?? dbp?.sharedUsers ?? 1,
+          price,
+          dataLimitBytes,
+          dataLimitGb: dataLimitBytes
+            ? Number((dataLimitBytes / (1024 * 1024 * 1024)).toFixed(2))
+            : null,
+          availableCardsCount: dbp?._count?.cards ?? 0,
+          source: dbp ? 'ROUTER_AND_DB' : 'ROUTER_ONLY',
+        });
+      }
+    }
 
-      return {
-        id: p.id,
-        name: p.name,
-        displayName,
-        price,
-        validity,
-        sessionTimeout: p.sessionTimeout,
-        // RC-01 / F-04: `null` means "router did not report a rate limit".
-        // The previous `|| '2M/5M'` invented a technical property.
-        rateLimit,
-        sharedUsers: p.sharedUsers,
-        deviceId: p.deviceId,
-        device: p.device,
-        availableCards: p._count.cards,
-        dataLimitBytes: dataLimitBytesNum,
-        dataLimitGb,
-        // Provenance so a client can tell router data from SudaFi data.
-        provenance: {
-          name: ProfileValueOrigin.ROUTEROS,
-          rateLimit: ProfileValueOrigin.ROUTEROS,
-          sessionTimeout: ProfileValueOrigin.ROUTEROS,
-          sharedUsers: ProfileValueOrigin.ROUTEROS,
-          addressPool: ProfileValueOrigin.ROUTEROS,
-          price: ProfileValueOrigin.SUDAFI,
-          displayName: ProfileValueOrigin.SUDAFI,
-        },
-      };
-    });
+    if (reachableCount === 0) {
+      throw new BadGatewayException({
+        code: 'ROUTER_UNREACHABLE',
+        message: 'Failed to fetch live hotspot profiles from any assigned router',
+      });
+    }
+
+    return allResults;
   }
 
   async syncProfiles(

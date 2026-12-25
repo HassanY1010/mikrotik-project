@@ -479,6 +479,11 @@ describe('Hotspot Profile Quota Type & MikroTik Enforcement (Unlimited vs Limite
         },
       ]);
 
+      mockPrisma.mikroTikDevice.findMany = jest.fn().mockResolvedValue([sampleDevice]);
+      mockMikrotikClient.listHotspotProfiles.mockResolvedValueOnce([
+        { id: '*1', name: '1day-unlimited', sessionTimeout: '1d' },
+      ]);
+
       const list = await hotspotService.listAllProfiles('t1');
       expect(list).toHaveLength(1);
       expect(list[0].dataLimitBytes).toBeNull();
@@ -488,6 +493,10 @@ describe('Hotspot Profile Quota Type & MikroTik Enforcement (Unlimited vs Limite
 
     it('listProfiles should safely serialize BigInt to numbers for device routes', async () => {
       mockPrisma.mikroTikDevice.findFirst.mockResolvedValue(sampleDevice);
+      mockMikrotikClient.listHotspotProfiles.mockResolvedValueOnce([
+        { id: '*1', name: 'fast-5gb' },
+        { id: '*2', name: 'fast-open' },
+      ]);
       mockPrisma.hotspotProfile.findMany.mockResolvedValue([
         {
           id: 'prof-list-1',

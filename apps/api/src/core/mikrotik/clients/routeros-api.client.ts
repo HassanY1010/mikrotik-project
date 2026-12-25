@@ -1397,6 +1397,28 @@ export class RouterOsApiClient implements IMikrotikClient {
       }));
   }
 
+  async listSimpleQueues(): Promise<import('../interfaces/mikrotik-client.interface').RouterSimpleQueueItem[]> {
+    await this.connect();
+    const responses = await this.executeCommand(['/queue/simple/print']);
+    return responses
+      .filter((r) => r.type === '!re')
+      .map((r) => ({
+        id: r.attributes['.id'],
+        name: r.attributes['name'] ?? '',
+        target: r.attributes['target'],
+        maxLimit: r.attributes['max-limit'],
+        limitAt: r.attributes['limit-at'],
+        burstLimit: r.attributes['burst-limit'],
+        burstThreshold: r.attributes['burst-threshold'],
+        burstTime: r.attributes['burst-time'],
+        bytes: r.attributes['bytes'],
+        packets: r.attributes['packets'],
+        rate: r.attributes['rate'],
+        disabled: r.attributes['disabled'] === 'true',
+        comment: r.attributes['comment'],
+      }));
+  }
+
   async listSchedulers(): Promise<RouterSchedulerItem[]> {
     await this.connect();
     const responses = await this.executeCommand(['/system/scheduler/print']);

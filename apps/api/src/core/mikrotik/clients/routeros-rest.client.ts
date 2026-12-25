@@ -1397,6 +1397,26 @@ export class RouterOsRestClient implements IMikrotikClient {
     }));
   }
 
+  async listSimpleQueues(): Promise<import('../interfaces/mikrotik-client.interface').RouterSimpleQueueItem[]> {
+    await this.connect();
+    const items = await this.request<any>('/queue/simple', { method: 'GET' });
+    return this.toArray<any>(items).map((r) => ({
+      id: r['.id'],
+      name: r['name'] ?? '',
+      target: r['target'],
+      maxLimit: r['max-limit'],
+      limitAt: r['limit-at'],
+      burstLimit: r['burst-limit'],
+      burstThreshold: r['burst-threshold'],
+      burstTime: r['burst-time'],
+      bytes: r['bytes'],
+      packets: r['packets'],
+      rate: r['rate'],
+      disabled: r['disabled'] === true || r['disabled'] === 'true',
+      comment: r['comment'],
+    }));
+  }
+
   async listSchedulers(): Promise<RouterSchedulerItem[]> {
     await this.connect();
     const items = await this.request<any>('/system/scheduler', { method: 'GET' });

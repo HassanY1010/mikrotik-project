@@ -102,37 +102,30 @@ describe('HotspotService', () => {
       );
     });
 
-    it('should return profiles list from database', async () => {
-      const mockProfiles = [
-        {
-          id: 'prof-1',
-          name: '1hour',
-          displayName: '1hour',
-          price: 0,
-          rateLimit: '2M/2M',
-          dataLimitBytes: null,
-          dataLimitGb: null,
-        },
-        {
-          id: 'prof-2',
-          name: 'default',
-          displayName: 'default',
-          price: 0,
-          rateLimit: null,
-          dataLimitBytes: null,
-          dataLimitGb: null,
-        },
-      ];
+    it('should return profiles list from RouterOS enriched with DB metadata', async () => {
+      mockClient.listHotspotProfiles.mockResolvedValueOnce([
+        { id: '*1', name: '1hour', rateLimit: '2M/2M', sharedUsers: 1 },
+        { id: '*2', name: 'default', rateLimit: null, sharedUsers: 1 },
+      ]);
       prisma.hotspotProfile.findMany.mockResolvedValue([
         { id: 'prof-1', name: '1hour', rateLimit: '2M/2M' },
         { id: 'prof-2', name: 'default', rateLimit: null },
       ]);
 
       const result = await service.listProfiles(mockTenantId, mockDeviceId);
-      expect(result).toEqual(mockProfiles);
+      expect(result).toHaveLength(2);
+      expect(result[0]).toMatchObject({
+        id: 'prof-1',
+        name: '1hour',
+        displayName: '1hour',
+        price: 0,
+        rateLimit: '2M/2M',
+        dataLimitBytes: null,
+        dataLimitGb: null,
+        source: 'ROUTER_AND_DB',
+      });
       expect(prisma.hotspotProfile.findMany).toHaveBeenCalledWith({
         where: { tenantId: mockTenantId, deviceId: mockDeviceId },
-        orderBy: { name: 'asc' },
       });
     });
   });

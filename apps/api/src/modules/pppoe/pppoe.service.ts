@@ -253,7 +253,36 @@ export class PppoeService {
   ): Promise<PppoeProfileResponseDto[]> {
     const device = await this.assertDeviceOwnership(tenantId, deviceId);
 
-    const profiles = await this.prisma.pppoeProfile.findMany({
+    let routerProfiles: any[] = [];
+    try {
+      if (!this.mikrotikClientFactory) {
+        throw new Error('MikrotikClientFactory not configured');
+      }
+      const client = await this.mikrotikClientFactory.getClient({
+        id: device.id,
+        name: device.name,
+        host: device.host,
+        apiPort: device.apiPort,
+        restPort: device.restPort,
+        useSsl: device.useSsl,
+        username: device.username,
+        passwordEncrypted: device.passwordEncrypted,
+        iv: device.iv,
+        authTag: device.authTag,
+        rosVersion: device.rosVersion,
+      });
+      if (!client.listPppProfiles) {
+        throw new Error('RouterOS client does not support listPppProfiles');
+      }
+      routerProfiles = await client.listPppProfiles();
+    } catch (err: any) {
+      throw new BadGatewayException({
+        code: 'ROUTER_UNREACHABLE',
+        message: `Failed to fetch live PPPoE profiles from router ${device.name}: ${err?.message || 'Connection error'}`,
+      });
+    }
+
+    const dbProfiles = await this.prisma.pppoeProfile.findMany({
       where: {
         deviceId: device.id,
         tenantId: device.tenantId,
@@ -263,10 +292,227 @@ export class PppoeService {
           select: { accounts: true },
         },
       },
-      orderBy: { createdAt: 'desc' },
     });
+    const dbByName = new Map(dbProfiles.map((p) => [p.name, p]));
 
-    return profiles.map((p) => this.mapProfileToDto(p, p._count?.accounts));
+    return routerProfiles.map((rp) => {
+      const name = (rp.name || '').toString();
+      const dbp = dbByName.get(name);
+      if (dbp) {
+        return this.mapProfileToDto(
+          {
+            ...dbp,
+            rateLimit: rp.rateLimit ?? rp['rate-limit'] ?? dbp.rateLimit,
+            localAddress: rp.localAddress ?? rp['local-address'] ?? dbp.localAddress,
+            remoteAddress: rp.remoteAddress ?? rp['remote-address'] ?? dbp.remoteAddress,
+          },
+          dbp._count?.accounts,
+        );
+      }
+      return {
+        id: `router:${rp.id ?? name}`,
+        tenantId: device.tenantId,
+        deviceId: device.id,
+        name,
+        displayName: name,
+        rateLimit: rp.rateLimit ?? rp['rate-limit'] ?? null,
+        localAddress: rp.localAddress ?? rp['local-address'] ?? null,
+        remoteAddress: rp.remoteAddress ?? rp['remote-address'] ?? null,
+        dnsServer: rp.dnsServer ?? rp['dns-server'] ?? null,
+        onlyOne: rp.onlyOne ?? rp['only-one'] ?? 'default',
+        sessionTimeout: rp.sessionTimeout ?? rp['session-timeout'] ?? null,
+        monthlyPrice: 0,
+        validityDays: 30,
+        description: null,
+        isDefault: name === 'default' || name === 'default-encryption',
+        syncStatus: 'ROUTER_ONLY' as any,
+        lastSyncedAt: new Date().toISOString(),
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        accountsCount: 0,
+      } as unknown as PppoeProfileResponseDto;
+    });
+  }
+
+  /**
+   * Executes a PPPoE Profile or Account write directly on RouterOS and performs
+   * mandatory post-write read-back verification before returning.
+   */
+  async verifyPppoeProfileOnRouter(
+    device: MikroTikDevice,
+    name: string,
+    expectExists: boolean,
+    expectedFields?: {
+      rateLimit?: string | null;
+      localAddress?: string | null;
+      remoteAddress?: string | null;
+    },
+  ): Promise<void> {
+    if (!this.mikrotikClientFactory) {
+      throw new BadGatewayException({
+        code: 'ROUTER_UNREACHABLE',
+        message: 'MikrotikClientFactory not configured',
+      });
+    }
+    const client = await this.mikrotikClientFactory.getClient({
+      id: device.id,
+      name: device.name,
+      host: device.host,
+      apiPort: device.apiPort,
+      restPort: device.restPort,
+      useSsl: device.useSsl,
+      username: device.username,
+      passwordEncrypted: device.passwordEncrypted,
+      iv: device.iv,
+      authTag: device.authTag,
+      rosVersion: device.rosVersion,
+    });
+    if (!client.listPppProfiles) {
+      throw new BadGatewayException({
+        code: 'ROUTER_UNREACHABLE',
+        message: 'RouterOS client does not support listPppProfiles',
+      });
+    }
+    let profiles: any[] = [];
+    try {
+      profiles = await client.listPppProfiles();
+    } catch (err: any) {
+      throw new BadGatewayException({
+        code: 'ROUTER_UNREACHABLE',
+        message: `RouterOS read-back failed on ${device.name}: ${err?.message || 'Connection error'}`,
+      });
+    }
+    const found = profiles.find((p) => p.name === name);
+    if (expectExists && !found) {
+      throw new BadGatewayException({
+        code: 'ROUTER_VERIFICATION_FAILED',
+        message: `PPPoE profile "${name}" was not found on router ${device.name} after write`,
+      });
+    }
+    if (!expectExists && found) {
+      throw new BadGatewayException({
+        code: 'ROUTER_VERIFICATION_FAILED',
+        message: `PPPoE profile "${name}" still exists on router ${device.name} after delete`,
+      });
+    }
+    if (expectExists && found && expectedFields) {
+      if (expectedFields.rateLimit !== undefined) {
+        const actual = found.rateLimit ?? (found as any)['rate-limit'] ?? null;
+        if (actual !== expectedFields.rateLimit) {
+          throw new BadGatewayException({
+            code: 'ROUTER_VERIFICATION_FAILED',
+            message: `PPPoE profile "${name}" rateLimit mismatch: expected ${expectedFields.rateLimit}, got ${actual}`,
+          });
+        }
+      }
+      if (expectedFields.localAddress !== undefined) {
+        const actual = found.localAddress ?? (found as any)['local-address'] ?? null;
+        if (actual !== expectedFields.localAddress) {
+          throw new BadGatewayException({
+            code: 'ROUTER_VERIFICATION_FAILED',
+            message: `PPPoE profile "${name}" localAddress mismatch: expected ${expectedFields.localAddress}, got ${actual}`,
+          });
+        }
+      }
+      if (expectedFields.remoteAddress !== undefined) {
+        const actual = found.remoteAddress ?? (found as any)['remote-address'] ?? null;
+        if (actual !== expectedFields.remoteAddress) {
+          throw new BadGatewayException({
+            code: 'ROUTER_VERIFICATION_FAILED',
+            message: `PPPoE profile "${name}" remoteAddress mismatch: expected ${expectedFields.remoteAddress}, got ${actual}`,
+          });
+        }
+      }
+    }
+  }
+
+  async verifyPppoeAccountOnRouter(
+    device: MikroTikDevice,
+    username: string,
+    expectExists: boolean,
+    expectedDisabled?: boolean,
+    expectedFields?: {
+      profile?: string | null;
+      service?: string | null;
+      comment?: string | null;
+    },
+  ): Promise<void> {
+    if (!this.mikrotikClientFactory) {
+      throw new BadGatewayException({
+        code: 'ROUTER_UNREACHABLE',
+        message: 'MikrotikClientFactory not configured',
+      });
+    }
+    const client = await this.mikrotikClientFactory.getClient({
+      id: device.id,
+      name: device.name,
+      host: device.host,
+      apiPort: device.apiPort,
+      restPort: device.restPort,
+      useSsl: device.useSsl,
+      username: device.username,
+      passwordEncrypted: device.passwordEncrypted,
+      iv: device.iv,
+      authTag: device.authTag,
+      rosVersion: device.rosVersion,
+    });
+    if (!client.listPppSecrets) {
+      throw new BadGatewayException({
+        code: 'ROUTER_UNREACHABLE',
+        message: 'RouterOS client does not support listPppSecrets',
+      });
+    }
+    let secrets: any[] = [];
+    try {
+      secrets = await client.listPppSecrets();
+    } catch (err: any) {
+      throw new BadGatewayException({
+        code: 'ROUTER_UNREACHABLE',
+        message: `RouterOS read-back failed on ${device.name}: ${err?.message || 'Connection error'}`,
+      });
+    }
+    const found = secrets.find((s) => s.name === username);
+    if (expectExists && !found) {
+      throw new BadGatewayException({
+        code: 'ROUTER_VERIFICATION_FAILED',
+        message: `PPPoE account "${username}" was not found on router ${device.name} after write`,
+      });
+    }
+    if (!expectExists && found) {
+      throw new BadGatewayException({
+        code: 'ROUTER_VERIFICATION_FAILED',
+        message: `PPPoE account "${username}" still exists on router ${device.name} after delete`,
+      });
+    }
+    if (expectExists && found && expectedDisabled !== undefined) {
+      const actualDisabled = found.disabled === true || (found.disabled as any) === 'true';
+      if (actualDisabled !== expectedDisabled) {
+        throw new BadGatewayException({
+          code: 'ROUTER_VERIFICATION_FAILED',
+          message: `PPPoE account "${username}" disabled state mismatch on router ${device.name}: expected ${expectedDisabled}, got ${actualDisabled}`,
+        });
+      }
+    }
+    if (expectExists && found && expectedFields) {
+      if (expectedFields.profile !== undefined && found.profile !== expectedFields.profile) {
+        throw new BadGatewayException({
+          code: 'ROUTER_VERIFICATION_FAILED',
+          message: `PPPoE account "${username}" profile mismatch: expected ${expectedFields.profile}, got ${found.profile}`,
+        });
+      }
+      if (expectedFields.service !== undefined && found.service !== expectedFields.service) {
+        throw new BadGatewayException({
+          code: 'ROUTER_VERIFICATION_FAILED',
+          message: `PPPoE account "${username}" service mismatch: expected ${expectedFields.service}, got ${found.service}`,
+        });
+      }
+      if (expectedFields.comment !== undefined && found.comment !== expectedFields.comment) {
+        throw new BadGatewayException({
+          code: 'ROUTER_VERIFICATION_FAILED',
+          message: `PPPoE account "${username}" comment mismatch: expected ${expectedFields.comment}, got ${found.comment}`,
+        });
+      }
+    }
   }
 
   /**
@@ -868,85 +1114,106 @@ export class PppoeService {
 
     const page = Math.max(1, Number(query.page) || 1);
     const limit = Math.min(100, Math.max(1, Number(query.limit) || 20));
-    const skip = (page - 1) * limit;
 
-    const where: any = {
-      deviceId: device.id,
-      tenantId: device.tenantId,
-    };
-
-    if (query.status) {
-      where.status = query.status;
-    }
-
-    if (query.profileId) {
-      where.profileId = query.profileId;
-    }
-
-    if (query.search && query.search.trim() !== '') {
-      const s = query.search.trim();
-      where.OR = [
-        { username: { contains: s, mode: 'insensitive' } },
-        { customerName: { contains: s, mode: 'insensitive' } },
-        { customerPhone: { contains: s, mode: 'insensitive' } },
-      ];
-    }
-
+    let routerSecrets: any[] = [];
     try {
-      const [total, accounts] = await Promise.all([
-        this.prisma.pppoeAccount.count({ where }),
-        this.prisma.pppoeAccount.findMany({
-          where,
-          include: {
-            profile: {
-              select: { name: true },
-            },
+      if (!this.mikrotikClientFactory) {
+        throw new Error('MikrotikClientFactory not configured');
+      }
+      const client = await this.mikrotikClientFactory.getClient({
+        id: device.id,
+        name: device.name,
+        host: device.host,
+        apiPort: device.apiPort,
+        restPort: device.restPort,
+        useSsl: device.useSsl,
+        username: device.username,
+        passwordEncrypted: device.passwordEncrypted,
+        iv: device.iv,
+        authTag: device.authTag,
+        rosVersion: device.rosVersion,
+      });
+      if (!client.listPppSecrets) {
+        throw new Error('RouterOS client does not support listPppSecrets');
+      }
+      routerSecrets = await client.listPppSecrets();
+    } catch (err: any) {
+      throw new BadGatewayException({
+        code: 'ROUTER_UNREACHABLE',
+        message: `Failed to fetch live PPPoE accounts from router ${device.name}: ${err?.message || 'Connection error'}`,
+      });
+    }
+
+    const dbAccounts = await this.prisma.pppoeAccount.findMany({
+      where: {
+        deviceId: device.id,
+        tenantId: device.tenantId,
+      },
+      include: {
+        profile: { select: { name: true } },
+      },
+    });
+    const dbByUsername = new Map(dbAccounts.map((a) => [a.username, a]));
+
+    let mapped: PppoeAccountResponseDto[] = routerSecrets.map((rs) => {
+      const username = (rs.name || '').toString();
+      const dba = dbByUsername.get(username);
+      const isDisabled = rs.disabled === true || rs.disabled === 'true';
+      const liveStatus = isDisabled ? PppoeAccountStatus.DISABLED : PppoeAccountStatus.ACTIVE;
+
+      if (dba) {
+        return this.mapAccountToDto(
+          {
+            ...dba,
+            status: liveStatus,
           },
-          orderBy: { createdAt: 'desc' },
-          skip,
-          take: limit,
-        }),
-      ]);
+          dba.profile?.name,
+        );
+      }
 
       return {
-        data: accounts.map((a) => this.mapAccountToDto(a, a.profile?.name)),
-        meta: {
-          total,
-          page,
-          limit,
-          totalPages: Math.ceil(total / limit) || 1,
-        },
-      };
-    } catch (err: any) {
-      if (this.isTableMissingError(err)) {
-        this.logger.warn(`pppoeAccount table missing; returning resilient in-memory accounts for device ${deviceId}`);
-        const key = `${device.tenantId}:${device.id}`;
-        let accounts = this.memoryAccounts.get(key) || [];
-        if (query.status) accounts = accounts.filter((a) => a.status === query.status);
-        if (query.profileId) accounts = accounts.filter((a) => a.profileId === query.profileId);
-        if (query.search && query.search.trim() !== '') {
-          const s = query.search.trim().toLowerCase();
-          accounts = accounts.filter(
-            (a) =>
-              (a.username || '').toLowerCase().includes(s) ||
-              (a.customerName || '').toLowerCase().includes(s) ||
-              (a.customerPhone || '').toLowerCase().includes(s),
-          );
-        }
-        const total = accounts.length;
-        const paged = accounts.slice(skip, skip + limit);
-        return {
-          data: paged.map((a) => this.mapAccountToDto(a, a.profile?.name)),
-          meta: {
-            total,
-            page,
-            limit,
-            totalPages: Math.ceil(total / limit) || 1,
-          },
-        };
-      }
-      throw err;
+        id: `router:${rs.id ?? username}`,
+        tenantId: device.tenantId,
+        deviceId: device.id,
+        profileId: null,
+        profileName: rs.profile ?? null,
+        username,
+        customerName: null,
+        customerPhone: null,
+        status: liveStatus,
+        syncStatus: 'ROUTER_ONLY' as any,
+        lastSyncedAt: new Date().toISOString(),
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      } as unknown as PppoeAccountResponseDto;
+    });
+
+    if (query.status) {
+      mapped = mapped.filter((a) => a.status === query.status);
     }
+    if (query.profileId) {
+      mapped = mapped.filter(
+        (a) => a.profileId === query.profileId || (a as any).profileName === query.profileId,
+      );
+    }
+    if (query.search && query.search.trim() !== '') {
+      const s = query.search.trim().toLowerCase();
+      mapped = mapped.filter(
+        (a) =>
+          a.username.toLowerCase().includes(s) ||
+          (a.customerName ?? '').toLowerCase().includes(s) ||
+          (a.customerPhone ?? '').toLowerCase().includes(s),
+      );
+    }
+
+    const total = mapped.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const paged = mapped.slice((page - 1) * limit, page * limit);
+
+    return {
+      data: paged,
+      meta: { total, page, limit, totalPages },
+    };
   }
 
   /**
