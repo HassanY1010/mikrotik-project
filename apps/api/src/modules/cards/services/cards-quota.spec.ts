@@ -623,7 +623,13 @@ describe('SaaS Card Quotas & Synchronization Integrity (Phase 1)', () => {
       routerUsersStore.push({ id: '*2', name: '99002', profile: '1Hour', disabled: false });
       mockClient.createHotspotUser.mockImplementation(async (payload: any) => {
         if (payload.name === '99001') {
-          routerUsersStore.push({ id: '*1', name: '99001', profile: payload.profile || '1Hour' });
+          routerUsersStore.push({
+            id: '*1',
+            name: '99001',
+            profile: payload.profile || '1Hour',
+            limitUptime: payload.limitUptime,
+            limitBytesTotal: payload.limitBytesTotal,
+          });
           return '*1';
         }
         throw new Error('failure: already have user with this name');

@@ -89,5 +89,121 @@ describe('RouterOS v6 & v7 Hotspot User Clear Semantics', () => {
         body: JSON.stringify({ '.id': '*2B', 'value-name': 'limit-bytes-total' }),
       });
     });
+
+    it('sends PUT /ip/hotspot/user with limit-uptime=4h and limit-bytes-total=524288000 on createHotspotUser', async () => {
+      const client = new RouterOsRestClient({
+        host: '192.168.88.1',
+        port: 443,
+        useSsl: true,
+        username: 'admin',
+        password: 'password',
+      });
+
+      const reqSpy = jest.spyOn(client as any, 'request').mockResolvedValue({ ret: '*3C' });
+
+      await client.createHotspotUser({
+        name: 'card-v7',
+        password: '123',
+        profile: 'default',
+        limitUptime: '4h',
+        limitBytesTotal: 524288000,
+      });
+
+      expect(reqSpy).toHaveBeenCalledWith('/ip/hotspot/user', {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: 'card-v7',
+          password: '123',
+          profile: 'default',
+          'limit-uptime': '4h',
+          'limit-bytes-total': '524288000',
+        }),
+      });
+    });
+
+    it('omits limit-uptime and limit-bytes-total on createHotspotUser when OPEN (undefined)', async () => {
+      const client = new RouterOsRestClient({
+        host: '192.168.88.1',
+        port: 443,
+        useSsl: true,
+        username: 'admin',
+        password: 'password',
+      });
+
+      const reqSpy = jest.spyOn(client as any, 'request').mockResolvedValue({ ret: '*3D' });
+
+      await client.createHotspotUser({
+        name: 'card-v7-open',
+        profile: 'default',
+      });
+
+      expect(reqSpy).toHaveBeenCalledWith('/ip/hotspot/user', {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: 'card-v7-open',
+          profile: 'default',
+        }),
+      });
+    });
+  });
+
+  describe('RouterOsApiClient (v6 API) createHotspotUser', () => {
+    it('sends /ip/hotspot/user/add with =limit-uptime=4h and =limit-bytes-total=524288000', async () => {
+      const client = new RouterOsApiClient({
+        host: '192.168.88.1',
+        port: 8728,
+        useSsl: false,
+        username: 'admin',
+        password: 'password',
+      });
+
+      jest.spyOn(client as any, 'connect').mockResolvedValue(undefined);
+      const execSpy = jest
+        .spyOn(client as any, 'executeCommand')
+        .mockResolvedValue([{ type: '!done', attributes: { ret: '*1C' } }]);
+
+      await client.createHotspotUser({
+        name: 'card-v6',
+        password: '123',
+        profile: 'default',
+        limitUptime: '4h',
+        limitBytesTotal: 524288000,
+      });
+
+      expect(execSpy).toHaveBeenCalledWith([
+        '/ip/hotspot/user/add',
+        '=name=card-v6',
+        '=password=123',
+        '=profile=default',
+        '=limit-uptime=4h',
+        '=limit-bytes-total=524288000',
+      ]);
+    });
+
+    it('omits =limit-uptime and =limit-bytes-total on createHotspotUser when OPEN (undefined)', async () => {
+      const client = new RouterOsApiClient({
+        host: '192.168.88.1',
+        port: 8728,
+        useSsl: false,
+        username: 'admin',
+        password: 'password',
+      });
+
+      jest.spyOn(client as any, 'connect').mockResolvedValue(undefined);
+      const execSpy = jest
+        .spyOn(client as any, 'executeCommand')
+        .mockResolvedValue([{ type: '!done', attributes: { ret: '*1D' } }]);
+
+      await client.createHotspotUser({
+        name: 'card-v6-open',
+        profile: 'default',
+      });
+
+      expect(execSpy).toHaveBeenCalledWith([
+        '/ip/hotspot/user/add',
+        '=name=card-v6-open',
+        '=profile=default',
+      ]);
+    });
   });
 });

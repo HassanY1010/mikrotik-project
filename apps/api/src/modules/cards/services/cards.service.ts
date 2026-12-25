@@ -1289,14 +1289,19 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
         this.logger.warn(`Could not sync card ${card.username}: ${msg}`);
         failedCount++;
         failedCardIds.push(card.id);
-        await this.prisma.card.update({
-          where: { id: card.id },
-          data: {
-            verificationStatus: 'SYNC_FAILED',
-            syncStatus: SyncStatus.FAILED,
-            syncError: msg.slice(0, 500),
-          },
-        }).catch(() => {});
+        try {
+          await this.prisma.card.update({
+            where: { id: card.id },
+            data: {
+              verificationStatus: 'SYNC_FAILED',
+              syncStatus: SyncStatus.FAILED,
+              syncError: msg.slice(0, 500),
+            },
+          });
+        } catch (dbErr) {
+          const dbMsg = dbErr instanceof Error ? dbErr.message : String(dbErr);
+          this.logger.warn(`Failed to persist SYNC_FAILED status for card ${card.id}: ${dbMsg}`);
+        }
       }
     }
 
@@ -2107,8 +2112,8 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
     const parsedRates = parseRateLimit(rawRateLimit);
     const profileDataLimit = card.profile?.dataLimitBytes ? Number(card.profile.dataLimitBytes) : null;
     const cardDataLimit = card.dataLimitBytes ? Number(card.dataLimitBytes) : null;
-    const effectiveDataLimitBytes = cardDataLimit ?? profileDataLimit ?? null;
-    const effectiveTimeLimit = card.timeLimit ?? card.profile?.sessionTimeout ?? null;
+    const effectiveDataLimitBytes = cardDataLimit ?? null;
+    const effectiveTimeLimit = card.timeLimit ?? null;
     const isCustomQuota = Boolean(
       cardDataLimit != null && profileDataLimit != null && cardDataLimit !== profileDataLimit,
     );

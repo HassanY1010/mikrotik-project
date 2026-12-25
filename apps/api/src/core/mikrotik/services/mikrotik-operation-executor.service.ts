@@ -652,6 +652,61 @@ export class MikrotikOperationExecutorService {
   /**
    * Creates a Hotspot User (voucher/card) on MikroTik with Read-After-Write verification.
    */
+  /**
+   * Normalizes RouterOS duration strings (e.g., "4h", "10m", "7d", "04:00:00", "1d04:00:00")
+   * into total seconds for accurate comparison. Returns null for OPEN/unlimited/empty,
+   * or undefined if the format is unrecognized.
+   */
+  private normalizeDurationToSeconds(value?: string | null): number | null | undefined {
+    if (value === undefined || value === null) return null;
+    const trimmed = value.trim().toLowerCase();
+    if (trimmed === '' || trimmed === 'none' || trimmed === 'unlimited' || trimmed === '0' || trimmed === '00:00:00') {
+      return null;
+    }
+
+    // Match combined RouterOS format like "1w2d04:30:00" or "4h" or "10m" or "04:00:00"
+    let totalSeconds = 0;
+    let remaining = trimmed;
+
+    const unitRegex = /(\d+)\s*(w|d|h|m|s)/g;
+    let matchedAny = false;
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    const multipliers: Record<string, number> = {
+      w: 604800,
+      d: 86400,
+      h: 3600,
+      m: 60,
+      s: 1,
+    };
+
+    while ((match = unitRegex.exec(remaining)) !== null) {
+      matchedAny = true;
+      totalSeconds += parseInt(match[1], 10) * multipliers[match[2]];
+      lastIndex = unitRegex.lastIndex;
+    }
+
+    const tail = remaining.slice(lastIndex).trim();
+    if (tail.length > 0) {
+      const hmsMatch = /^(\d{1,2}):(\d{2}):(\d{2})$/.exec(tail);
+      if (hmsMatch) {
+        matchedAny = true;
+        totalSeconds +=
+          parseInt(hmsMatch[1], 10) * 3600 +
+          parseInt(hmsMatch[2], 10) * 60 +
+          parseInt(hmsMatch[3], 10);
+      } else {
+        return undefined;
+      }
+    }
+
+    if (!matchedAny) return undefined;
+    return totalSeconds > 0 ? totalSeconds : null;
+  }
+
+  /**
+   * Creates a Hotspot User on MikroTik with Idempotency and Read-After-Write verification.
+   */
   async executeHotspotUserCreate(
     deviceConfig: DeviceConnectionConfig,
     payload: {
@@ -665,6 +720,8 @@ export class MikrotikOperationExecutorService {
     },
     persistFn?: (user: HotspotUserItem) => Promise<void>,
   ): Promise<OperationResult<HotspotUserItem>> {
+    let existingUserFound = false;
+
     return this.executeCustom<HotspotUserItem, unknown>({
       deviceConfig,
       operationType: 'CREATE',
@@ -676,20 +733,52 @@ export class MikrotikOperationExecutorService {
           ? await client.getHotspotUser(payload.name)
           : (await client.listHotspotUsers()).find((u) => u.name === payload.name) ?? null;
         if (existing) {
-          // Check if profile and limits match
-          if (existing.profile === payload.profile) {
+          const expectedUptime = this.normalizeDurationToSeconds(payload.limitUptime);
+          const actualUptime = this.normalizeDurationToSeconds(existing.limitUptime);
+          const uptimeMatches =
+            expectedUptime !== undefined &&
+            actualUptime !== undefined &&
+            expectedUptime === actualUptime;
+
+          const expectedBytes =
+            payload.limitBytesTotal !== undefined && payload.limitBytesTotal > 0
+              ? payload.limitBytesTotal
+              : null;
+          const actualBytes =
+            existing.limitBytesTotal !== undefined && existing.limitBytesTotal > 0
+              ? existing.limitBytesTotal
+              : null;
+          const bytesMatch = expectedBytes === actualBytes;
+
+          if (existing.profile !== payload.profile) {
+            return {
+              canExecute: false,
+              reason: `Hotspot user "${payload.name}" already exists on router with profile "${existing.profile}"`,
+              reasonArabic: `المستخدم "${payload.name}" موجود مسبقاً على الراوتر مع بروفايل مختلف`,
+            };
+          }
+
+          if (uptimeMatches && bytesMatch) {
             return { canExecute: false, alreadyCompliant: true, existingItem: existing };
           }
-          return {
-            canExecute: false,
-            reason: `Hotspot user "${payload.name}" already exists on router with profile "${existing.profile}"`,
-            reasonArabic: `المستخدم "${payload.name}" موجود مسبقاً على الراوتر مع بروفايل مختلف`,
-          };
+
+          // User exists with matching profile but different limits: update in-place instead of skipping or deleting
+          existingUserFound = true;
+          return { canExecute: true, existingItem: existing };
         }
         return { canExecute: true };
       },
 
       execute: async (client) => {
+        if (existingUserFound && typeof client.updateHotspotUser === 'function') {
+          return client.updateHotspotUser(payload.name, {
+            profile: payload.profile,
+            limitUptime: (payload.limitUptime ?? null) as unknown as string,
+            limitBytesTotal: (payload.limitBytesTotal ?? null) as unknown as number,
+            ...(payload.comment !== undefined ? { comment: payload.comment } : {}),
+            ...(payload.disabled !== undefined ? { disabled: payload.disabled } : {}),
+          });
+        }
         return client.createHotspotUser(payload);
       },
 
@@ -711,6 +800,33 @@ export class MikrotikOperationExecutorService {
             reasonArabic: `عدم تطابق البروفايل للمستخدم "${payload.name}" على الراوتر بعد الإنشاء`,
           };
         }
+
+        const expectedUptime = this.normalizeDurationToSeconds(payload.limitUptime);
+        const actualUptime = this.normalizeDurationToSeconds(user.limitUptime);
+        if (expectedUptime === undefined || actualUptime === undefined || expectedUptime !== actualUptime) {
+          return {
+            verified: false,
+            reason: `limit-uptime mismatch on router for "${payload.name}": expected "${payload.limitUptime ?? 'OPEN'}", found "${user.limitUptime ?? 'OPEN'}"`,
+            reasonArabic: `عدم تطابق مدة الصلاحية (limit-uptime) للمستخدم "${payload.name}" على الراوتر: المطلوب "${payload.limitUptime ?? 'مفتوح'}"، الموجود "${user.limitUptime ?? 'مفتوح'}"`,
+          };
+        }
+
+        const expectedBytes =
+          payload.limitBytesTotal !== undefined && payload.limitBytesTotal > 0
+            ? payload.limitBytesTotal
+            : null;
+        const actualBytes =
+          user.limitBytesTotal !== undefined && user.limitBytesTotal > 0
+            ? user.limitBytesTotal
+            : null;
+        if (expectedBytes !== actualBytes) {
+          return {
+            verified: false,
+            reason: `limit-bytes-total mismatch on router for "${payload.name}": expected "${expectedBytes ?? 'OPEN'}", found "${actualBytes ?? 'OPEN'}"`,
+            reasonArabic: `عدم تطابق سعة البيانات (limit-bytes-total) للمستخدم "${payload.name}" على الراوتر`,
+          };
+        }
+
         return { verified: true, actualItem: user };
       },
 

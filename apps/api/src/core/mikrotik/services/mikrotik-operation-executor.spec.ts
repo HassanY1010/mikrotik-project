@@ -227,6 +227,76 @@ describe('MikrotikOperationExecutorService', () => {
       // Rollback delete must be called
       expect(mockClient.deleteHotspotUser).toHaveBeenCalledWith('voucher101');
     });
+
+    it('updates existing user in-place when profile matches but limitUptime is Unlimited instead of 4h', async () => {
+      const existingUser = { id: '*1', name: 'voucher101', profile: '1hour' };
+      const updatedUser = { id: '*1', name: 'voucher101', profile: '1hour', limitUptime: '04:00:00' };
+
+      mockClient.getHotspotUser.mockResolvedValueOnce(existingUser);
+      mockClient.updateHotspotUser.mockResolvedValueOnce(undefined);
+      mockClient.getHotspotUser.mockResolvedValueOnce(updatedUser);
+
+      const result = await service.executeHotspotUserCreate(
+        sampleDeviceConfig,
+        { name: 'voucher101', profile: '1hour', limitUptime: '4h' },
+      );
+
+      expect(result.status).toBe(OperationExecutionStatus.SUCCESS);
+      expect(mockClient.createHotspotUser).not.toHaveBeenCalled();
+      expect(mockClient.updateHotspotUser).toHaveBeenCalledWith('voucher101', expect.objectContaining({
+        profile: '1hour',
+        limitUptime: '4h',
+        limitBytesTotal: null,
+      }));
+    });
+
+    it('treats existing user with 04:00:00 as idempotent match for 4h', async () => {
+      const existingUser = { id: '*1', name: 'voucher101', profile: '1hour', limitUptime: '04:00:00' };
+      mockClient.getHotspotUser.mockResolvedValueOnce(existingUser);
+
+      const result = await service.executeHotspotUserCreate(
+        sampleDeviceConfig,
+        { name: 'voucher101', profile: '1hour', limitUptime: '4h' },
+      );
+
+      expect(result.status).toBe(OperationExecutionStatus.SUCCESS);
+      expect(mockClient.createHotspotUser).not.toHaveBeenCalled();
+      expect(mockClient.updateHotspotUser).not.toHaveBeenCalled();
+    });
+
+    it('fails verification when router returns Unlimited despite 4h requested', async () => {
+      mockClient.getHotspotUser.mockResolvedValueOnce(null);
+      mockClient.createHotspotUser.mockResolvedValueOnce('*1');
+      mockClient.getHotspotUser.mockResolvedValueOnce({ id: '*1', name: 'voucher101', profile: '1hour' });
+
+      const result = await service.executeHotspotUserCreate(
+        sampleDeviceConfig,
+        { name: 'voucher101', profile: '1hour', limitUptime: '4h' },
+      );
+
+      expect(result.status).toBe(OperationExecutionStatus.FAILED);
+      expect(result.error).toContain('limit-uptime mismatch');
+    });
+
+    it('fails verification when router returns mismatched limitBytesTotal', async () => {
+      mockClient.getHotspotUser.mockResolvedValueOnce(null);
+      mockClient.createHotspotUser.mockResolvedValueOnce('*1');
+      mockClient.getHotspotUser.mockResolvedValueOnce({
+        id: '*1',
+        name: 'voucher101',
+        profile: '1hour',
+        limitUptime: '4h',
+        limitBytesTotal: 1000,
+      });
+
+      const result = await service.executeHotspotUserCreate(
+        sampleDeviceConfig,
+        { name: 'voucher101', profile: '1hour', limitUptime: '4h', limitBytesTotal: 524288000 },
+      );
+
+      expect(result.status).toBe(OperationExecutionStatus.FAILED);
+      expect(result.error).toContain('limit-bytes-total mismatch');
+    });
   });
 
   describe('Hotspot User Deletion with Read-After-Write Verification', () => {
