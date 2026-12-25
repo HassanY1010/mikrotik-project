@@ -1435,6 +1435,221 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
     return this.quotasService.getTenantQuota(tenantId, new Date(), role);
   }
 
+  /**
+   * Router-First read path: MikroTik RouterOS is the authoritative source of truth
+   * for live hotspot users and operational state. PostgreSQL provides commercial
+   * enrichment (sales, invoices, serial numbers, pricing) only.
+   */
+  private async findAllCardsRouterFirst(
+    tenantId: string,
+    query: {
+      status?: string;
+      search?: string;
+      profileId?: string;
+      deviceId?: string;
+      batchId?: string;
+      limit?: number;
+      page?: number;
+    },
+  ) {
+    if (!query.deviceId) {
+      throw new BadRequestException({
+        code: 'DEVICE_ID_REQUIRED',
+        message: 'deviceId is required for Router-First card queries',
+      });
+    }
+
+    const device = await this.prisma.mikroTikDevice.findFirst({
+      where: { id: query.deviceId, tenantId, deletedAt: null },
+    });
+    if (!device) {
+      throw new NotFoundException({
+        code: 'DEVICE_NOT_FOUND',
+        message: `Device with ID ${query.deviceId} was not found for this tenant`,
+      });
+    }
+
+    let routerUsers: any[] = [];
+    let activeSessions: any[] = [];
+    try {
+      const client = await this.mikrotikClientFactory.getClient({
+        id: device.id,
+        name: device.name,
+        host: device.host,
+        apiPort: device.apiPort,
+        restPort: device.restPort,
+        useSsl: device.useSsl,
+        username: device.username,
+        passwordEncrypted: device.passwordEncrypted,
+        iv: device.iv,
+        authTag: device.authTag,
+        rosVersion: device.rosVersion,
+      });
+      routerUsers = await client.listHotspotUsers();
+      try {
+        activeSessions = await client.listActiveSessions();
+      } catch {
+        activeSessions = [];
+      }
+    } catch (err: any) {
+      throw new BadGatewayException({
+        code: 'ROUTER_UNREACHABLE',
+        message: `Failed to fetch live hotspot users from router ${device.name}: ${err?.message || 'Connection error'}`,
+      });
+    }
+
+    const activeUsernames = new Set(
+      activeSessions
+        .map((s) => (s.user || s.name || '').toString())
+        .filter((u) => u.length > 0),
+    );
+
+    const dbCards = await this.prisma.card.findMany({
+      where: { tenantId, deviceId: device.id },
+      include: {
+        profile: {
+          select: { id: true, name: true, rateLimit: true, sessionTimeout: true, dataLimitBytes: true },
+        },
+        batch: { select: { batchNumber: true } },
+        sales: {
+          select: { invoiceNumber: true, amount: true, paymentMethod: true, createdAt: true },
+          take: 1,
+          orderBy: { createdAt: 'desc' },
+        },
+      },
+    });
+    const dbByUsername = new Map<string, (typeof dbCards)[number]>();
+    for (const c of dbCards) {
+      if (c.username) dbByUsername.set(c.username, c);
+    }
+
+    let availableCount = 0;
+    let soldCount = 0;
+    let activeCount = 0;
+    let disabledCount = 0;
+
+    const enriched = routerUsers.map((u) => {
+      const username = (u.name || '').toString();
+      const dbCard = dbByUsername.get(username);
+      const isDisabled = u.disabled === true || u.disabled === 'true';
+      const bytesIn = Number(u.bytesIn ?? u['bytes-in'] ?? 0) || 0;
+      const bytesOut = Number(u.bytesOut ?? u['bytes-out'] ?? 0) || 0;
+      const uptime = (u.uptime || '').toString();
+      const isUsed =
+        activeUsernames.has(username) ||
+        bytesIn > 0 ||
+        bytesOut > 0 ||
+        (uptime.length > 0 && uptime !== '0s' && uptime !== '00:00:00');
+
+      const hasSale = Boolean(dbCard?.sales?.length) || dbCard?.status === CardStatus.SOLD;
+
+      let status: CardStatus = CardStatus.AVAILABLE;
+      let lifecycleStatus: 'NEW' | 'USED' | 'EXPIRED' | 'DISABLED' | 'SOLD' = 'NEW';
+      if (isDisabled) {
+        status = CardStatus.DISABLED;
+        lifecycleStatus = 'DISABLED';
+        disabledCount++;
+      } else if (isUsed) {
+        status = CardStatus.ACTIVE;
+        lifecycleStatus = 'USED';
+        activeCount++;
+      } else if (hasSale) {
+        status = CardStatus.SOLD;
+        lifecycleStatus = 'SOLD';
+        soldCount++;
+      } else {
+        status = CardStatus.AVAILABLE;
+        lifecycleStatus = 'NEW';
+        availableCount++;
+      }
+
+      return {
+        id: dbCard?.id ?? `router:${u.id ?? username}`,
+        serialNumber: dbCard?.serialNumber ?? username,
+        username,
+        pinCode: dbCard?.pinCode ?? null,
+        clearPassword: u.password ?? dbCard?.pinCode ?? username,
+        price: dbCard ? Number(dbCard.price) : 0,
+        status,
+        lifecycleStatus,
+        operationalStatus: isDisabled ? 'DISABLED' : isUsed ? 'USED' : 'IDLE',
+        commercialStatus: hasSale ? 'SOLD' : dbCard ? 'REGISTERED' : 'UNREGISTERED',
+        isOnline: activeUsernames.has(username),
+        source: dbCard ? 'ROUTER_AND_DB' : 'ROUTER_ONLY',
+        syncStatus: dbCard ? 'SYNCED' : 'ROUTER_ONLY',
+        validityDays: dbCard?.validityDays ?? null,
+        timeLimit: u.limitUptime ?? u['limit-uptime'] ?? dbCard?.timeLimit ?? null,
+        dataLimitBytes: u.limitBytesTotal
+          ? Number(u.limitBytesTotal)
+          : dbCard?.dataLimitBytes
+            ? Number(dbCard.dataLimitBytes)
+            : null,
+        soldAt: dbCard?.soldAt?.toISOString() ?? null,
+        activatedAt: dbCard?.activatedAt?.toISOString() ?? null,
+        expiresAt: dbCard?.expiresAt?.toISOString() ?? null,
+        createdAt: dbCard?.createdAt?.toISOString() ?? new Date().toISOString(),
+        batchNumber: dbCard?.batch?.batchNumber ?? null,
+        invoiceNumber: dbCard?.sales?.[0]?.invoiceNumber ?? null,
+        profile: dbCard?.profile
+          ? { id: dbCard.profile.id, name: u.profile || dbCard.profile.name }
+          : u.profile
+            ? { id: '', name: u.profile }
+            : null,
+        device: { id: device.id, name: device.name },
+      };
+    });
+
+    let filtered = enriched;
+    if (query.status && query.status !== 'ALL') {
+      const s = query.status.toUpperCase();
+      if (s === 'AVAILABLE') {
+        filtered = filtered.filter((c) => c.status === CardStatus.AVAILABLE);
+      } else if (s === 'SOLD') {
+        filtered = filtered.filter((c) => c.status === CardStatus.SOLD);
+      } else if (s === 'ACTIVE' || s === 'USED') {
+        filtered = filtered.filter((c) => c.status === CardStatus.ACTIVE);
+      } else if (s === 'DISABLED' || s === 'CANCELLED' || s === 'EXPIRED') {
+        filtered = filtered.filter((c) => c.status === CardStatus.DISABLED);
+      }
+    }
+    if (query.profileId) {
+      filtered = filtered.filter(
+        (c) => c.profile?.id === query.profileId || c.profile?.name === query.profileId,
+      );
+    }
+    if (query.search && query.search.trim().length > 0) {
+      const q = query.search.trim().toLowerCase();
+      filtered = filtered.filter(
+        (c) =>
+          c.username.toLowerCase().includes(q) ||
+          c.serialNumber.toLowerCase().includes(q) ||
+          (c.profile?.name ?? '').toLowerCase().includes(q),
+      );
+    }
+
+    const limit = query.limit ? Math.max(1, Math.min(200, Number(query.limit))) : 50;
+    const page = query.page ? Math.max(1, Number(query.page)) : 1;
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const paged = filtered.slice((page - 1) * limit, page * limit);
+
+    return {
+      data: paged,
+      total,
+      page,
+      limit,
+      totalPages,
+      source: 'router',
+      counts: {
+        totalInventory: routerUsers.length,
+        available: availableCount,
+        sold: soldCount,
+        active: activeCount,
+        disabled: disabledCount,
+      },
+    };
+  }
+
   async findAllCards(
     tenantId: string,
     query: {
@@ -1443,6 +1658,7 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
       profileId?: string;
       deviceId?: string;
       batchId?: string;
+      source?: string;
       limit?: number;
       page?: number;
     },
@@ -1455,6 +1671,10 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
         orderBy: { createdAt: 'asc' },
       });
       if (firstTenant) resolvedTenantId = firstTenant.id;
+    }
+
+    if (query.source === 'router') {
+      return this.findAllCardsRouterFirst(resolvedTenantId, query);
     }
 
     const where: Prisma.CardWhereInput = {

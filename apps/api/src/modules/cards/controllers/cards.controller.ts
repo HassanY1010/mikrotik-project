@@ -92,6 +92,7 @@ export class CardsController {
     @Query('profileId') profileId?: string,
     @Query('deviceId') deviceId?: string,
     @Query('batchId') batchId?: string,
+    @Query('source') source?: string,
     @Query('limit') limit?: number,
     @Query('page') page?: number,
   ) {
@@ -102,6 +103,7 @@ export class CardsController {
       profileId,
       deviceId,
       batchId,
+      source,
       limit,
       page,
     });

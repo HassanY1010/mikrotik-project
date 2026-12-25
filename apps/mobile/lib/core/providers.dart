@@ -768,7 +768,7 @@ class CachedProfilesNotifier extends Notifier<List<HotspotProfileModel>> {
     // 5. Update local cache, app state, and trigger refresh
     state = state.where((p) => p.id != id).toList();
     final storage = ref.read(localStorageProvider);
-    await storage.saveCachedProfiles(state);
+    await storage.saveCachedProfiles(state, deviceId: ref.read(selectedRouterIdProvider));
     await fetchProfiles();
 
     return {
@@ -3428,9 +3428,21 @@ class CardsInventoryNotifier extends Notifier<CardsInventoryState> {
 
   @override
   CardsInventoryState build() {
-    Future.microtask(() => loadInventory());
+    final selectedId = ref.watch(selectedRouterIdProvider);
+    _currentPage = 1;
+    _activeRequestId++;
+    if (selectedId == null || selectedId.isEmpty) {
+      return CardsInventoryState(
+        cards: const [],
+        totalMatching: 0,
+        totalInventory: 0,
+        isLoading: false,
+        errorMessage: 'لم يتم اختيار راوتر نشط',
+      );
+    }
+    Future.microtask(() => loadInventory(isRefresh: true));
     return CardsInventoryState(
-      cards: [],
+      cards: const [],
       totalMatching: 0,
       totalInventory: 0,
       isLoading: true,
@@ -3443,6 +3455,18 @@ class CardsInventoryNotifier extends Notifier<CardsInventoryState> {
     int? page,
     bool isRefresh = false,
   }) async {
+    final selectedId = ref.read(selectedRouterIdProvider);
+    if (selectedId == null || selectedId.isEmpty) {
+      state = CardsInventoryState(
+        cards: const [],
+        totalMatching: 0,
+        totalInventory: 0,
+        isLoading: false,
+        errorMessage: 'لم يتم اختيار راوتر نشط',
+      );
+      return;
+    }
+
     final bool statusChanged = status != null && status != _selectedStatus;
     final bool searchChanged = search != null && search != _searchQuery;
 
@@ -3468,6 +3492,8 @@ class CardsInventoryNotifier extends Notifier<CardsInventoryState> {
 
     try {
       final queryParams = <String, dynamic>{
+        'deviceId': selectedId,
+        'source': 'router',
         'page': _currentPage,
         'limit': _limit,
       };
@@ -3483,7 +3509,7 @@ class CardsInventoryNotifier extends Notifier<CardsInventoryState> {
         queryParameters: queryParams,
       );
 
-      if (reqId != _activeRequestId) return;
+      if (reqId != _activeRequestId || ref.read(selectedRouterIdProvider) != selectedId) return;
 
       final rawData = response.data;
       Map<String, dynamic> dataMap = {};

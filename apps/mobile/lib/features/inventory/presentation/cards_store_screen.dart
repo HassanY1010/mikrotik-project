@@ -1495,6 +1495,10 @@ class _CardsStoreScreenState extends ConsumerState<CardsStoreScreen> {
       data: (rawRouterCards) {
         final rCards = rawRouterCards.where((c) => c['_placeholder'] != true).toList();
         if (rawRouterCards.isNotEmpty && rCards.isEmpty) {
+          // Placeholder count-only items: trigger full load once instead of spinning forever
+          Future.microtask(() => ref
+              .read(routerHotspotCardsProvider.notifier)
+              .refresh(showLoading: true, fullDetails: true));
           return const Center(child: CircularProgressIndicator());
         }
         final query = _searchController.text.trim().toLowerCase();
