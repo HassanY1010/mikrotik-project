@@ -8,7 +8,9 @@ import { CommandExecutorService } from './services/command-executor.service';
 import { ConfigurationPlannerService } from './services/configuration-planner.service';
 import { ProvisioningBackupStorageService } from './services/provisioning-backup-storage.service';
 import { ProvisioningBackupService } from './services/provisioning-backup.service';
+import { ProvisioningDistributedLockService } from './services/provisioning-distributed-lock.service';
 import { ProvisioningLoggerService } from './services/provisioning-logger.service';
+import { ProvisioningQueueService } from './services/provisioning-queue.service';
 import { ProvisioningRecoveryService } from './services/provisioning-recovery.service';
 import { ProvisioningValidatorService } from './services/provisioning-validator.service';
 import { RouterCapabilityService } from './services/router-capability.service';
@@ -28,6 +30,8 @@ import { RouterDiscoveryEngineService } from './services/router-discovery-engine
     ConfigurationPlannerService,
     ProvisioningBackupStorageService,
     ProvisioningBackupService,
+    ProvisioningDistributedLockService,
+    ProvisioningQueueService,
     ProvisioningRecoveryService,
     ProvisioningLoggerService,
     CommandExecutorService,
@@ -41,6 +45,8 @@ import { RouterDiscoveryEngineService } from './services/router-discovery-engine
     ProvisioningValidatorService,
     ConfigurationPlannerService,
     ProvisioningBackupService,
+    ProvisioningDistributedLockService,
+    ProvisioningQueueService,
     ProvisioningRecoveryService,
     ProvisioningLoggerService,
     CommandExecutorService,

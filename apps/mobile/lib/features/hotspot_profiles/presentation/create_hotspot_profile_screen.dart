@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../core/localization/app_localizations.dart';
 import '../../../core/models/models.dart';
+import '../../../core/widgets/sudafi_state_views.dart';
 import '../../../core/providers.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/validity_helper.dart';
@@ -317,12 +319,12 @@ class _CreateHotspotProfileScreenState extends ConsumerState<CreateHotspotProfil
           backgroundColor: context.bgCard,
           elevation: 0,
           title: Text(
-            isEdit ? 'تعديل باقة الهوتسبوت' : 'إنشاء باقة هوتسبوت جديدة',
+            isEdit ? AppLocalizations.of(context).text('profEditTitle') : AppLocalizations.of(context).text('profCreateTitle'),
             style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18, color: context.textPrimary),
           ),
         ),
       body: routersAsync.when(
-        loading: () => const Center(child: CircularProgressIndicator(color: AppTheme.primary)),
+        loading: () => const SudaFiLoadingView(),
         error: (err, _) => Center(
           child: Text('فشل تحميل الراوترات: $err', style: const TextStyle(color: Color(0xFFEF4444))),
         ),
@@ -1112,8 +1114,8 @@ class _CreateHotspotProfileScreenState extends ConsumerState<CreateHotspotProfil
                       : const Icon(Icons.check_circle_outline, size: 20),
                   label: Text(
                     _isSubmitting
-                        ? 'جاري الحفظ والمزامنة مع الراوتر...'
-                        : (isEdit ? 'حفظ تعديلات الباقة' : 'إنشاء الباقة والمزامنة الآن'),
+                        ? AppLocalizations.of(context).text('profSubmitting')
+                        : (isEdit ? AppLocalizations.of(context).text('profSaveChanges') : AppLocalizations.of(context).text('profCreateAndSync')),
                     style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                   ),
                   style: ElevatedButton.styleFrom(

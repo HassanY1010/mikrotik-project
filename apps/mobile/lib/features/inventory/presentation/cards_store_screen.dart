@@ -5,9 +5,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:intl/intl.dart';
+import '../../../core/localization/app_localizations.dart';
 import '../../../core/models/models.dart';
 import '../../../core/providers.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/widgets/sudafi_state_views.dart';
 import '../../studio/presentation/card_studio_screen.dart';
 
 class CardsStoreScreen extends ConsumerStatefulWidget {
@@ -822,12 +824,11 @@ class _CardsStoreScreenState extends ConsumerState<CardsStoreScreen> {
   }
 
   Future<void> _toggleCardStatus(CardModel card) async {
+    final l10n = AppLocalizations.of(context);
     final bool isCurrentlyDisabled = (card.status == 'DISABLED' || card.status == 'CANCELLED');
     final String targetStatus = isCurrentlyDisabled ? 'AVAILABLE' : 'DISABLED';
-    final String actionTitle = isCurrentlyDisabled ? 'إعادة تفعيل الكرت' : 'إلغاء وتعطيل الكرت';
-    final String actionMessage = isCurrentlyDisabled
-        ? 'هل تريد إعادة تفعيل الكرت "${card.username}" ليصبح متاحاً للبيع مرة أخرى؟'
-        : 'هل أنت متأكد من تعطيل الكرت "${card.username}"؟ لن يتمكن العميل من استخدامه أو بيعه.';
+    final String actionTitle = isCurrentlyDisabled ? l10n.text('cardsReactivateTitle') : l10n.text('cardsDisableTitle');
+    final String actionMessage = '${isCurrentlyDisabled ? l10n.text('cardsReactivateConfirm') : l10n.text('cardsDisableConfirm')} (${card.username})';
 
     final confirm = await showDialog<bool>(
       context: context,
@@ -854,7 +855,7 @@ class _CardsStoreScreenState extends ConsumerState<CardsStoreScreen> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('تراجع', style: TextStyle(color: Color(0xFF94A3B8))),
+            child: Text(l10n.text('cancel'), style: const TextStyle(color: Color(0xFF94A3B8))),
           ),
           ElevatedButton(
             style: ElevatedButton.styleFrom(
@@ -1049,7 +1050,7 @@ class _CardsStoreScreenState extends ConsumerState<CardsStoreScreen> {
                               child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
                             )
                           : const Icon(Icons.bolt_rounded, size: 16),
-                      label: Text(_isActivating ? 'جارٍ...' : 'تفعيل المحدد', style: const TextStyle(fontSize: 12)),
+                      label: Text(_isActivating ? AppLocalizations.of(context).text('cardsWorking') : AppLocalizations.of(context).text('cardsBulkActivate'), style: const TextStyle(fontSize: 12)),
                     ),
                     const SizedBox(width: 6),
                     ElevatedButton.icon(
@@ -1067,7 +1068,7 @@ class _CardsStoreScreenState extends ConsumerState<CardsStoreScreen> {
                               child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
                             )
                           : const Icon(Icons.block, size: 16),
-                      label: Text(_isDisabling ? 'جارٍ...' : 'تعطيل', style: const TextStyle(fontSize: 12)),
+                      label: Text(_isDisabling ? AppLocalizations.of(context).text('cardsWorking') : AppLocalizations.of(context).text('cardsBulkDisable'), style: const TextStyle(fontSize: 12)),
                     ),
                     const SizedBox(width: 6),
                     ElevatedButton.icon(
@@ -1085,7 +1086,7 @@ class _CardsStoreScreenState extends ConsumerState<CardsStoreScreen> {
                               child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
                             )
                           : const Icon(Icons.delete_sweep, size: 16),
-                      label: Text(_isDeleting ? 'جارٍ...' : 'حذف المحدد', style: const TextStyle(fontSize: 12)),
+                      label: Text(_isDeleting ? AppLocalizations.of(context).text('cardsWorking') : AppLocalizations.of(context).text('cardsBulkDelete'), style: const TextStyle(fontSize: 12)),
                     ),
                   ],
                 ),
@@ -1105,7 +1106,7 @@ class _CardsStoreScreenState extends ConsumerState<CardsStoreScreen> {
                 controller: _searchController,
                 style: TextStyle(color: context.textPrimary, fontSize: 14),
                 decoration: InputDecoration(
-                  hintText: 'بحث بالرمز، الرقم التسلسلي، أو الباقة...',
+                  hintText: AppLocalizations.of(context).text('cardsSearchHint'),
                   hintStyle: TextStyle(color: context.textSecondary, fontSize: 13),
                   prefixIcon: const Icon(Icons.search, color: AppTheme.primary),
                   suffixIcon: _searchController.text.isNotEmpty
@@ -1160,10 +1161,18 @@ class _CardsStoreScreenState extends ConsumerState<CardsStoreScreen> {
                     countSuffix = ' ($routerCount)';
                   }
 
+                  final l10n = AppLocalizations.of(context);
+                  final filterLabel = switch (key) {
+                    'ALL' => l10n.text('cardsFilterAll'),
+                    'AVAILABLE' => l10n.text('cardsFilterAvailable'),
+                    'SOLD' => l10n.text('cardsFilterSold'),
+                    'DISABLED' => l10n.text('cardsFilterDisabled'),
+                    _ => f['label']!,
+                  };
                   return Padding(
                     padding: const EdgeInsets.only(left: 8.0),
                     child: FilterChip(
-                      label: Text('${f['label']!}$countSuffix'),
+                      label: Text('$filterLabel$countSuffix'),
                       selected: isSelected,
                       selectedColor: AppTheme.primary,
                       backgroundColor: context.bgCard,
@@ -1307,108 +1316,42 @@ class _CardsStoreScreenState extends ConsumerState<CardsStoreScreen> {
 
     // 1. Initial Full Loading State
     if (state.isLoading && state.cards.isEmpty) {
-      return const Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            CircularProgressIndicator(
-              valueColor: AlwaysStoppedAnimation<Color>(AppTheme.primary),
-            ),
-            SizedBox(height: 16),
-            Text(
-              'جارٍ جلب الكروت الفعلية...',
-              style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
-            ),
-          ],
-        ),
+      return SudaFiLoadingView(
+        message: AppLocalizations.of(context).text('cardsLoading'),
       );
     }
 
     // 2. Error State
     if (state.errorMessage != null && state.cards.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              const Icon(Icons.cloud_off_rounded, size: 54, color: Color(0xFFEF4444)),
-              const SizedBox(height: 14),
-              Text(
-                'تعذر تحميل الكروت',
-                style: TextStyle(color: context.textPrimary, fontSize: 16, fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                state.errorMessage!,
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
-              ),
-              const SizedBox(height: 18),
-              ElevatedButton.icon(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppTheme.primary,
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                ),
-                onPressed: () => ref.read(cardsInventoryProvider.notifier).loadInventory(),
-                icon: const Icon(Icons.refresh, size: 18),
-                label: const Text('إعادة المحاولة'),
-              ),
-            ],
-          ),
-        ),
+      return SudaFiErrorView(
+        title: AppLocalizations.of(context).text('cardsLoadError'),
+        message: state.errorMessage,
+        onRetry: () => ref.read(cardsInventoryProvider.notifier).loadInventory(),
       );
     }
 
     // 3. True Empty Inventory (No cards at all in the tenant DB)
     if (state.totalInventory == 0 && _searchController.text.isEmpty && _selectedStatus == 'ALL') {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Container(
-                padding: const EdgeInsets.all(20),
-                decoration: BoxDecoration(
-                  color: context.bgCard,
-                  shape: BoxShape.circle,
-                  border: Border.all(color: context.borderColor),
-                ),
-                child: const Icon(Icons.inventory_2_outlined, size: 48, color: Color(0xFF64748B)),
-              ),
-              const SizedBox(height: 16),
-              Text(
-                'لا توجد كروت مسجلة في النظام حتى الآن',
-                style: TextStyle(color: context.textPrimary, fontSize: 16, fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 8),
-              const Text(
-                'يمكنك البدء بتوليد دفعة كروت جديدة وتخصيص الباقات والثيمات عبر إنشاء كروت.',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
-              ),
-              const SizedBox(height: 20),
-              ElevatedButton.icon(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF10B981),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                ),
-                onPressed: () {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => const CardStudioScreen()),
-                  );
-                },
-                icon: const Icon(Icons.add_card, size: 18),
-                label: const Text('الانتقال إلى إنشاء كروت'),
-              ),
-            ],
+      final l10n = AppLocalizations.of(context);
+      return SudaFiEmptyView(
+        title: l10n.text('cardsEmptyTitle'),
+        subtitle: l10n.text('cardsEmptySub'),
+        icon: Icons.inventory_2_outlined,
+        action: ElevatedButton.icon(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: AppTheme.primary,
+            foregroundColor: Colors.white,
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
           ),
+          onPressed: () {
+            Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const CardStudioScreen()),
+            );
+          },
+          icon: const Icon(Icons.add_card, size: 18),
+          label: Text(l10n.text('cardsGoToStudio')),
         ),
       );
     }
@@ -1813,15 +1756,15 @@ class _CardsStoreScreenState extends ConsumerState<CardsStoreScreen> {
           });
         }
       },
-      borderRadius: BorderRadius.circular(12),
+      borderRadius: BorderRadius.circular(16),
       child: Container(
-        margin: const EdgeInsets.only(bottom: 8),
-        padding: const EdgeInsets.all(12),
+        margin: const EdgeInsets.only(bottom: 10),
+        padding: const EdgeInsets.all(14),
         decoration: BoxDecoration(
           color: isSelected
-              ? AppTheme.primary.withValues(alpha: 0.35)
+              ? AppTheme.primary.withValues(alpha: 0.22)
               : context.bgCard,
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: BorderRadius.circular(16),
           border: Border.all(
             color: isSelected ? AppTheme.primary : context.borderColor,
             width: isSelected ? 1.5 : 1.0,

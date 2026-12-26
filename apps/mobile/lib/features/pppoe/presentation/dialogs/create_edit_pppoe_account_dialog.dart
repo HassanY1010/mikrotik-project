@@ -266,7 +266,7 @@ class _CreateEditPppoeAccountDialogState extends ConsumerState<CreateEditPppoeAc
                             _selectedProfileId = val;
                             final selected = profiles.firstWhere((p) => p.id == val, orElse: () => profiles.first);
                             if (_priceController.text.isEmpty || _priceController.text == '0') {
-                              _priceController.text = selected.price.toStringAsFixed(0);
+                              _priceController.text = (selected.price ?? 0).toStringAsFixed(0);
                             }
                           });
                         },

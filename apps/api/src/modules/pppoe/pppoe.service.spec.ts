@@ -192,6 +192,19 @@ describe('PppoeService (Task 4.3)', () => {
     }).compile();
 
     service = module.get<PppoeService>(PppoeService);
+    (service as any).mikrotikClientFactory = {
+      getClient: jest.fn().mockResolvedValue({
+        listPppSecrets: jest.fn().mockResolvedValue([
+          {
+            id: '*1',
+            name: 'sub_001_home',
+            profile: '10Mbps-Home',
+            disabled: false,
+          },
+        ]),
+        listPppProfiles: jest.fn().mockResolvedValue([]),
+      }),
+    };
   });
 
   // -------------------------------------------------------------------------

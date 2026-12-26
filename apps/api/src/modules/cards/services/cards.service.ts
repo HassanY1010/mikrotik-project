@@ -702,8 +702,13 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
               name: cred.username,
               password: cred.password,
               profile: profile.name,
-              limitUptime: timeLimit ?? undefined,
-              limitBytesTotal: dataLimitBytes ? Number(dataLimitBytes) : undefined,
+              limitUptime: timeLimit ?? profile.sessionTimeout ?? undefined,
+              limitBytesTotal:
+                dataLimitBytes != null
+                  ? Number(dataLimitBytes)
+                  : profile.dataLimitBytes != null
+                    ? Number(profile.dataLimitBytes)
+                    : undefined,
               comment: batchNumber,
             },
           );
@@ -1206,8 +1211,13 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
             password,
             profile: batch.profile.name,
             server: card.server ?? undefined,
-            limitUptime: card.timeLimit ?? undefined,
-            limitBytesTotal: card.dataLimitBytes ? Number(card.dataLimitBytes) : undefined,
+            limitUptime: card.timeLimit ?? batch.profile?.sessionTimeout ?? undefined,
+            limitBytesTotal:
+              card.dataLimitBytes != null
+                ? Number(card.dataLimitBytes)
+                : batch.profile?.dataLimitBytes != null
+                  ? Number(batch.profile.dataLimitBytes)
+                  : undefined,
             comment: batch.batchNumber,
             disabled: isAlreadyDisabledOrExpired,
           });
@@ -1217,8 +1227,13 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
             await client.updateHotspotUser(card.username, {
               profile: batch.profile.name,
               server: card.server ?? undefined,
-              limitBytesTotal: card.dataLimitBytes ? Number(card.dataLimitBytes) : undefined,
-              limitUptime: card.timeLimit ?? undefined,
+              limitBytesTotal:
+                card.dataLimitBytes != null
+                  ? Number(card.dataLimitBytes)
+                  : batch.profile?.dataLimitBytes != null
+                    ? Number(batch.profile.dataLimitBytes)
+                    : undefined,
+              limitUptime: card.timeLimit ?? batch.profile?.sessionTimeout ?? undefined,
             });
           } else {
             throw createErr;
@@ -2724,8 +2739,13 @@ export class CardsService implements OnModuleInit, OnModuleDestroy {
                   name: card.username,
                   password,
                   profile: card.profile?.name ?? card.routerProfileName ?? undefined,
-                  limitUptime: card.timeLimit ?? undefined,
-                  limitBytesTotal: card.dataLimitBytes ? Number(card.dataLimitBytes) : undefined,
+                  limitUptime: card.timeLimit ?? card.profile?.sessionTimeout ?? undefined,
+                  limitBytesTotal:
+                    card.dataLimitBytes != null
+                      ? Number(card.dataLimitBytes)
+                      : card.profile?.dataLimitBytes != null
+                        ? Number(card.profile.dataLimitBytes)
+                        : undefined,
                   comment: card.batch?.batchNumber ?? undefined,
                 });
                 userCreatedOnRouter = true;

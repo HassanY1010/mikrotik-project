@@ -36,7 +36,7 @@ class _CreateEditPppoeProfileDialogState extends ConsumerState<CreateEditPppoePr
     _localAddressController = TextEditingController(text: p?.localAddress ?? '10.100.0.1');
     _remoteAddressController = TextEditingController(text: p?.remoteAddress ?? 'pppoe-pool');
     _dnsServersController = TextEditingController(text: p?.dnsServers ?? '8.8.8.8,1.1.1.1');
-    _priceController = TextEditingController(text: p != null ? p.price.toStringAsFixed(0) : '5000');
+    _priceController = TextEditingController(text: p != null ? (p.price ?? 0).toStringAsFixed(0) : '5000');
     _descriptionController = TextEditingController(text: p?.description ?? '');
     _onlyOne = p?.onlyOne ?? true;
   }

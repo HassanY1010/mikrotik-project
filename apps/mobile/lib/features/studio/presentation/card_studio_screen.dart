@@ -7,6 +7,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../../../core/localization/app_localizations.dart';
 import '../../../core/models/models.dart';
 import '../../../core/providers.dart';
 import '../../../core/storage/local_storage.dart';
@@ -1875,16 +1876,16 @@ class _CardStudioScreenState extends ConsumerState<CardStudioScreen> with Single
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  'إنشاء كروت',
+                  AppLocalizations.of(context).text('studioTitle'),
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.bold,
                     color: context.textPrimary,
                   ),
                 ),
-                const Text(
-                  'استوديو متكامل: توليد، قيود، تصميم وطباعة',
-                  style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
+                Text(
+                  AppLocalizations.of(context).text('studioSubtitle'),
+                  style: const TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
                 ),
               ],
             ),
@@ -1917,11 +1918,11 @@ class _CardStudioScreenState extends ConsumerState<CardStudioScreen> with Single
           labelColor: AppTheme.primary,
           unselectedLabelColor: const Color(0xFF94A3B8),
           labelStyle: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-          tabs: const [
-            Tab(icon: Icon(Icons.layers_outlined, size: 18), text: '1. إعدادات الكروت'),
-            Tab(icon: Icon(Icons.speed, size: 18), text: '2. القيود والصلاحية'),
-            Tab(icon: Icon(Icons.palette_outlined, size: 18), text: '3. استوديو التصميم'),
-            Tab(icon: Icon(Icons.print_outlined, size: 18), text: '4. الطباعة والتصدير'),
+          tabs: [
+            Tab(icon: const Icon(Icons.layers_outlined, size: 18), text: AppLocalizations.of(context).text('studioTab1')),
+            Tab(icon: const Icon(Icons.speed, size: 18), text: AppLocalizations.of(context).text('studioTab2')),
+            Tab(icon: const Icon(Icons.palette_outlined, size: 18), text: AppLocalizations.of(context).text('studioTab3')),
+            Tab(icon: const Icon(Icons.print_outlined, size: 18), text: AppLocalizations.of(context).text('studioTab4')),
           ],
         ),
       ),

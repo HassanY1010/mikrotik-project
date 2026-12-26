@@ -327,7 +327,7 @@ class _PppoeProfilesTabState extends ConsumerState<PppoeProfilesTab> {
                   ],
                 ),
                 Text(
-                  '${p.price.toStringAsFixed(0)} ج.س / شهر',
+                  '${(p.price ?? 0).toStringAsFixed(0)} ج.س / شهر',
                   style: TextStyle(
                     color: context.textPrimary,
                     fontSize: 14,
@@ -348,7 +348,7 @@ class _PppoeProfilesTabState extends ConsumerState<PppoeProfilesTab> {
                   _buildTag(context, 'بوابة: ${p.localAddress}'),
                 if (p.remoteAddress != null && p.remoteAddress!.isNotEmpty)
                   _buildTag(context, 'مسبح: ${p.remoteAddress}'),
-                if (p.onlyOne)
+                if (p.onlyOne == true)
                   _buildTag(context, 'جلسة أحادية (Only-One)'),
               ],
             ),

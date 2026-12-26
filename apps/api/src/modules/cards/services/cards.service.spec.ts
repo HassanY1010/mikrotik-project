@@ -46,10 +46,15 @@ describe('CardsService', () => {
           name: payload.name,
           profile: payload.profile,
           comment: payload.comment,
+          limitUptime: payload.limitUptime,
+          limitBytesTotal: payload.limitBytesTotal,
           disabled: Boolean(payload.disabled),
         };
         createdUsers.push(item);
         return item.id;
+      }),
+      getHotspotUser: jest.fn().mockImplementation(async (name) => {
+        return createdUsers.find((u) => u.name === name) || null;
       }),
       disableHotspotUser: jest.fn().mockResolvedValue(undefined),
       enableHotspotUser: jest.fn().mockResolvedValue(undefined),
@@ -477,6 +482,10 @@ describe('CardsService', () => {
       authTag: 'tag',
       rosVersion: 'V7',
     };
+
+    beforeEach(() => {
+      mockClient.getHotspotUser = undefined;
+    });
 
     it('should bulk delete unsold cards from DB and delete users from MikroTik router', async () => {
       prisma.card.findMany.mockResolvedValue([

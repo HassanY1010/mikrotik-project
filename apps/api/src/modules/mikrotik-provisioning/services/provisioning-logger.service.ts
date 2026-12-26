@@ -19,34 +19,84 @@ export class ProvisioningLoggerService {
     executionMode: 'CLOUD' | 'LOCAL';
     plan: AutoProvisioningPlan;
     configSnapshot: Record<string, unknown>;
+    sourceOutboxId?: string;
   }): Promise<{
     stepIdByStage: Map<string, string>;
     commandLogIdByOrder: Map<number, string>;
   }> {
-    const { operationId, tenantId, deviceId, userId, executionMode, plan, configSnapshot } = params;
+    const {
+      operationId,
+      tenantId,
+      deviceId,
+      userId,
+      executionMode,
+      plan,
+      configSnapshot,
+      sourceOutboxId,
+    } = params;
 
-    await this.prisma.provisioningOperation.create({
-      data: {
-        id: operationId,
-        tenantId,
-        deviceId,
-        initiatedById: userId ?? null,
-        status: 'PENDING',
-        template: plan.template,
-        executionMode,
-        routerOsVersion: plan.rosVersion,
-        routerMajorVersion: plan.capabilities.majorVersion || null,
-        boardName: plan.boardName,
-        modelName: plan.model,
-        architecture: plan.capabilities.architecture,
-        totalSteps: plan.stages.length,
-        totalCommands: plan.totalPlannedCommands,
-        planHash: plan.planHash,
-        capabilitiesSnapshot: plan.capabilities as any,
-        configSnapshot: sanitizeStructuredSecrets(this.sanitizeConfigSnapshot(configSnapshot)) as any,
-        startedAt: new Date(),
-      },
-    });
+    const executeCreate = async (db: any) => {
+      if (sourceOutboxId) {
+        const outboxParent = await db.provisioningOperation.findFirst({
+          where: {
+            id: sourceOutboxId,
+            tenantId,
+            deviceId,
+            template: 'SAFE_AUTO_OUTBOX',
+          },
+          select: { id: true },
+        });
+        if (!outboxParent) {
+          throw new Error(
+            `OUTBOX_PARENT_INVALID_OR_MISMATCH: Outbox ${sourceOutboxId} not found for tenant ${tenantId} and device ${deviceId}`,
+          );
+        }
+      }
+
+      await db.provisioningOperation.create({
+        data: {
+          id: operationId,
+          tenantId,
+          deviceId,
+          initiatedById: userId ?? null,
+          status: 'PENDING',
+          template: plan.template,
+          executionMode,
+          routerOsVersion: plan.rosVersion,
+          routerMajorVersion: plan.capabilities.majorVersion || null,
+          boardName: plan.boardName,
+          modelName: plan.model,
+          architecture: plan.capabilities.architecture,
+          totalSteps: plan.stages.length,
+          totalCommands: plan.totalPlannedCommands,
+          planHash: plan.planHash,
+          sourceOutboxId: sourceOutboxId ?? null,
+          capabilitiesSnapshot: plan.capabilities as any,
+          configSnapshot: sanitizeStructuredSecrets(this.sanitizeConfigSnapshot(configSnapshot)) as any,
+          startedAt: new Date(),
+        },
+      });
+
+      if (sourceOutboxId) {
+        await db.provisioningOperation.updateMany({
+          where: {
+            id: sourceOutboxId,
+            tenantId,
+            deviceId,
+            template: 'SAFE_AUTO_OUTBOX',
+          },
+          data: {
+            actualOperationId: operationId,
+          },
+        });
+      }
+    };
+
+    if (typeof (this.prisma as any).$transaction === 'function') {
+      await (this.prisma as any).$transaction((tx: any) => executeCreate(tx));
+    } else {
+      await executeCreate(this.prisma);
+    }
 
     const stepIdByStage = new Map<string, string>();
     const commandLogIdByOrder = new Map<number, string>();

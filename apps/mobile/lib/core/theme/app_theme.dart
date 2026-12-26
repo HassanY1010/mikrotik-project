@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
 
 class AppTheme {
-  // Brand colors - SudaFi Official Identity
-  static const Color primary = Color(0xFF114C54); // Dark Petrol (البترولي الداكن)
-  static const Color primaryDark = Color(0xFF0C383E);
-  static const Color primaryLight = Color(0xFF1B6A75);
-  static const Color accent = Color(0xFFCEAE85); // Sandy Gold (الذهبي الرملي)
+  // Brand colors - SudaFi Official Identity (Phase 19.3.0 Approved)
+  static const Color primary = Color(0xFF136D6F); // SudaFi Petrol Teal
+  static const Color primaryDark = Color(0xFF0E5355);
+  static const Color primaryLight = Color(0xFF1B8A8D);
+  static const Color accent = Color(0xFFC9A46A); // SudaFi Sandy Gold
   static const Color accentLight = Color(0xFFE2CBB0);
   static const Color backgroundDark = Color(0xFF0F172A); // Slate 900
   static const Color surfaceDark = Color(0xFF1E293B); // Slate 800

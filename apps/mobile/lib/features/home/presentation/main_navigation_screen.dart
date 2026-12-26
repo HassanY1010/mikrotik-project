@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../core/localization/app_localizations.dart';
 import '../../../core/providers.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../dashboard/presentation/dashboard_screen.dart';
@@ -445,6 +446,28 @@ class _MainNavigationScreenState extends ConsumerState<MainNavigationScreen> {
                   ref.read(themeModeProvider.notifier).toggleTheme();
                 },
               ),
+            ),
+            ListTile(
+              dense: true,
+              leading: Container(
+                padding: const EdgeInsets.all(6),
+                decoration: BoxDecoration(
+                  color: AppTheme.primary.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Icon(Icons.language_rounded, color: AppTheme.primary, size: 18),
+              ),
+              title: Text(
+                ref.watch(localeProvider).languageCode == 'ar' ? 'اللغة: العربية' : 'Language: English',
+                style: TextStyle(color: context.textPrimary, fontWeight: FontWeight.bold, fontSize: 13),
+              ),
+              subtitle: Text(
+                ref.watch(localeProvider).languageCode == 'ar' ? 'انقر للتبديل إلى English (LTR)' : 'Tap to switch to العربية (RTL)',
+                style: TextStyle(color: context.textSecondary, fontSize: 10),
+              ),
+              onTap: () {
+                ref.read(localeProvider.notifier).toggleLocale();
+              },
             ),
             Divider(color: context.borderColor),
             ListTile(

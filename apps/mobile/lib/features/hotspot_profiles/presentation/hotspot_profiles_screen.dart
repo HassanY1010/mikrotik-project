@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../core/localization/app_localizations.dart';
 import '../../../core/models/models.dart';
 import '../../../core/providers.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/widgets/sudafi_state_views.dart';
 import 'create_hotspot_profile_screen.dart';
 import '../../../core/utils/validity_helper.dart';
 
@@ -26,9 +28,10 @@ class _HotspotProfilesScreenState extends ConsumerState<HotspotProfilesScreen> {
   }
 
   void _handleSyncRouter(List<RouterDeviceModel> routers) async {
+    final l10n = AppLocalizations.of(context);
     if (routers.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('لا توجد راوترات مضافة للمزامنة')),
+        SnackBar(content: Text(l10n.text('profNoRoutersSync'))),
       );
       return;
     }
@@ -38,7 +41,7 @@ class _HotspotProfilesScreenState extends ConsumerState<HotspotProfilesScreen> {
       builder: (ctx) => AlertDialog(
         backgroundColor: context.bgCard,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: Text('اختر الراوتر لمزامنة الباقات', style: TextStyle(color: context.textPrimary, fontSize: 16)),
+        title: Text(l10n.text('profSelectRouterSync'), style: TextStyle(color: context.textPrimary, fontSize: 16)),
         content: SizedBox(
           width: double.maxFinite,
           child: ListView.builder(
@@ -66,33 +69,34 @@ class _HotspotProfilesScreenState extends ConsumerState<HotspotProfilesScreen> {
 
       if (res['success'] == true) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('تمت مزامنة الباقات من راوتر ميكروتك بنجاح!'), backgroundColor: Color(0xFF10B981)),
+          SnackBar(content: Text(l10n.text('profSyncSuccess')), backgroundColor: const Color(0xFF10B981)),
         );
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(res['message']?.toString() ?? 'فشل المزامنة'), backgroundColor: const Color(0xFFEF4444)),
+          SnackBar(content: Text(res['message']?.toString() ?? l10n.text('profSyncFail')), backgroundColor: const Color(0xFFEF4444)),
         );
       }
     }
   }
 
   void _handleDelete(HotspotProfileModel p) async {
+    final l10n = AppLocalizations.of(context);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: context.bgCard,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: Text('تأكيد حذف الباقة', style: TextStyle(color: context.textPrimary, fontSize: 16)),
+        title: Text(l10n.text('profDeleteTitle'), style: TextStyle(color: context.textPrimary, fontSize: 16)),
         content: Text(
-          'هل أنت متأكد من حذف الباقة «${p.displayName ?? p.name}»؟ سيتم حذفها من المنظومة ومن راوتر ميكروتك.',
+          '${l10n.text('profDeleteConfirm')} (${p.displayName ?? p.name})',
           style: TextStyle(color: context.textSecondary),
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء', style: TextStyle(color: Color(0xFF94A3B8)))),
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(l10n.text('cancel'), style: const TextStyle(color: Color(0xFF94A3B8)))),
           ElevatedButton(
             onPressed: () => Navigator.pop(ctx, true),
             style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFDC2626)),
-            child: const Text('حذف الباقة', style: TextStyle(color: Colors.white)),
+            child: Text(l10n.text('profDeleteBtn'), style: const TextStyle(color: Colors.white)),
           ),
         ],
       ),
@@ -108,14 +112,14 @@ class _HotspotProfilesScreenState extends ConsumerState<HotspotProfilesScreen> {
       if (res['success'] == true) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(res['message']?.toString() ?? 'تم حذف الباقة بنجاح من النظام والراوتر'),
+            content: Text(res['message']?.toString() ?? l10n.text('profDeleteSuccess')),
             backgroundColor: const Color(0xFF10B981),
           ),
         );
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(res['message']?.toString() ?? 'فشل حذف الباقة'),
+            content: Text(res['message']?.toString() ?? l10n.text('profDeleteFail')),
             backgroundColor: const Color(0xFFEF4444),
             duration: const Duration(seconds: 4),
           ),
@@ -144,7 +148,7 @@ class _HotspotProfilesScreenState extends ConsumerState<HotspotProfilesScreen> {
         backgroundColor: context.bgCard,
         elevation: 0,
         title: Text(
-          'بروفايلات',
+          AppLocalizations.of(context).text('profTitle'),
           style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18, color: context.textPrimary),
         ),
         actions: [
@@ -187,9 +191,9 @@ class _HotspotProfilesScreenState extends ConsumerState<HotspotProfilesScreen> {
                           }
                         },
                         icon: const Icon(Icons.add, size: 18),
-                        label: const Text('إنشاء باقة جديدة'),
+                        label: Text(AppLocalizations.of(context).text('profCreateNew')),
                         style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFF10B981),
+                          backgroundColor: AppTheme.primary,
                           foregroundColor: Colors.white,
                           padding: const EdgeInsets.symmetric(vertical: 12),
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -200,7 +204,7 @@ class _HotspotProfilesScreenState extends ConsumerState<HotspotProfilesScreen> {
                     OutlinedButton.icon(
                       onPressed: _isSyncing ? null : () => _handleSyncRouter(routers),
                       icon: const Icon(Icons.download_rounded, size: 18, color: AppTheme.primary),
-                      label: const Text('مزامنة الراوتر', style: TextStyle(color: AppTheme.primary)),
+                      label: Text(AppLocalizations.of(context).text('profSyncRouter'), style: const TextStyle(color: AppTheme.primary)),
                       style: OutlinedButton.styleFrom(
                         side: const BorderSide(color: AppTheme.primary),
                         padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 14),
@@ -217,7 +221,7 @@ class _HotspotProfilesScreenState extends ConsumerState<HotspotProfilesScreen> {
                   cursorColor: context.textPrimary,
                   style: TextStyle(color: context.textPrimary),
                   decoration: InputDecoration(
-                    hintText: 'بحث عن باقة أو سرعة...',
+                    hintText: AppLocalizations.of(context).text('profSearchHint'),
                     hintStyle: const TextStyle(color: Color(0xFF64748B), fontSize: 13),
                     prefixIcon: const Icon(Icons.search, color: Color(0xFF64748B), size: 20),
                     suffixIcon: _searchQuery.isNotEmpty
@@ -251,11 +255,11 @@ class _HotspotProfilesScreenState extends ConsumerState<HotspotProfilesScreen> {
                       child: Column(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          Icon(Icons.wifi_tethering_off, size: 64, color: context.textMuted.withValues(alpha: 0.4)),
-                          const SizedBox(height: 16),
-                          Text('لا توجد باقات هوتسبوت مسجلة', style: TextStyle(color: context.textPrimary, fontSize: 17, fontWeight: FontWeight.bold)),
-                          const SizedBox(height: 8),
-                          Text('يمكنك إنشاء باقة سرعة ووقت جديدة أو مزامنة الباقات من راوتر ميكروتك.', style: TextStyle(color: context.textSecondary, fontSize: 13), textAlign: TextAlign.center),
+                          SudaFiEmptyView(
+                            title: AppLocalizations.of(context).text('profEmptyTitle'),
+                            subtitle: AppLocalizations.of(context).text('profEmptySub'),
+                            icon: Icons.wifi_tethering_off,
+                          ),
                         ],
                       ),
                     ),
@@ -271,7 +275,14 @@ class _HotspotProfilesScreenState extends ConsumerState<HotspotProfilesScreen> {
                         decoration: BoxDecoration(
                           color: context.bgCard,
                           borderRadius: BorderRadius.circular(16),
-                          border: Border.all(color: context.borderColor),
+                          border: Border.all(color: AppTheme.primary.withValues(alpha: 0.22)),
+                          boxShadow: [
+                            BoxShadow(
+                              color: AppTheme.primary.withValues(alpha: 0.06),
+                              blurRadius: 10,
+                              offset: const Offset(0, 3),
+                            ),
+                          ],
                         ),
                         child: Column(
                           children: [

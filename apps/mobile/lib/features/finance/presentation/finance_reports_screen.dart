@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import '../../../core/constants/api_endpoints.dart';
+import '../../../core/localization/app_localizations.dart';
 import '../../../core/models/models.dart';
 import '../../../core/providers.dart';
 import '../../../core/theme/app_theme.dart';
@@ -353,17 +354,17 @@ class _FinanceReportsScreenState extends ConsumerState<FinanceReportsScreen>
             Container(
               padding: const EdgeInsets.all(6),
               decoration: BoxDecoration(
-                color: const Color(0xFFF59E0B).withValues(alpha: 0.2),
+                color: AppTheme.accent.withValues(alpha: 0.2),
                 borderRadius: BorderRadius.circular(8),
               ),
-              child: const Icon(Icons.assessment_rounded, color: Color(0xFFFBBF24), size: 22),
+              child: const Icon(Icons.assessment_rounded, color: AppTheme.accent, size: 22),
             ),
             const SizedBox(width: 10),
             Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  'التقارير المالية والتشغيلية',
+                  AppLocalizations.of(context).text('repTitle'),
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.bold,
@@ -371,7 +372,7 @@ class _FinanceReportsScreenState extends ConsumerState<FinanceReportsScreen>
                   ),
                 ),
                 Text(
-                  'تدقيق المبيعات، المخزون، المصروفات والأرباح',
+                  AppLocalizations.of(context).text('repSubtitle'),
                   style: TextStyle(fontSize: 11, color: context.textSecondary),
                 ),
               ],
@@ -472,12 +473,12 @@ class _FinanceReportsScreenState extends ConsumerState<FinanceReportsScreen>
                 unselectedLabelColor: context.textSecondary,
                 indicatorColor: AppTheme.primary,
                 indicatorWeight: 3,
-                tabs: const [
-                  Tab(icon: Icon(Icons.dashboard_outlined, size: 18), text: 'الملخص'),
-                  Tab(icon: Icon(Icons.point_of_sale, size: 18), text: 'المبيعات والتحصيل'),
-                  Tab(icon: Icon(Icons.inventory_2_outlined, size: 18), text: 'المخزون والطباعة'),
-                  Tab(icon: Icon(Icons.receipt_long, size: 18), text: 'المصروفات'),
-                  Tab(icon: Icon(Icons.account_balance_wallet_outlined, size: 18), text: 'الأرباح والسيولة'),
+                tabs: [
+                  Tab(icon: const Icon(Icons.dashboard_outlined, size: 18), text: AppLocalizations.of(context).text('repTabSummary')),
+                  Tab(icon: const Icon(Icons.point_of_sale, size: 18), text: AppLocalizations.of(context).text('repTabSales')),
+                  Tab(icon: const Icon(Icons.inventory_2_outlined, size: 18), text: AppLocalizations.of(context).text('repTabInventory')),
+                  Tab(icon: const Icon(Icons.receipt_long, size: 18), text: AppLocalizations.of(context).text('repTabExpenses')),
+                  Tab(icon: const Icon(Icons.account_balance_wallet_outlined, size: 18), text: AppLocalizations.of(context).text('repTabProfit')),
                 ],
               ),
             ],

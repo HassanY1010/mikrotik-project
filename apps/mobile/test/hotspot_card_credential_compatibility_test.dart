@@ -12,7 +12,7 @@ class _MockProfilesNotifier extends CachedProfilesNotifier {
   List<HotspotProfileModel> build() => [];
 
   @override
-  Future<void> fetchProfiles() async {}
+  Future<void> fetchProfiles({String? deviceId}) async {}
 }
 
 class _MockRoutersNotifier extends RoutersNotifier {

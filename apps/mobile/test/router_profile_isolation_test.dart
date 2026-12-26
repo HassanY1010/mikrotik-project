@@ -1,7 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import '../lib/core/models/models.dart';
-import '../lib/core/storage/local_storage.dart';
+import 'package:mobile/core/models/models.dart';
+import 'package:mobile/core/storage/local_storage.dart';
 
 void main() {
   group('Router Profile Isolation & Model Fidelity (RC-02 & RC-03)', () {

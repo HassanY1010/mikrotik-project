@@ -24,7 +24,7 @@ class MockProfilesNotifier extends CachedProfilesNotifier {
   List<HotspotProfileModel> build() => [];
 
   @override
-  Future<void> fetchProfiles() async {}
+  Future<void> fetchProfiles({String? deviceId}) async {}
 
   @override
   Future<Map<String, dynamic>> createProfile({
@@ -34,6 +34,13 @@ class MockProfilesNotifier extends CachedProfilesNotifier {
     String? rateLimit,
     String? sessionTimeout,
     String? validity,
+    String? addressPool,
+    String? idleTimeout,
+    String? keepaliveTimeout,
+    String? macCookieTimeout,
+    bool? addMacCookie,
+    String? onLogin,
+    String? onLoginMode,
     double? price,
     int? sharedUsers,
     double? dataLimitGb,

@@ -299,7 +299,7 @@ class _MockProfilesNotifier extends CachedProfilesNotifier {
   List<HotspotProfileModel> build() => initialList;
 
   @override
-  Future<void> fetchProfiles() async {
+  Future<void> fetchProfiles({String? deviceId}) async {
     // Keep test state without unmocked network calls
   }
 

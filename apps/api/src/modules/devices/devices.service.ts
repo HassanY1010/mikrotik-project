@@ -292,6 +292,48 @@ export class DevicesService {
     }
   }
 
+  private autoProvisioningHandler?: (
+    tenantId: string,
+    deviceId: string,
+    reason: 'device_created' | 'connection_updated',
+  ) => Promise<void> | void;
+
+  setAutoProvisioningHandler(
+    handler: (
+      tenantId: string,
+      deviceId: string,
+      reason: 'device_created' | 'connection_updated',
+    ) => Promise<void> | void,
+  ): void {
+    this.autoProvisioningHandler = handler;
+  }
+
+  private triggerAutoProvisioning(
+    tenantId: string,
+    deviceId: string,
+    reason: 'device_created' | 'connection_updated',
+  ): void {
+    if (!this.autoProvisioningHandler) {
+      return;
+    }
+    setImmediate(() => {
+      try {
+        const result = this.autoProvisioningHandler?.(tenantId, deviceId, reason);
+        if (result && typeof (result as Promise<void>).catch === 'function') {
+          (result as Promise<void>).catch((err) => {
+            this.logger.warn(
+              `Background auto-provisioning failed for device ${deviceId} (${reason}): ${err?.message || err}`,
+            );
+          });
+        }
+      } catch (err: any) {
+        this.logger.warn(
+          `Background auto-provisioning dispatch error for device ${deviceId} (${reason}): ${err?.message || err}`,
+        );
+      }
+    });
+  }
+
   async create(tenantId: string, dto: CreateDeviceDto): Promise<DeviceResponse> {
     if (this.activeDeviceCreationLocks.has(tenantId)) {
       throw new ConflictException({
@@ -505,6 +547,8 @@ export class DevicesService {
     this.logger.log(
       `Created MikroTik device "${device?.name ?? dto.name}" (${device?.id}) for tenant ${tenantId}`,
     );
+    this.triggerAutoProvisioning(device.tenantId, device.id, 'device_created');
+
     return this.transformDevice(device);
   } finally {
     this.activeDeviceCreationLocks.delete(tenantId);
@@ -615,6 +659,8 @@ export class DevicesService {
     currentUser?: RequestUser,
   ): Promise<DeviceResponse> {
     const device = await this.assertUserDeviceAccess(tenantId, id, currentUser);
+    this.triggerAutoProvisioning(device.tenantId, device.id, 'device_created');
+
     return this.transformDevice(device);
   }
 
@@ -767,6 +813,7 @@ export class DevicesService {
       dto.rosVersion !== undefined
     ) {
       DevicesService.clearChannelState(id);
+      this.triggerAutoProvisioning(updated.tenantId, updated.id, 'connection_updated');
     }
 
     return this.transformDevice(updated);

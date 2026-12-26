@@ -188,6 +188,7 @@ export class CommandExecutorService implements OnModuleInit {
     userId?: string;
     dto: StartAutoProvisioningDto;
     plan: AutoProvisioningPlan;
+    fencingCheck?: () => Promise<void> | void;
   }) {
     return this.startPlanExecution({ ...params, asyncExecution: false });
   }
@@ -206,6 +207,8 @@ export class CommandExecutorService implements OnModuleInit {
     dto: StartAutoProvisioningDto;
     plan: AutoProvisioningPlan;
     asyncExecution?: boolean;
+    fencingCheck?: () => Promise<void> | void;
+    sourceOutboxId?: string;
   }) {
     const { tenantId, deviceId, userId, dto, plan, asyncExecution = true } = params;
 
@@ -291,6 +294,7 @@ export class CommandExecutorService implements OnModuleInit {
         executionMode: dto.executionMode || 'CLOUD',
         plan,
         configSnapshot: dto as unknown as Record<string, unknown>,
+        sourceOutboxId: params.sourceOutboxId,
       });
       stepIdByStage = created.stepIdByStage;
       commandLogIdByOrder = created.commandLogIdByOrder;
@@ -310,6 +314,7 @@ export class CommandExecutorService implements OnModuleInit {
       plan,
       stepIdByStage,
       commandLogIdByOrder,
+      fencingCheck: params.fencingCheck,
     });
 
     if (asyncExecution && dto.executionMode !== 'LOCAL') {
@@ -335,6 +340,7 @@ export class CommandExecutorService implements OnModuleInit {
     plan: AutoProvisioningPlan;
     stepIdByStage: Map<string, string>;
     commandLogIdByOrder: Map<number, string>;
+    fencingCheck?: () => Promise<void> | void;
   }) {
     const {
       operationId,
@@ -503,6 +509,9 @@ export class CommandExecutorService implements OnModuleInit {
         let stageError: string | undefined;
 
         for (const cmd of stage.commands) {
+          if (params.fencingCheck) {
+            await params.fencingCheck();
+          }
           if (await this.isCancelled(operationId)) {
             await this.handleCancellationRollback({
               client,
@@ -962,6 +971,7 @@ export class CommandExecutorService implements OnModuleInit {
     plan: AutoProvisioningPlan;
     stepIdByStage: Map<string, string>;
     commandLogIdByOrder: Map<number, string>;
+    fencingCheck?: () => Promise<void> | void;
   }) {
     const {
       operationId,

@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../core/localization/app_localizations.dart';
 import '../../../core/models/models.dart';
 import '../../../core/providers.dart';
+import '../../../core/widgets/sudafi_state_views.dart';
 import '../../../core/utils/whatsapp_helper.dart';
 import '../../../core/widgets/whatsapp_button.dart';
 import '../../../core/widgets/router_password_prompt_dialog.dart';
@@ -2478,97 +2480,62 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> with WidgetsB
   }
 
   Widget _buildRouterFetchErrorCard(Object? error) {
+    final l10n = AppLocalizations.of(context);
     return Container(
-      padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: context.bgCard,
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: Colors.amber.withValues(alpha: 0.4)),
       ),
-      child: Row(
-        children: [
-          const Icon(Icons.wifi_off_rounded, color: Colors.amber, size: 32),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'تعذر تحديث بيانات أجهزة الراوتر',
-                  style: TextStyle(color: context.textPrimary, fontWeight: FontWeight.bold),
-                ),
-                Text(
-                  'حدث خطأ مؤقت أثناء الاتصال بالخادم. يرجى التحقق من اتصال الإنترنت.',
-                  style: TextStyle(color: context.textSecondary, fontSize: 12),
-                ),
-              ],
-            ),
-          ),
-          ElevatedButton.icon(
-            onPressed: () {
-              ref.read(routersProvider.notifier).refresh();
-            },
-            icon: const Icon(Icons.refresh, size: 16, color: Colors.white),
-            label: const Text('إعادة المحاولة', style: TextStyle(color: Colors.white, fontSize: 12)),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppTheme.primary,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            ),
-          ),
-        ],
+      child: SudaFiErrorView(
+        title: l10n.text('dashRouterErrorTitle'),
+        onRetry: () {
+          ref.read(routersProvider.notifier).refresh();
+        },
       ),
     );
   }
 
   Widget _buildEmptyRouterCard() {
+    final l10n = AppLocalizations.of(context);
     return Container(
-      padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: context.bgCard,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.red.withValues(alpha: 0.3)),
+        border: Border.all(color: AppTheme.accent.withValues(alpha: 0.4)),
       ),
-      child: Row(
-        children: [
-          const Icon(Icons.warning_amber_rounded, color: Colors.amber, size: 32),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'لم يتم ربط راوتر نشط',
-                  style: TextStyle(color: context.textPrimary, fontWeight: FontWeight.bold),
-                ),
-                Text(
-                  'اضغط على إضافة راوتر لربط جهاز MikroTik بحسابك مباشرة',
-                  style: TextStyle(color: context.textSecondary, fontSize: 12),
-                ),
-              ],
-            ),
+      child: SudaFiEmptyView(
+        title: l10n.text('dashNoRouterTitle'),
+        subtitle: l10n.text('dashNoRouterSub'),
+        icon: Icons.router_outlined,
+        action: ElevatedButton.icon(
+          onPressed: _showQuickAddRouterModal,
+          icon: const Icon(Icons.add_rounded, size: 18, color: Colors.white),
+          label: Text(l10n.text('dashAddRouter'), style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: AppTheme.primary,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
           ),
-          ElevatedButton.icon(
-            onPressed: _showQuickAddRouterModal,
-            icon: const Icon(Icons.add_rounded, size: 18, color: Colors.white),
-            label: const Text('إضافة راوتر', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppTheme.primary,
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }
 
   Widget _buildRouterHeaderBar(List<RouterDeviceModel> routers, RouterDeviceModel selected) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
         color: context.bgCard,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: context.borderColor),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppTheme.primary.withValues(alpha: 0.35), width: 1.2),
+        boxShadow: [
+          BoxShadow(
+            color: AppTheme.primary.withValues(alpha: 0.08),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
       ),
       child: Row(
         children: [
@@ -2813,8 +2780,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> with WidgetsB
         ),
         borderRadius: BorderRadius.circular(16),
         border: Border.all(
-          color: router.isLocked ? Colors.red.withValues(alpha: 0.5) : context.borderColor,
-          width: router.isLocked ? 1.5 : 1,
+          color: router.isLocked ? Colors.red.withValues(alpha: 0.5) : AppTheme.primary.withValues(alpha: 0.22),
+          width: router.isLocked ? 1.5 : 1.2,
         ),
         boxShadow: [
           BoxShadow(
@@ -3190,15 +3157,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> with WidgetsB
     final currency = effectiveFinance?.currency ?? 'SDG';
 
     // 2. Format connected users
+    final l10n = AppLocalizations.of(context);
     String connectedStr;
     if (!isRouterOnline) {
-      connectedStr = 'غير متصل';
+      connectedStr = l10n.text('dashDisconnected');
     } else if (connectedUsersCount != null) {
-      connectedStr = '$connectedUsersCount جهاز';
+      connectedStr = '$connectedUsersCount ${l10n.text('dashDeviceUnit')}';
     } else if (isLoadingSessions) {
       connectedStr = '...';
     } else {
-      connectedStr = '0 جهاز';
+      connectedStr = '0 ${l10n.text('dashDeviceUnit')}';
     }
 
     // 3. Format Hotspot cards (Live MikroTik router cards or local/database card inventory)
@@ -3220,24 +3188,24 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> with WidgetsB
       realHotspotCardsCount = 0;
     }
 
-    final String hotspotCardsStr = '$realHotspotCardsCount كرت';
-    final String soldCardsStr = '$totalSalesCount كرت';
+    final String hotspotCardsStr = '$realHotspotCardsCount ${l10n.text('dashCardUnit')}';
+    final String soldCardsStr = '$totalSalesCount ${l10n.text('dashCardUnit')}';
     final String revenueStr = '$currency ${totalRevenue.toStringAsFixed(0)}';
 
     return Container(
       decoration: BoxDecoration(
         gradient: const LinearGradient(
           colors: [
-            Color(0xFF1E3A8A), // Deep Navy Blue
-            Color(0xFF0284C7), // Vibrant Ocean / Hotspot Blue
+            AppTheme.primary, // #136D6F SudaFi Petrol Teal
+            AppTheme.primaryDark, // #0E5355
           ],
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
         ),
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(18),
         boxShadow: [
           BoxShadow(
-            color: const Color(0xFF1D4ED8).withValues(alpha: 0.28),
+            color: AppTheme.primary.withValues(alpha: 0.28),
             blurRadius: 16,
             offset: const Offset(0, 8),
           ),
@@ -3306,7 +3274,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> with WidgetsB
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  Icon(topIcon, color: const Color(0xFF93C5FD), size: 18),
+                  Icon(topIcon, color: AppTheme.accent, size: 18),
                   const SizedBox(height: 4),
                   FittedBox(
                     fit: BoxFit.scaleDown,
@@ -3335,10 +3303,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> with WidgetsB
             const SizedBox(width: 6),
             // Decorative accent icon (Left in RTL)
             Opacity(
-              opacity: 0.45,
+              opacity: 0.55,
               child: Icon(
                 accentIcon,
-                color: const Color(0xFF93C5FD),
+                color: AppTheme.accent,
                 size: 32,
               ),
             ),
@@ -3349,77 +3317,78 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> with WidgetsB
   }
 
   Widget _buildQuickActionsGrid() {
+    final l10n = AppLocalizations.of(context);
     final actions = [
       _ActionItem(
-        'إنشاء كروت',
+        l10n.text('actCreateCards'),
         Icons.auto_awesome,
         AppTheme.primary,
         () => widget.onNavigateTab?.call(2),
       ),
       _ActionItem(
-        'قوالب الطباعة',
+        l10n.text('actTemplates'),
         Icons.palette_outlined,
-        const Color(0xFFA855F7),
+        AppTheme.accent,
         widget.onOpenTemplates,
       ),
       _ActionItem(
-        'مصمم صفحات الهوتسبوت',
+        l10n.text('actPortalDesigner'),
         Icons.brush_outlined,
-        const Color(0xFF0EA5E9),
+        AppTheme.primary,
         _navigateToPortalDesigner,
       ),
       _ActionItem(
-        'نقطة البيع (POS)',
+        l10n.text('actPos'),
         Icons.point_of_sale,
-        const Color(0xFF10B981),
+        AppTheme.primary,
         widget.onOpenPos,
       ),
       _ActionItem(
-        'الكروت',
+        l10n.text('actCards'),
         Icons.inventory_2,
-        const Color(0xFF3B82F6),
+        AppTheme.accent,
         () => widget.onNavigateTab?.call(1),
       ),
       _ActionItem(
-        'بروفايلات',
+        l10n.text('actProfiles'),
         Icons.speed,
-        const Color(0xFFF59E0B),
+        AppTheme.primary,
         widget.onOpenProfiles,
       ),
       _ActionItem(
-        'اشتراكات PPPoE',
+        l10n.text('actPppoe'),
         Icons.settings_ethernet,
-        const Color(0xFF06B6D4),
+        AppTheme.primary,
         widget.onOpenPppoe,
       ),
       _ActionItem(
-        'الرادار',
+        l10n.text('actRadar'),
         Icons.radar,
-        const Color(0xFF06B6D4),
+        AppTheme.accent,
         _navigateToRadar,
       ),
       _ActionItem(
-        'برمجة المايكروتك',
+        l10n.text('actProvisioning'),
         Icons.settings_suggest_rounded,
         AppTheme.primary,
         _navigateToRouterProvisioning,
       ),
       _ActionItem(
-        'أجهزة البث',
+        l10n.text('actConnectedDevices'),
         Icons.devices_other_rounded,
         AppTheme.primary,
         _navigateToConnectedDevices,
       ),
       _ActionItem(
-        'النسخ الاحتياطي للمايكروتك',
+        l10n.text('actBackup'),
         Icons.backup_outlined,
-        const Color(0xFF10B981),
+        AppTheme.accent,
         _handleRouterBackup,
       ),
       _ActionItem(
-        'محفظة الأوفلاين',
+        l10n.text('actOfflineWallet'),
         Icons.wallet,
-        const Color(0xFF14B8A6),
+        AppTheme.primary,
         widget.onOpenOfflineWallet,
       ),
       _ActionItem(

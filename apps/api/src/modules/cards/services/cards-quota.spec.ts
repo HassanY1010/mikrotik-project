@@ -35,6 +35,8 @@ describe('SaaS Card Quotas & Synchronization Integrity (Phase 1)', () => {
           id: `*${routerUsersStore.length + 1}`,
           name: payload.name,
           profile: payload.profile,
+          limitUptime: payload.limitUptime,
+          limitBytesTotal: payload.limitBytesTotal,
           disabled: Boolean(payload.disabled),
           comment: payload.comment,
         };
@@ -544,7 +546,13 @@ describe('SaaS Card Quotas & Synchronization Integrity (Phase 1)', () => {
       // First card succeeds, second card fails
       mockClient.createHotspotUser.mockImplementation(async (payload: any) => {
         if (payload.name === '99001') {
-          routerUsersStore.push({ id: '*1', name: '99001', profile: payload.profile || '1Hour' });
+          routerUsersStore.push({
+            id: '*1',
+            name: '99001',
+            profile: payload.profile || '1Hour',
+            limitUptime: payload.limitUptime,
+            limitBytesTotal: payload.limitBytesTotal,
+          });
           return '*1';
         }
         throw new Error('Profile not found on router');

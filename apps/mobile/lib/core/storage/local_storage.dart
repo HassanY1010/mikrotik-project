@@ -17,6 +17,7 @@ class LocalStorage {
   static const String _salesHistoryKey = 'local_sales_history';
   static const String _serverAvailableCardsKey = 'server_available_cards';
   static const String _themeModeKey = 'app_theme_mode';
+  static const String _localeCodeKey = 'app_locale_code';
   static const String _customTemplatesKey = 'custom_card_templates';
 
   final SharedPreferences _prefs;
@@ -383,6 +384,20 @@ class LocalStorage {
 
   Future<void> setThemeMode(String mode) async {
     await _prefs.setString(_themeModeKey, mode);
+  }
+
+  // --- Locale Persistence ---
+  String getLocaleCode() {
+    final saved = _prefs.getString(_localeCodeKey);
+    if (saved == 'ar' || saved == 'en') {
+      return saved!;
+    }
+    return 'ar';
+  }
+
+  Future<void> setLocaleCode(String code) async {
+    final normalized = (code == 'en') ? 'en' : 'ar';
+    await _prefs.setString(_localeCodeKey, normalized);
   }
 
   // --- Custom & Imported Card Templates Persistence ---

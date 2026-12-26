@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../core/localization/app_localizations.dart';
 import '../../../core/models/models.dart';
 import '../../../core/providers.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/widgets/sudafi_state_views.dart';
 
 class ConnectedDevicesScreen extends ConsumerStatefulWidget {
   final String? initialRouterId;
@@ -149,7 +151,7 @@ class _ConnectedDevicesScreenState extends ConsumerState<ConnectedDevicesScreen>
         ),
         actions: [
           IconButton(
-            tooltip: 'تحديث القائمة',
+            tooltip: AppLocalizations.of(context).text('connRefreshTooltip'),
             icon: const Icon(Icons.refresh_rounded),
             onPressed: () {
               final effectiveId = _currentRouterId ?? ref.read(selectedRouterIdProvider);
@@ -1007,123 +1009,25 @@ class _ConnectedDevicesScreenState extends ConsumerState<ConnectedDevicesScreen>
   }
 
   Widget _buildEmptyDevicesView(bool wasInitiallyEmpty) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(28),
-      decoration: BoxDecoration(
-        color: context.bgCard,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: context.borderColor),
-      ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(
-            wasInitiallyEmpty ? Icons.devices_other_rounded : Icons.search_off_rounded,
-            size: 48,
-            color: context.textSecondary.withValues(alpha: 0.6),
-          ),
-          const SizedBox(height: 12),
-          Text(
-            wasInitiallyEmpty
-                ? 'لا توجد أجهزة متصلة مكتشفة'
-                : 'لا توجد نتائج مطابقة للبحث أو الفلتر',
-            style: TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.bold,
-              color: context.textPrimary,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            wasInitiallyEmpty
-                ? 'لم يتم العثور على أجهزة في جدول DHCP Leases أو ARP أو Neighbors على هذا الراوتر.'
-                : 'جرب تغيير نص البحث أو اختيار تصنيف آخر.',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 11.5, color: context.textSecondary),
-          ),
-        ],
-      ),
+    final l10n = AppLocalizations.of(context);
+    return SudaFiEmptyView(
+      title: l10n.text('connEmptyTitle'),
+      subtitle: l10n.text('connEmptySub'),
+      icon: Icons.devices_other_rounded,
     );
   }
 
   Widget _buildLoadingView() {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(32),
-      decoration: BoxDecoration(
-        color: context.bgCard,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: context.borderColor),
-      ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          const SizedBox(
-            width: 32,
-            height: 32,
-            child: CircularProgressIndicator(strokeWidth: 2.5),
-          ),
-          const SizedBox(height: 16),
-          Text(
-            'جاري فحص الأجهزة المتصلة بالراوتر...',
-            style: TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.bold,
-              color: context.textPrimary,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            'يتم استعلام جداول DHCP وARP والجيران اللاسلكيين في RouterOS',
-            style: TextStyle(fontSize: 11, color: context.textSecondary),
-          ),
-        ],
-      ),
+    return SudaFiLoadingView(
+      message: AppLocalizations.of(context).text('connLoading'),
     );
   }
 
   Widget _buildErrorView(String routerId, Object error) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: const Color(0xFFEF4444).withValues(alpha: 0.1),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0xFFEF4444).withValues(alpha: 0.3)),
-      ),
-      child: Column(
-        children: [
-          const Icon(Icons.error_outline_rounded, size: 36, color: Color(0xFFEF4444)),
-          const SizedBox(height: 10),
-          const Text(
-            'تعذر جلب الأجهزة المتصلة',
-            style: TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.bold,
-              color: Color(0xFFEF4444),
-            ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            error.toString().replaceAll('Exception:', '').trim(),
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 11.5, color: context.textSecondary),
-          ),
-          const SizedBox(height: 14),
-          ElevatedButton.icon(
-            onPressed: () => ref.invalidate(connectedDevicesProvider(routerId)),
-            icon: const Icon(Icons.refresh, size: 16),
-            label: const Text('إعادة المحاولة', style: TextStyle(fontSize: 12)),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppTheme.primary,
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-            ),
-          ),
-        ],
-      ),
+    return SudaFiErrorView(
+      title: AppLocalizations.of(context).text('connLoadError'),
+      message: error.toString().replaceAll('Exception:', '').trim(),
+      onRetry: () => ref.invalidate(connectedDevicesProvider(routerId)),
     );
   }
 }

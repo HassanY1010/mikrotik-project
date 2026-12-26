@@ -1091,6 +1091,11 @@ model ProvisioningOperation {
   verificationResult Json?
   failureReason      String?
   cancelRequested    Boolean                     @default(false)
+  leaseOwner         String?
+  leaseExpiresAt     DateTime?
+  heartbeatAt        DateTime?
+  actualOperationId  String?
+  sourceOutboxId     String?
   startedAt          DateTime?
   completedAt        DateTime?
   cancelledAt        DateTime?

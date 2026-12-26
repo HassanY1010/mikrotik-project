@@ -2,9 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../../core/constants/api_endpoints.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../core/localization/app_localizations.dart';
 import '../../../core/models/models.dart';
 import '../../../core/providers.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/widgets/sudafi_state_views.dart';
 import 'quick_add_router_sheet.dart';
 
 class MyRoutersScreen extends ConsumerStatefulWidget {
@@ -31,7 +33,7 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
             const SizedBox(width: 8),
             Expanded(
               child: Text(
-                'تم التبديل بنجاح إلى: ${router.name} (${router.host})',
+                '${AppLocalizations.of(context).text('routerSwitched')} ${router.name} (${router.host})',
                 style: const TextStyle(fontWeight: FontWeight.bold),
               ),
             ),
@@ -76,8 +78,8 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
               Expanded(
                 child: Text(
                   isSuccess
-                      ? 'الراوتر «${router.name}» متصل وجاهز للعمل.'
-                      : 'تعذر الاتصال بـ «${router.name}»: ${res['message'] ?? 'تحقق من الشبكة والراوتر'}',
+                      ? '${router.name} ${AppLocalizations.of(context).text('routerConnectedReady')}'
+                      : '${AppLocalizations.of(context).text('routerConnFailed')} «${router.name}»: ${res['message'] ?? AppLocalizations.of(context).text('routerCheckNetwork')}',
                 ),
               ),
             ],
@@ -90,7 +92,7 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('فشل فحص الاتصال: $e'),
+          content: Text('${AppLocalizations.of(context).text('routerTestError')} $e'),
           backgroundColor: const Color(0xFFEF4444),
           behavior: SnackBarBehavior.floating,
         ),
@@ -125,7 +127,7 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
             const SizedBox(width: 10),
             Expanded(
               child: Text(
-                'حذف الراوتر',
+                AppLocalizations.of(context).text('routerDeleteTitle'),
                 style: TextStyle(color: context.textPrimary, fontWeight: FontWeight.bold, fontSize: 17),
               ),
             ),
@@ -136,7 +138,7 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'هل أنت متأكد من حذف الراوتر التالي من حسابك؟',
+              AppLocalizations.of(context).text('routerDeleteConfirm'),
               style: TextStyle(color: context.textPrimary, fontSize: 14),
             ),
             const SizedBox(height: 10),
@@ -164,7 +166,7 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
             ),
             const SizedBox(height: 10),
             Text(
-              'ملاحظة: يمكنك إعادة إضافة وبرمجة الراوتر في أي وقت لاحقاً.',
+              AppLocalizations.of(context).text('routerDeleteNote'),
               style: TextStyle(color: context.textSecondary, fontSize: 11),
             ),
           ],
@@ -172,7 +174,7 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: Text('إلغاء', style: TextStyle(color: context.textSecondary)),
+            child: Text(AppLocalizations.of(context).text('cancel'), style: TextStyle(color: context.textSecondary)),
           ),
           ElevatedButton(
             onPressed: () => Navigator.pop(ctx, true),
@@ -180,7 +182,7 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
               backgroundColor: const Color(0xFFDC2626),
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
             ),
-            child: const Text('تأكيد الحذف', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+            child: Text(AppLocalizations.of(context).text('confirmDelete'), style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
           ),
         ],
       ),
@@ -191,7 +193,7 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(res['message']?.toString() ?? 'تم حذف الراوتر بنجاح'),
+          content: Text(res['message']?.toString() ?? AppLocalizations.of(context).text('routerDeleted')),
           backgroundColor: res['success'] == true ? const Color(0xFF10B981) : const Color(0xFFEF4444),
           behavior: SnackBarBehavior.floating,
         ),
@@ -229,7 +231,7 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'تعديل بيانات الراوتر',
+                    AppLocalizations.of(context).text('routerEditTitle'),
                     style: TextStyle(color: context.textPrimary, fontWeight: FontWeight.bold, fontSize: 16),
                   ),
                 ),
@@ -243,20 +245,20 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
                   children: [
                     TextFormField(
                       controller: nameCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'اسم الراوتر *',
-                        prefixIcon: Icon(Icons.label_outline),
+                      decoration: InputDecoration(
+                        labelText: AppLocalizations.of(context).text('routerNameLabel'),
+                        prefixIcon: const Icon(Icons.label_outline),
                       ),
-                      validator: (v) => (v == null || v.trim().isEmpty) ? 'مطلوب إدخال الاسم' : null,
+                      validator: (v) => (v == null || v.trim().isEmpty) ? AppLocalizations.of(context).text('routerNameRequired') : null,
                     ),
                     const SizedBox(height: 12),
                     TextFormField(
                       controller: hostCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'عنوان IP أو المضيف *',
-                        prefixIcon: Icon(Icons.dns_outlined),
+                      decoration: InputDecoration(
+                        labelText: AppLocalizations.of(context).text('routerHostLabel'),
+                        prefixIcon: const Icon(Icons.dns_outlined),
                       ),
-                      validator: (v) => (v == null || v.trim().isEmpty) ? 'مطلوب إدخال العنوان' : null,
+                      validator: (v) => (v == null || v.trim().isEmpty) ? AppLocalizations.of(context).text('routerHostRequired') : null,
                     ),
                     const SizedBox(height: 12),
                     Row(
@@ -326,7 +328,7 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(ctx, false),
-                child: Text('إلغاء', style: TextStyle(color: context.textSecondary)),
+                child: Text(AppLocalizations.of(context).text('cancel'), style: TextStyle(color: context.textSecondary)),
               ),
               ElevatedButton(
                 onPressed: () async {
@@ -425,6 +427,7 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
       ),
       body: routersAsync.when(
         data: (routers) {
+          final l10n = AppLocalizations.of(context);
           final totalCount = routers.length;
           final onlineCount = routers.where((r) => r.isEffectiveOnline).length;
           final offlineCount = totalCount - onlineCount;
@@ -439,7 +442,7 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
                     // Total Routers
                     Expanded(
                       child: _buildStatCard(
-                        title: 'إجمالي الراوترات',
+                        title: l10n.text('routersTotal'),
                         value: totalCount.toString().padLeft(2, '0'),
                         color: context.textPrimary,
                         bgColor: context.bgCard,
@@ -450,7 +453,7 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
                     // Online Routers
                     Expanded(
                       child: _buildStatCard(
-                        title: 'متصل',
+                        title: l10n.text('dashConnected'),
                         value: onlineCount.toString().padLeft(2, '0'),
                         color: const Color(0xFF10B981),
                         bgColor: const Color(0xFF10B981).withValues(alpha: 0.08),
@@ -461,7 +464,7 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
                     // Offline Routers
                     Expanded(
                       child: _buildStatCard(
-                        title: 'غير متصل',
+                        title: l10n.text('dashDisconnected'),
                         value: offlineCount.toString().padLeft(2, '0'),
                         color: const Color(0xFFEF4444),
                         bgColor: const Color(0xFFEF4444).withValues(alpha: 0.08),
@@ -512,16 +515,16 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
                         showQuickAddRouterModal(context, ref);
                       },
                       icon: const Icon(Icons.add, color: Colors.white, size: 22),
-                      label: const Text(
-                        'إضافة راوتر جديد',
-                        style: TextStyle(
+                      label: Text(
+                        l10n.text('routersAddNew'),
+                        style: const TextStyle(
                           color: Colors.white,
                           fontWeight: FontWeight.bold,
                           fontSize: 16,
                         ),
                       ),
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFF10B981),
+                        backgroundColor: AppTheme.primary,
                         elevation: 2,
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(14),
@@ -534,36 +537,11 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
             ],
           );
         },
-        loading: () => const Center(
-          child: CircularProgressIndicator(),
-        ),
-        error: (err, _) => Center(
-          child: Padding(
-            padding: const EdgeInsets.all(24.0),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                const Icon(Icons.error_outline_rounded, color: Color(0xFFEF4444), size: 48),
-                const SizedBox(height: 12),
-                Text(
-                  'تعذر تحميل قائمة الراوترات',
-                  style: TextStyle(color: context.textPrimary, fontWeight: FontWeight.bold, fontSize: 16),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  err.toString(),
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: context.textSecondary, fontSize: 12),
-                ),
-                const SizedBox(height: 16),
-                ElevatedButton.icon(
-                  onPressed: () => ref.read(routersProvider.notifier).refresh(),
-                  icon: const Icon(Icons.refresh),
-                  label: const Text('إعادة المحاولة'),
-                ),
-              ],
-            ),
-          ),
+        loading: () => const SudaFiLoadingView(),
+        error: (err, _) => SudaFiErrorView(
+          title: AppLocalizations.of(context).text('routersLoadError'),
+          message: err.toString(),
+          onRetry: () => ref.read(routersProvider.notifier).refresh(),
         ),
       ),
     );
@@ -609,34 +587,11 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
   }
 
   Widget _buildEmptyState() {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Container(
-              padding: const EdgeInsets.all(20),
-              decoration: BoxDecoration(
-                color: const Color(0xFF10B981).withValues(alpha: 0.12),
-                shape: BoxShape.circle,
-              ),
-              child: const Icon(Icons.router_rounded, color: Color(0xFF10B981), size: 54),
-            ),
-            const SizedBox(height: 16),
-            Text(
-              'لا يوجد راوترات مضافة حتى الآن',
-              style: TextStyle(color: context.textPrimary, fontWeight: FontWeight.bold, fontSize: 17),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'قم بإضافة جهاز MikroTik للتحكم بالشبكة والكروت والمشتركين من مكان واحد.',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: context.textSecondary, fontSize: 13),
-            ),
-          ],
-        ),
-      ),
+    final l10n = AppLocalizations.of(context);
+    return SudaFiEmptyView(
+      title: l10n.text('routersEmptyTitle'),
+      subtitle: l10n.text('routersEmptySub'),
+      icon: Icons.router_rounded,
     );
   }
 
@@ -645,10 +600,11 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
     required bool isSelected,
     required bool isTesting,
   }) {
+    final l10n = AppLocalizations.of(context);
     final isOnline = router.isEffectiveOnline;
     final statusColor = isOnline ? const Color(0xFF10B981) : const Color(0xFFEF4444);
     final statusBg = isOnline ? const Color(0xFF10B981).withValues(alpha: 0.12) : const Color(0xFFEF4444).withValues(alpha: 0.12);
-    final statusText = isOnline ? 'متصل' : 'غير متصل';
+    final statusText = isOnline ? l10n.text('dashConnected') : l10n.text('dashDisconnected');
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
@@ -656,7 +612,7 @@ class _MyRoutersScreenState extends ConsumerState<MyRoutersScreen> {
         color: context.bgCard,
         borderRadius: BorderRadius.circular(16),
         border: Border.all(
-          color: isSelected ? const Color(0xFF10B981) : context.borderColor,
+          color: isSelected ? AppTheme.primary : context.borderColor,
           width: isSelected ? 2 : 1,
         ),
         boxShadow: [
